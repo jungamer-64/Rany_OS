@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_api::resource::net::PacketByteCount;
 use kernel_api::service::netdev::{
-    NET_RX_FLAG_IP_CSUM_VERIFIED, NET_RX_FLAG_L4_CSUM_VERIFIED, ReceivedPacket,
+    NET_RX_FLAG_IP_CSUM_VERIFIED, NET_RX_FLAG_L4_CSUM_VERIFIED, ReceivedPacket, RxSubmitError,
 };
 
 extern crate alloc;
@@ -146,20 +146,29 @@ pub(super) fn enqueue_received_frame(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
     received: ReceivedPacket,
-) {
+) -> Result<(), RxSubmitError> {
     let observability = observability_in(runtime);
     let (mut packet, meta) = received.into_parts();
     if let Some(header_size) = PacketByteCount::new(meta.layout().header_len())
         && packet.try_advance(header_size).is_err()
     {
         observability.counters().record_drop();
-        return;
+        return Err(RxSubmitError::InvalidFrame);
     }
     if meta.flags() & NET_RX_FLAG_IP_CSUM_VERIFIED != 0 {
         packet.meta_mut().set_ip_csum_verified();
     }
     if meta.flags() & NET_RX_FLAG_L4_CSUM_VERIFIED != 0 {
         packet.meta_mut().set_l4_csum_verified();
+    }
+
+    compute_and_set_flow_hash(&mut packet);
+    if let Err(cause) = super::command::try_enqueue_ingress_packet_in(runtime, if_id, packet) {
+        observability.counters().record_drop();
+        observability
+            .trace()
+            .push(NetLayer::Driver, NetEventKind::Error, cause.as_str());
+        return Err(cause);
     }
     observability
         .counters()
@@ -168,17 +177,7 @@ pub(super) fn enqueue_received_frame(
         .trace()
         .push(NetLayer::Driver, NetEventKind::Rx, "rx packet");
     count_interface_packet_in(runtime, if_id, |counters| &counters.rx_packets);
-
-    compute_and_set_flow_hash(&mut packet);
-    if super::command::try_enqueue_ingress_packet_in(runtime, if_id, packet).is_err() {
-        // The rejected command returns the packet to its pool when dropped.
-        observability.counters().record_drop();
-        observability.trace().push(
-            NetLayer::Driver,
-            NetEventKind::Error,
-            "rx command queue full",
-        );
-    }
+    Ok(())
 }
 
 fn compute_and_set_flow_hash(packet: &mut crate::net::datapath::mempool::PacketRef) {

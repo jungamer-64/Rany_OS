@@ -385,9 +385,37 @@ impl ReceivedPacket {
     }
 }
 
+/// A completed RX buffer was consumed but its frame was not admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RxSubmitError {
+    PortUnavailable,
+    PortStopped,
+    InterfaceDown,
+    InvalidFrame,
+    QueueUnavailable,
+    QueueClosed,
+    QueueFull,
+    QueueContended,
+}
+
+impl RxSubmitError {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PortUnavailable => "RX port unavailable",
+            Self::PortStopped => "RX port stopped",
+            Self::InterfaceDown => "RX interface not operational",
+            Self::InvalidFrame => "invalid RX frame layout",
+            Self::QueueUnavailable => "RX command queue unavailable",
+            Self::QueueClosed => "RX command queue closed",
+            Self::QueueFull => "RX command queue full",
+            Self::QueueContended => "RX command queue contended",
+        }
+    }
+}
+
 pub struct NetPortRuntimeOps {
     pub lease_rx_buffer: fn(NetPortRuntimeCookie, NetPortId) -> Option<RxBuffer>,
-    pub submit_rx: fn(NetPortRuntimeCookie, NetPortId, ReceivedPacket) -> Result<(), &'static str>,
+    pub submit_rx: fn(NetPortRuntimeCookie, NetPortId, ReceivedPacket) -> Result<(), RxSubmitError>,
     pub complete_tx_lease:
         fn(NetPortRuntimeCookie, NetPortId, TxLeaseId, TxDeviceOutcome) -> Result<(), &'static str>,
     pub schedule_event:
@@ -399,7 +427,7 @@ pub struct NetPortRuntimeOps {
 impl NetPortRuntimeOps {
     pub const fn new(
         lease_rx_buffer: fn(NetPortRuntimeCookie, NetPortId) -> Option<RxBuffer>,
-        submit_rx: fn(NetPortRuntimeCookie, NetPortId, ReceivedPacket) -> Result<(), &'static str>,
+        submit_rx: fn(NetPortRuntimeCookie, NetPortId, ReceivedPacket) -> Result<(), RxSubmitError>,
         complete_tx_lease: fn(
             NetPortRuntimeCookie,
             NetPortId,
@@ -454,9 +482,8 @@ impl NetPortRuntimeHandle {
     }
 
     /// # Errors
-    ///
-    /// Returns an error if the request is invalid or the receiver cannot accept the operation.
-    pub fn submit_rx(self, packet: ReceivedPacket) -> Result<(), &'static str> {
+    /// Returns the admission failure after consuming the completed buffer.
+    pub fn submit_rx(self, packet: ReceivedPacket) -> Result<(), RxSubmitError> {
         (self.ops.submit_rx)(self.context, self.port_id, packet)
     }
 

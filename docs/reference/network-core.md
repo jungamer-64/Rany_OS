@@ -79,6 +79,7 @@ ExoRust のネットワークについて語彙・優先順位・性能モデル
 - RX posting は `RxBuffer` の空 window から作る、backing を保持した writable region を使う。容量は現在の data origin から末尾までであり、headroom を含めない。device address は port ごとの DMA admission で確立し、packet の属性として保持しない。
 - completion は device が書き終えた frame layout を検証して `ReceivedPacket` へ一方向に遷移する。frame length より後ろの tail は初期化済みデータとして公開しない。
 - driver の RX lease は投稿前、device 所有中、検証済み完了後を区別する。device 所有中の capsule を破棄しても packet を返却せず、framework の停止 owner が backing を保持する。CPU アクセスと返却には、対応する terminal completion または確認済みの queue 停止が必要となる。
+- RX 完了の提出は完了バッファを消費する。受信コマンドをキューに入れた場合に成功を返し、投入できなかったフレームは理由を返してバッファを回収する。
 - ABI callback の cookie、instance、code lease は借用中および packet lease の返却完了まで保持する。停止後の返却失敗は同じ未消費 owner で再試行し、消費済みの失敗は再返却しない。
 - 送信単位は frame であり、生成した header packet と body からなる。body は所有権を渡す `PacketPayload` か、送信側が自分の handle を持ち続ける `RetainedPayload` である。所有権を渡す body は headroom があれば header をその場に前置する。
 - port が frame を受理すると、frame は device から見える region だけになる。所有 packet は region へ消費され、retained body は凍結済みなので、region が存在する間その byte へ書き込める CPU handle は存在しない。region は driver の exactly-once completion か port 停止の成功まで backing を pool へ返さない。送信側へ返却する owner はない。
@@ -126,7 +127,7 @@ ExoRust のネットワークについて語彙・優先順位・性能モデル
 - send buffer admission はローカルの保持上限で判定し、相手の受信窓と congestion window は送信時に適用する。ゼロウィンドウ時にも保持済みデータから persist probe を送信し、窓が開いた ACK または周期処理で送信を再開する。受信窓の更新通知は相手の窓と独立して管理し、ACK の送信受理まで再試行する。
 - TCP の再送キューは segment を retained payload として ACK まで保持し、送信のたびに同じ backing の handle を渡す。キューに入った segment は sequence 空間を消費済みであり、送信が受理されなかった場合は再送タイマーが再試行する。ACK はキューの handle を直ちに解放し、device が読み取り中の backing は region が completion まで保持する。
 - segment の生成や再送キューの予約が失敗した場合、送信バッファに元のデータを順序どおり保持し、sequence 空間を消費しない。TCB テーブルを保持したまま socket のロックを取得しない。
-- socket の受信キュー（TCP、UDP、RAW）が保持する受信 payload は、segment 数を runtime 全体で 512 までとする。上限を超える payload はキューに入れない。port の RX pool は、IPv4 / IPv6 の再構成、TCP の out-of-order、socket 受信キューの各上限と、device へ投稿しておく予備を合わせた数の buffer を持ち、保持が受信を枯渇させないようにする。
+- TCP、UDP、RAW の受信で保持できる packet slot は runtime あたり 512 個とする。受信キューへの収容時に slot を予約し、アプリケーションへ渡った後も、最後の window と device region が返却されるまで予約を保持する。port の RX pool はこの上限と IPv4 / IPv6 再構成、TCP out-of-order の各上限、device 投稿用の予備を合わせて確保する。
 - TCP の challenge ACK と stateless RST の送信予約は kernel 全体の時間窓で制限する。共有実行資源への負荷を抑えるため、system uptime を基準に期間更新と予約を直列化し、packet の構築・送信拒否後も予約を消費済みとして扱う。
 - 各 TCB の out-of-order queue は最大 16 segment とし、runtime 全体では 512 permit を admission 前に予約する。overlap、eviction、prune、connection close の全経路が permit を返す。
 - 送信窓 (SND.WND) は RFC 5961 の ACK 検証を通過したセグメントだけが、SND.WL1 / SND.WL2 より古くない場合に更新する。TS.Recent と SACK scoreboard も同じ検証の後で更新し、fast path も slow path と同じ timestamp admission を通す。

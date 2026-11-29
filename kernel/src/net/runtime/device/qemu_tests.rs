@@ -82,7 +82,7 @@ impl FakeDriverState {
         // SAFETY: the synchronous emulated device write above has finished.
         let received =
             unsafe { buffer.complete(meta) }.map_err(|_| "fake RX completion layout is invalid")?;
-        runtime.submit_rx(received)
+        runtime.submit_rx(received).map_err(|cause| cause.as_str())
     }
 }
 
@@ -558,7 +558,7 @@ fn stopped_interface_rejects_rx_at_the_device_boundary(runtime: NetRuntimeHandle
     let packet = packet_fixture(frame_len.get(), 0x3000);
     assert_eq!(
         state.submit_rx(packet, NetRxMeta::new(0, layout, 0)),
-        Err("network interface is not operational")
+        Err(RxSubmitError::InterfaceDown.as_str())
     );
 
     assert!(unregister_test_port(runtime, if_id));
@@ -708,7 +708,10 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
     assert!(!queue.send(timeout_command()));
     let drops = &crate::net::obs::observability_in(runtime).counters().drops;
     let before = drops.load(Ordering::Relaxed);
-    assert_eq!(callback.submit_rx(completed(0xf000)), Ok(()));
+    assert_eq!(
+        callback.submit_rx(completed(0xf000)),
+        Err(RxSubmitError::QueueFull)
+    );
     assert_eq!(drops.load(Ordering::Relaxed), before + 1);
     assert_eq!(releases.load(Ordering::Relaxed), 3);
     for _ in 0..NETWORK_EVENT_QUEUE_CAPACITY {

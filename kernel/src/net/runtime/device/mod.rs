@@ -37,7 +37,7 @@ use kernel_api::service::netdev::{
     NETDEV_FLAG_LINK_UP, NETDEV_FLAG_PRIMARY, NetDeviceInfo, NetDevicePort, NetDriverEvent,
     NetLogLevel, NetPortId, NetPortRegistration, NetPortRuntimeCookie, NetPortRuntimeHandle,
     NetPortRuntimeOps, NetPortStats, NetTxMeta, PrimaryPortPolicy, ReceivedPacket, RxBuffer,
-    TxDeviceOutcome, TxLeaseId, TxPacketSubmission,
+    RxSubmitError, TxDeviceOutcome, TxLeaseId, TxPacketSubmission,
 };
 
 const NET_DEVICE_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -202,8 +202,9 @@ fn runtime_submit_rx(
     cookie: NetPortRuntimeCookie,
     port_id: NetPortId,
     received: ReceivedPacket,
-) -> Result<(), &'static str> {
-    let context = runtime_context_from_cookie(cookie)?;
+) -> Result<(), RxSubmitError> {
+    let context =
+        runtime_context_from_cookie(cookie).map_err(|_| RxSubmitError::PortUnavailable)?;
     let if_id = {
         let registry = context
             .device_manager
@@ -211,17 +212,16 @@ fn runtime_submit_rx(
             .unwrap_or_else(|e| e.into_inner());
         let handle = registry
             .bound_port(port_id)
-            .ok_or("device port not registered")?;
+            .ok_or(RxSubmitError::PortUnavailable)?;
         if handle.lifecycle() != PortLifecycle::Running {
-            return Err("device port is not running");
+            return Err(RxSubmitError::PortStopped);
         }
         handle.binding.if_id
     };
     if !manager::is_interface_operational_in(context.handle(), if_id) {
-        return Err("network interface is not operational");
+        return Err(RxSubmitError::InterfaceDown);
     }
-    super::bridge::enqueue_received_frame(context.handle(), if_id, received);
-    Ok(())
+    super::bridge::enqueue_received_frame(context.handle(), if_id, received)
 }
 
 fn runtime_complete_tx_lease(

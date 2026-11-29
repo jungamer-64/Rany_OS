@@ -10,6 +10,12 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use super::CacheLinePadded;
 use super::backoff::Backoff;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MpscTryPushError {
+    Full,
+    Contended,
+}
+
 /// ロックフリーMPSC リングバッファ
 ///
 /// 複数のプロデューサーが同時にプッシュ可能
@@ -130,18 +136,18 @@ impl<T, const N: usize> MpscRingBuffer<T, N> {
     /// unpublished, or when another producer wins the reservation. Failure
     /// consumes no slot; retrying is permitted even when the ring is not full.
     #[inline]
-    pub fn try_push(&self, value: T) -> Result<(), T> {
+    pub fn try_push(&self, value: T) -> Result<(), (MpscTryPushError, T)> {
         let head = self.head.load(Ordering::Relaxed);
         let committed = self.committed.load(Ordering::Acquire);
 
         // 先行する未コミット書き込みがある場合は待機せず失敗する。
         if head != committed {
-            return Err(value);
+            return Err((MpscTryPushError::Contended, value));
         }
 
         let next_head = (head + 1) % N;
         if next_head == self.tail.load(Ordering::Acquire) {
-            return Err(value);
+            return Err((MpscTryPushError::Full, value));
         }
 
         if self
@@ -149,7 +155,7 @@ impl<T, const N: usize> MpscRingBuffer<T, N> {
             .compare_exchange(head, next_head, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
-            return Err(value);
+            return Err((MpscTryPushError::Contended, value));
         }
 
         unsafe {
@@ -217,6 +223,6 @@ mod tests {
         rb.head.store(1, Ordering::Relaxed);
         rb.committed.store(0, Ordering::Relaxed);
 
-        assert_eq!(rb.try_push(7), Err(7));
+        assert_eq!(rb.try_push(7), Err((MpscTryPushError::Contended, 7)));
     }
 }

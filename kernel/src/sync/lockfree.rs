@@ -74,6 +74,6 @@ pub use channel::{
 };
 pub use index_stack::{LockFreeIndexStack, LockFreeIndexStackPushError};
 pub use mpmc::MpmcRingBuffer;
-pub use mpsc::MpscRingBuffer;
+pub use mpsc::{MpscRingBuffer, MpscTryPushError};
 pub use seqlock::{Seqlock, SeqlockWriteGuard};
 pub use spsc::SpscRingBuffer;

@@ -132,10 +132,12 @@ impl CpuRemoteAccess {
     }
 
     /// # Errors
-    /// Returns the unconsumed message when the bounded control mailbox is full;
-    /// failure does not publish it to the destination CPU.
+    /// Returns the unconsumed message if the bounded control mailbox cannot
+    /// admit it immediately.
     pub fn send(&self, message: CpuControlMessage) -> Result<(), CpuControlMessage> {
-        self.control.try_push(message)
+        self.control
+            .try_push(message)
+            .map_err(|(_, message)| message)
     }
 
     pub fn request_wake(&self) -> bool {

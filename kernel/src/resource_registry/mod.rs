@@ -30,7 +30,7 @@ use kernel_api::resource::net::PacketByteCount;
 use kernel_api::service::netdev::{
     MacAddress, NetDeviceInfo, NetDevicePort, NetDriverEvent, NetPortId, NetPortRegistration,
     NetPortRuntimeHandle, NetPortStats, NetRxFrameLayout, NetRxMeta, NetTxMeta, PrimaryPortPolicy,
-    RxBuffer, TxLeaseId, TxPacketSubmission,
+    RxBuffer, RxSubmitError, TxLeaseId, TxPacketSubmission,
 };
 use kernel_api::service::storage::{StorageDeviceInfo, StorageTransport};
 use x86_64::PhysAddr;
@@ -891,9 +891,21 @@ extern "C" fn runtime_submit_rx_buffer(
         Ok(received) => received,
         Err(_) => return AbiErrorCode::InvalidParam as i32,
     };
-    cookie.with_state(|state| match state.runtime.submit_rx(received) {
-        Ok(()) => AbiErrorCode::Success as i32,
-        Err(_) => AbiErrorCode::IoError as i32,
+    cookie.with_state(|state| {
+        let status = match state.runtime.submit_rx(received) {
+            Ok(()) => AbiErrorCode::Success,
+            Err(RxSubmitError::InvalidFrame) => AbiErrorCode::InvalidParam,
+            Err(RxSubmitError::QueueFull) => AbiErrorCode::ResourceExhausted,
+            Err(RxSubmitError::QueueContended) => AbiErrorCode::DeviceBusy,
+            Err(RxSubmitError::PortUnavailable) => AbiErrorCode::DeviceNotFound,
+            Err(
+                RxSubmitError::QueueUnavailable
+                | RxSubmitError::QueueClosed
+                | RxSubmitError::PortStopped
+                | RxSubmitError::InterfaceDown,
+            ) => AbiErrorCode::NotInitialized,
+        };
+        status as i32
     })
 }
 

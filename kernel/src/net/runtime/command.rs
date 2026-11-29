@@ -8,6 +8,7 @@
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::context::{NetCpuResourceError, NetCpuResources};
 use crate::sync::atomic_waker::AtomicWaker;
+use crate::sync::lockfree::MpscTryPushError;
 use crate::sync::{MpscRingBuffer, PoisonLock, WakerQueue};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -25,6 +26,7 @@ use crate::net::runtime::device::TxBody;
 use crate::net::runtime::manager::NetIfId;
 use crate::net::types::InterfaceScope;
 use kernel_api::resource::net::PacketPayload;
+use kernel_api::service::netdev::RxSubmitError;
 
 #[derive(Debug)]
 pub(crate) enum RuntimeCommand {
@@ -738,17 +740,24 @@ impl RuntimeCommandQueue {
         }
     }
 
-    fn try_admit_producer(&self) -> Option<ProducerAdmission<'_>> {
+    fn try_admit_producer(&self) -> Result<ProducerAdmission<'_>, RxSubmitError> {
         let state = self.producer_state.load(Ordering::Acquire);
-        if state & PRODUCER_ADMISSION_CLOSED != 0
-            || state & ACTIVE_PRODUCER_MASK == ACTIVE_PRODUCER_MASK
-        {
-            return None;
+        if state & PRODUCER_ADMISSION_CLOSED != 0 {
+            return Err(RxSubmitError::QueueClosed);
+        }
+        if state & ACTIVE_PRODUCER_MASK == ACTIVE_PRODUCER_MASK {
+            return Err(RxSubmitError::QueueContended);
         }
         self.producer_state
             .compare_exchange(state, state + 1, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
             .map(|_| ProducerAdmission { queue: self })
+            .map_err(|observed| {
+                if observed & PRODUCER_ADMISSION_CLOSED != 0 {
+                    RxSubmitError::QueueClosed
+                } else {
+                    RxSubmitError::QueueContended
+                }
+            })
     }
 
     pub(crate) fn begin_drain(&self) {
@@ -783,13 +792,16 @@ impl RuntimeCommandQueue {
         Ok(())
     }
 
-    /// Returns the command on contention, saturation or closed admission.
-    /// An interrupt may have preempted an unfinished producer reservation.
-    fn try_send_owned(&self, command: RuntimeCommand) -> Result<(), RuntimeCommand> {
-        let Some(_admission) = self.try_admit_producer() else {
-            return Err(command);
-        };
-        self.queue.try_push(command)?;
+    /// A failed ingress admission drops the completed packet. An interrupt
+    /// may have preempted another producer, so this path cannot wait for it.
+    fn try_send_ingress(&self, command: RuntimeCommand) -> Result<(), RxSubmitError> {
+        let _admission = self.try_admit_producer()?;
+        self.queue
+            .try_push(command)
+            .map_err(|(cause, _)| match cause {
+                MpscTryPushError::Full => RxSubmitError::QueueFull,
+                MpscTryPushError::Contended => RxSubmitError::QueueContended,
+            })?;
         if crate::cpu::CurrentCpu::acquire().is_none_or(|cpu| cpu.in_interrupt()) {
             self.consumer.wake_from_isr();
         } else {
@@ -891,15 +903,12 @@ pub(super) fn try_enqueue_ingress_packet_in(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
     packet: PacketRef,
-) -> Result<(), RuntimeCommand> {
+) -> Result<(), RxSubmitError> {
     let command = RuntimeCommand::Ingress(IngressCommand::Packet { if_id, packet });
-    let Some(target_cpu) = command_target(&command) else {
-        return Err(command);
-    };
-    let Ok(resources) = command_resources_for_cpu_in(runtime, target_cpu) else {
-        return Err(command);
-    };
-    resources.command_queue.try_send_owned(command)
+    let target = command_target(&command).ok_or(RxSubmitError::QueueUnavailable)?;
+    let resources = command_resources_for_cpu_in(runtime, target)
+        .map_err(|_| RxSubmitError::QueueUnavailable)?;
+    resources.command_queue.try_send_ingress(command)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1095,6 +1104,25 @@ impl CommandDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_frames_distinguish_saturation_and_closed_admission() {
+        let queue = RuntimeCommandQueue::new(CommandAdmissionState::Open);
+        let timeout = || RuntimeCommand::Control(ControlCommand::ProcessLocalTimeouts);
+        for _ in 0..NETWORK_EVENT_QUEUE_CAPACITY {
+            assert_eq!(queue.try_send_ingress(timeout()), Ok(()));
+        }
+        assert_eq!(
+            queue.try_send_ingress(timeout()),
+            Err(RxSubmitError::QueueFull)
+        );
+        queue.begin_drain();
+        assert!(queue.recv().is_some());
+        assert_eq!(
+            queue.try_send_ingress(timeout()),
+            Err(RxSubmitError::QueueClosed)
+        );
+    }
 
     #[test]
     fn rejected_raw_datagrams_return_their_payload_without_retaining_replies()

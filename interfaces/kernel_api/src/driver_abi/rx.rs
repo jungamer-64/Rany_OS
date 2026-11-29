@@ -238,7 +238,8 @@ impl CompletedRxLease {
     }
 
     /// Deliver a layout inside the initialized prefix. Every outcome consumes
-    /// this driver owner; a rejected frame is returned to its runtime.
+    /// this driver owner; success means the runtime admitted the frame. A
+    /// rejected frame is recycled, and its completion cannot be retried.
     pub fn submit(mut self, meta: AbiNetRxMeta) -> AbiError {
         if !meta.layout().is_valid() || meta.layout().frame_len() > self.written {
             return AbiError::InvalidParam;

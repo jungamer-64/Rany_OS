@@ -484,7 +484,7 @@ impl QemuFakePortState {
         // frame prefix above. No device was given the lease or can write it.
         let received = unsafe { buffer.complete(NetRxMeta::new(0, layout, 0)) }
             .map_err(|_| "fake RX completion layout is invalid")?;
-        runtime.submit_rx(received)
+        runtime.submit_rx(received).map_err(|cause| cause.as_str())
     }
 }
 
