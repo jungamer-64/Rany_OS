@@ -533,7 +533,8 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
 fn reassembled_ipv6_uses_extension_header_transport_window() {
     use crate::net::l3::ipv6::{Ipv6Config, ipv6_pseudo_header_checksum};
     use crate::net::l4::socket::{Socket, bind_udp_dual_stack_in};
-    use crate::net::payload::{GeneratedPacketWriter, PacketPayloadView};
+    use crate::net::l4::udp::{UdpProcessor, UdpResult};
+    use crate::net::payload::{GeneratedPacketWriter, OwnedPayloadBounds, PacketPayloadView};
     use crate::net::runtime::command::{IngressCommand, RuntimeCommand};
     use crate::net::runtime::manager::{self, PrimaryPreference};
     use crate::net::security::firewall::{
@@ -541,7 +542,7 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
         set_default_policy_in,
     };
     use crate::net::types::InterfaceScope;
-    use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
+    use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketByteCount, PacketPayloadFront};
 
     let runtime = crate::net::runtime::create_runtime().expect("isolated IPv6 ingress runtime");
     manager::init_network_manager_in(runtime);
@@ -560,13 +561,6 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
         .expect("assign link-local address");
     let socket = Socket::new_udp_in(runtime);
     let dst_port = 30_001u16;
-    bind_udp_dual_stack_in(
-        runtime,
-        dst_port,
-        InterfaceScope::Pinned(if_id),
-        socket.socket_id(),
-    )
-    .expect("bind IPv6 destination port");
     set_default_policy_in(runtime, FirewallDirection::Ingress, FirewallAction::Deny)
         .expect("require an explicit allow rule");
     add_rule_in(
@@ -601,17 +595,51 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
     let mut writer = GeneratedPacketWriter::new(packet.len(), DEFAULT_PACKET_HEADROOM)
         .expect("reassembled IPv6 packet");
     writer.write_generated_bytes(&packet).expect("IPv6 bytes");
-    let offset =
-        kernel_api::resource::net::PacketByteCount::new(41).expect("header segment offset");
-    let kernel_api::resource::net::PacketPayloadFront::Prefix { front, remainder } = writer
+    let PacketPayloadFront::Prefix { front, remainder } = writer
         .finish()
         .expect("IPv6 payload")
-        .try_take_front(offset)
+        .try_take_front(PacketByteCount::new(41).unwrap())
         .expect("split across Destination Options header")
     else {
         panic!("the extension header must cross packet segments");
     };
-    let payload = front.try_append(remainder).expect("segmented IPv6 payload");
+    let PacketPayloadFront::Prefix {
+        front: middle,
+        remainder: tail,
+    } = remainder
+        .try_take_front(PacketByteCount::new(53 - 41).unwrap())
+        .expect("split across UDP header")
+    else {
+        panic!("the UDP header must cross packet segments");
+    };
+    let original_start = front.segments()[0].as_ptr();
+    let data_start = tail.segments()[0].as_ptr().wrapping_add(56 - 53);
+    let payload = front
+        .try_append(middle)
+        .expect("extension and UDP header segments")
+        .try_append(tail)
+        .expect("segmented IPv6 payload");
+    let transport = OwnedPayloadBounds::checked(&payload, 48, 12)
+        .unwrap()
+        .take_from(payload)
+        .unwrap();
+    let (reason, payload) =
+        UdpProcessor::process_window_v6_on(runtime, if_id, transport, src, dst, 64)
+            .expect_err("the destination socket is not bound yet");
+    assert_eq!(reason, UdpResult::NoEndpoint);
+    assert_eq!(payload.segments()[0].as_ptr(), original_start);
+    assert_eq!(
+        PacketPayloadView::new(&payload).read_array::<60>(0),
+        Some(packet)
+    );
+
+    bind_udp_dual_stack_in(
+        runtime,
+        dst_port,
+        InterfaceScope::Pinned(if_id),
+        socket.socket_id(),
+    )
+    .expect("bind IPv6 destination port");
     let handler = crate::net::runtime::command_handler::RuntimeCommandHandler::new();
     let _ = handler.dispatch(
         runtime,
@@ -620,10 +648,38 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
     );
     let (received_if, _, _, payload) = socket.try_recv_udp_payload().expect("allowed UDP delivery");
     assert_eq!(received_if, if_id);
+    assert_eq!(payload.total_len(), 4);
+    assert_eq!(payload.segments()[0].as_ptr(), data_start);
     assert_eq!(
         PacketPayloadView::new(&payload).read_array::<4>(0),
         Some(*b"data")
     );
+
+    let rx_errors = |stack: &NetworkStack| {
+        stack
+            .interface_stats(if_id)
+            .expect("IPv6 ingress interface")
+            .rx_errors
+            .load(core::sync::atomic::Ordering::Relaxed)
+    };
+    let errors_before = rx_errors(&stack);
+    let mut corrupt = packet;
+    corrupt[56] ^= 1;
+    let mut missing_checksum = packet;
+    missing_checksum[54..56].fill(0);
+    for invalid in [corrupt, missing_checksum] {
+        let mut writer =
+            GeneratedPacketWriter::new(invalid.len(), DEFAULT_PACKET_HEADROOM).unwrap();
+        writer.write_generated_bytes(&invalid).unwrap();
+        let payload = writer.finish().unwrap();
+        let _ = handler.dispatch(
+            runtime,
+            RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 { if_id, payload }),
+            Some(&mut stack),
+        );
+        assert!(socket.try_recv_udp_payload().is_err());
+    }
+    assert_eq!(rx_errors(&stack), errors_before + 2);
 }
 
 fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
@@ -664,7 +720,9 @@ fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
     let mut ingress = |offset: u16, more: bool, datagram: &[u8], data_offset: usize| {
         const ETHERNET: usize = 14;
         const IPV4: usize = 20;
-        let length = ETHERNET + IPV4 + datagram.len();
+        const MIN_FRAME_WITHOUT_FCS: usize = 60;
+        let ip_len = IPV4 + datagram.len();
+        let length = (ETHERNET + ip_len).max(MIN_FRAME_WITHOUT_FCS);
         let mut frame = crate::net::payload::alloc_packet_with_headroom_in(runtime, length, 0)
             .expect("frame buffer");
         set_packet_visible_len(&mut frame, length).expect("frame length");
@@ -672,9 +730,10 @@ fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
         bytes[..6].copy_from_slice(config.mac.as_bytes());
         bytes[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 2]);
         bytes[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-        let packet = &mut bytes[ETHERNET..];
+        bytes[ETHERNET + ip_len..].fill(0xa5);
+        let packet = &mut bytes[ETHERNET..ETHERNET + ip_len];
         packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&((IPV4 + datagram.len()) as u16).to_be_bytes());
+        packet[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
         packet[4..6].copy_from_slice(&1u16.to_be_bytes());
         packet[6..8].copy_from_slice(&(offset | if more { 0x2000 } else { 0 }).to_be_bytes());
         packet[8] = 64;
@@ -704,6 +763,7 @@ fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
     let backing = ingress(0, false, &datagram, 8);
     let (received_if, _, _, payload) = endpoint.try_recv_udp_payload().expect("unfragmented UDP");
     assert_eq!(received_if, if_id);
+    assert_eq!(payload.total_len(), 8, "Ethernet padding stays outside UDP");
     assert_eq!(
         payload
             .segments()
@@ -718,6 +778,11 @@ fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
         Some(*b"fragment")
     );
     drop(payload);
+
+    let mut wrong_length = datagram;
+    wrong_length[4..6].copy_from_slice(&15u16.to_be_bytes());
+    let _ = ingress(0, false, &wrong_length, 8);
+    assert!(endpoint.try_recv_udp_payload().is_err());
 
     let _ = ingress(0, true, &datagram[..8], 0);
     assert!(endpoint.try_recv_udp_payload().is_err());

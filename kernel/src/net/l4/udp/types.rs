@@ -115,63 +115,20 @@ impl UdpProcessor {
         dst_ip: Ipv4Address,
         ttl: u8,
     ) -> Result<(), (UdpResult, PacketPayload)> {
-        let segment = packet.span();
-        let Some(header) = segment.read_array::<8>(0) else {
-            return Err((UdpResult::Invalid, packet.into_original_payload()));
-        };
-        let length = u16::from_be_bytes([header[4], header[5]]) as usize;
-        if !(UdpHeader::SIZE..=segment.total_len()).contains(&length)
-            || length != segment.total_len()
-        {
-            return Err((UdpResult::Invalid, packet.into_original_payload()));
-        }
-
-        let checksum = u16::from_be_bytes([header[6], header[7]]);
-        if checksum != 0 {
-            let pseudo = pseudo_header_checksum(src_ip, dst_ip, IpProtocol::Udp, length as u16);
-            let Some(checksum_span) = segment.subspan(0, length) else {
-                return Err((UdpResult::Invalid, packet.into_original_payload()));
-            };
-            if datagram_checksum(checksum_span, pseudo) != 0 {
-                return Err((UdpResult::ChecksumError, packet.into_original_payload()));
-            }
-        }
-
-        let src = crate::net::l4::EndpointAddr::new(
-            src_ip.octets(),
-            u16::from_be_bytes([header[0], header[1]]),
-        );
-        let dst_port = u16::from_be_bytes([header[2], header[3]]);
-        let Some(endpoint) = find_udp_by_port_in(runtime, dst_port, if_id) else {
-            return Err((UdpResult::NoEndpoint, packet.into_original_payload()));
-        };
-
-        let udp_segment = match packet.into_payload() {
-            Ok(payload) => payload,
-            Err(error) => {
-                return Err((UdpResult::Invalid, error.into_owner()));
-            }
-        };
-        let Some(bounds) = crate::net::payload::OwnedPayloadBounds::checked(
-            &udp_segment,
-            UdpHeader::SIZE,
-            length - UdpHeader::SIZE,
-        ) else {
-            return Err((UdpResult::Invalid, udp_segment));
-        };
-        let window = bounds
-            .take_from(udp_segment)
-            .expect("UDP bounds were checked against the same payload");
-        let udp_payload = match window.into_payload() {
-            Ok(payload) => payload,
-            Err(error) => {
-                return Err((UdpResult::Invalid, error.into_owner()));
-            }
-        };
-
-        endpoint
-            .deliver_udp_payload(if_id, src, ttl, udp_payload)
-            .map_err(|(_, payload)| (UdpResult::Invalid, payload))
+        Self::process_window(
+            runtime,
+            if_id,
+            packet,
+            ttl,
+            |port| EndpointAddr::new(src_ip.octets(), port),
+            |segment, length, checksum| {
+                checksum == 0
+                    || datagram_checksum(
+                        segment,
+                        pseudo_header_checksum(src_ip, dst_ip, IpProtocol::Udp, length),
+                    ) == 0
+            },
+        )
     }
 
     pub fn process_window_v6_on(
@@ -180,66 +137,68 @@ impl UdpProcessor {
         packet: OwnedPayloadWindow,
         src_ip: Ipv6Address,
         dst_ip: Ipv6Address,
+        hop_limit: u8,
+    ) -> Result<(), (UdpResult, PacketPayload)> {
+        Self::process_window(
+            runtime,
+            if_id,
+            packet,
+            hop_limit,
+            |port| EndpointAddr::new_v6(src_ip.octets(), port),
+            |segment, length, checksum| {
+                checksum != 0
+                    && datagram_checksum(
+                        segment,
+                        ipv6_pseudo_header_checksum(
+                            &src_ip,
+                            &dst_ip,
+                            IpProtocol::Udp,
+                            u32::from(length),
+                        ),
+                    ) == 0
+            },
+        )
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "ICMP and rejection handling receive the packet owner without an allocation"
+    )]
+    fn process_window(
+        runtime: NetRuntimeHandle,
+        if_id: NetIfId,
+        packet: OwnedPayloadWindow,
         ttl: u8,
+        source_endpoint: impl FnOnce(u16) -> EndpointAddr,
+        checksum_valid: impl FnOnce(PayloadSpanRef<'_>, u16, u16) -> bool,
     ) -> Result<(), (UdpResult, PacketPayload)> {
         let segment = packet.span();
-        let Some(header) = segment.read_array::<8>(0) else {
+        let Some(header) = segment.read_array::<{ UdpHeader::SIZE }>(0) else {
             return Err((UdpResult::Invalid, packet.into_original_payload()));
         };
-        let length = u16::from_be_bytes([header[4], header[5]]) as usize;
-        if !(UdpHeader::SIZE..=segment.total_len()).contains(&length)
-            || length != segment.total_len()
-        {
+        let length = u16::from_be_bytes([header[4], header[5]]);
+        // Reading the complete header already established the minimum span length.
+        if usize::from(length) != segment.total_len() {
             return Err((UdpResult::Invalid, packet.into_original_payload()));
         }
 
         let checksum = u16::from_be_bytes([header[6], header[7]]);
-        if checksum == 0 {
+        if !checksum_valid(segment, length, checksum) {
             return Err((UdpResult::ChecksumError, packet.into_original_payload()));
         }
 
-        let pseudo = ipv6_pseudo_header_checksum(&src_ip, &dst_ip, IpProtocol::Udp, length as u32);
-        let Some(checksum_span) = segment.subspan(0, length) else {
-            return Err((UdpResult::Invalid, packet.into_original_payload()));
-        };
-        if datagram_checksum(checksum_span, pseudo) != 0 {
-            return Err((UdpResult::ChecksumError, packet.into_original_payload()));
-        }
-
-        let src = crate::net::l4::EndpointAddr::new_v6(
-            src_ip.octets(),
-            u16::from_be_bytes([header[0], header[1]]),
-        );
         let dst_port = u16::from_be_bytes([header[2], header[3]]);
         let Some(endpoint) = find_udp_by_port_in(runtime, dst_port, if_id) else {
             return Err((UdpResult::NoEndpoint, packet.into_original_payload()));
         };
 
-        let udp_segment = match packet.into_payload() {
-            Ok(payload) => payload,
-            Err(error) => {
-                return Err((UdpResult::Invalid, error.into_owner()));
-            }
-        };
-        let Some(bounds) = crate::net::payload::OwnedPayloadBounds::checked(
-            &udp_segment,
-            UdpHeader::SIZE,
-            length - UdpHeader::SIZE,
-        ) else {
-            return Err((UdpResult::Invalid, udp_segment));
-        };
-        let window = bounds
-            .take_from(udp_segment)
-            .expect("UDP bounds were checked against the same payload");
-        let udp_payload = match window.into_payload() {
-            Ok(payload) => payload,
-            Err(error) => {
-                return Err((UdpResult::Invalid, error.into_owner()));
-            }
-        };
-
+        let data_len = usize::from(length) - UdpHeader::SIZE;
+        let data = packet
+            .try_into_subpayload(UdpHeader::SIZE, data_len)
+            .map_err(|error| (UdpResult::Invalid, error.into_owner()))?;
+        let source_port = u16::from_be_bytes([header[0], header[1]]);
         endpoint
-            .deliver_udp_payload(if_id, src, ttl, udp_payload)
+            .deliver_udp_payload(if_id, source_endpoint(source_port), ttl, data)
             .map_err(|(_, payload)| (UdpResult::Invalid, payload))
     }
 }

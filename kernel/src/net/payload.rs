@@ -425,6 +425,30 @@ impl OwnedPayloadWindow {
         self.payload
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "range rejection returns the original inline packet without allocating an error"
+    )]
+    pub(crate) fn try_into_subpayload(
+        mut self,
+        relative_offset: usize,
+        len: usize,
+    ) -> Result<PacketPayload, kernel_api::resource::net::PacketPayloadOwnershipError<PacketPayload>>
+    {
+        let window_len = self.range.total_len();
+        if relative_offset > window_len || len > window_len - relative_offset {
+            return Err(kernel_api::resource::net::PacketPayloadOwnershipError::new(
+                kernel_api::resource::net::PacketPayloadError::OutOfBounds,
+                self.payload,
+            ));
+        }
+        self.range = PayloadRange {
+            offset: PayloadByteOffset(self.range.offset() + relative_offset),
+            len: PayloadByteLen(len),
+        };
+        self.into_payload()
+    }
+
     pub fn into_payload(
         self,
     ) -> Result<PacketPayload, kernel_api::resource::net::PacketPayloadOwnershipError<PacketPayload>>
