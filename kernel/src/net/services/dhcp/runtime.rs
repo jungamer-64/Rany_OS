@@ -528,11 +528,12 @@ fn unregister_revokes_the_interface_and_releases_its_owner() {
     let interface = Arc::new(DhcpInterfaceRuntime::new(runtime, if_id, MacAddress::ZERO));
     let in_flight = Arc::clone(&interface);
     let weak = Arc::downgrade(&interface);
-    runtime_state_for(runtime)
-        .interface_runtimes
-        .lock()
-        .expect("DHCP registry")
-        .insert(if_id, interface);
+    {
+        let Ok(mut registry) = runtime_state_for(runtime).interface_runtimes.lock() else {
+            panic!("DHCP registry is poisoned");
+        };
+        registry.insert(if_id, interface);
+    }
 
     unregister_interface_runtime_in(runtime, if_id);
     assert!(interface_runtime_in(runtime, if_id).is_none());
