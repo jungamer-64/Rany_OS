@@ -1604,12 +1604,15 @@ pub struct KernelApiV4 {
     pub exchange_alloc_raw:
         extern "C" fn(size: usize, align: usize, out_ptr: *mut *mut u8, out_owner: *mut u64) -> i32,
     pub exchange_dealloc_raw:
-        extern "C" fn(ptr: *mut u8, owner: u64, size: usize, align: usize) -> i32,
-    pub exchange_transfer_raw: extern "C" fn(ptr: *mut u8, from_owner: u64, to_owner: u64) -> i32,
+        unsafe extern "C" fn(ptr: *mut u8, owner: u64, size: usize, align: usize) -> i32,
+    pub exchange_transfer_raw:
+        unsafe extern "C" fn(ptr: *mut u8, from_owner: u64, to_owner: u64) -> i32,
     pub ipc_create_channel_raw: extern "C" fn(out_sender: *mut u64, out_receiver: *mut u64) -> i32,
     pub ipc_close_raw: extern "C" fn(handle: u64) -> i32,
-    pub ipc_send_raw: extern "C" fn(handle: u64, raw: *const AbiRRefRaw) -> i32,
-    pub ipc_recv_raw: extern "C" fn(handle: u64, out_raw: *mut AbiRRefRaw) -> i32,
+    /// Takes the message from the caller's exclusive Option<IpcMessage> slot.
+    pub ipc_send: unsafe extern "C" fn(handle: u64, slot: *mut core::ffi::c_void) -> i32,
+    /// Writes a message to the caller's empty Option<IpcMessage> slot on success.
+    pub ipc_recv: unsafe extern "C" fn(handle: u64, slot: *mut core::ffi::c_void) -> i32,
 
     pub register_block_device:
         extern "C" fn(registration: *const AbiBlockDeviceRegistration, out_handle: *mut u64) -> i32,

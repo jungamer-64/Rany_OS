@@ -71,49 +71,15 @@ pub(super) fn exchange_transfer_raw(
     .map_err(|_| KapiError::PermissionDenied)
 }
 
-pub(super) fn send_raw(
+pub(super) fn send(
     channel: ChannelHandle,
-    mut raw: kernel_api::abi::driver::AbiRRefRaw,
+    message: kernel_api::ipc::IpcMessage,
 ) -> Result<(), KapiError> {
-    let caller = current_subject().domain;
-    let ptr = NonNull::new(raw.ptr).ok_or(KapiError::InvalidHandle)?;
-    if let Err(err) = exchange_transfer_raw(
-        ptr,
-        kernel_api::ipc::DomainId::new(caller.as_u64()),
-        kernel_api::ipc::DomainId::KERNEL,
-    ) {
-        crate::resource_registry::ipc::drop_abi_rref_raw(raw);
-        return Err(err);
-    }
-
-    raw.owner = kernel_api::ipc::DomainId::KERNEL.as_u64();
-    if let Err(err) = crate::resource_registry::ipc::send_raw(channel, caller.as_u64(), raw) {
-        if crate::sas::transfer_ownership(
-            ptr.as_ptr() as usize,
-            crate::domain::DomainId::KERNEL,
-            caller,
-        )
-        .is_ok()
-        {
-            raw.owner = caller.as_u64();
-        }
-        crate::resource_registry::ipc::drop_abi_rref_raw(raw);
-        return Err(err);
-    }
-    Ok(())
+    let caller = current_subject().domain.as_u64();
+    crate::resource_registry::ipc::send(channel, caller, message)
 }
 
-pub(super) fn recv_raw(
-    channel: ChannelHandle,
-) -> Result<kernel_api::abi::driver::AbiRRefRaw, KapiError> {
-    let caller = current_subject().domain;
-    let mut raw = crate::resource_registry::ipc::recv_raw(channel, caller.as_u64())?;
-    let ptr = NonNull::new(raw.ptr).ok_or(KapiError::InvalidHandle)?;
-    exchange_transfer_raw(
-        ptr,
-        kernel_api::ipc::DomainId::KERNEL,
-        kernel_api::ipc::DomainId::new(caller.as_u64()),
-    )?;
-    raw.owner = caller.as_u64();
-    Ok(raw)
+pub(super) fn recv(channel: ChannelHandle) -> Result<kernel_api::ipc::IpcMessage, KapiError> {
+    let caller = current_subject().domain.as_u64();
+    crate::resource_registry::ipc::recv(channel, caller)
 }

@@ -19,6 +19,7 @@ fn main() {
     let mut content = String::new();
     for input in [
         "src/driver_abi.rs",
+        "src/ipc.rs",
         "src/driver_abi/task.rs",
         "src/driver_abi/time.rs",
         "src/driver_abi/block.rs",

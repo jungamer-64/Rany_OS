@@ -1,10 +1,8 @@
 use alloc::collections::{BTreeMap, VecDeque};
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use kernel_api::abi::driver::AbiRRefRaw;
 use kernel_api::error::KapiError;
-use kernel_api::ipc::ChannelHandle;
+use kernel_api::ipc::{ChannelHandle, DomainId, IpcMessage};
 
 use crate::sync::PoisonLock;
 
@@ -22,7 +20,7 @@ struct ChannelEntry {
 }
 
 struct ChannelState {
-    queue: VecDeque<AbiRRefRaw>,
+    queue: VecDeque<IpcMessage>,
     sender_count: usize,
     receiver_count: usize,
 }
@@ -141,61 +139,58 @@ impl ChannelRegistry {
             }
         }
 
-        // LOOP_PROOF: mode=condition; reason=Every iteration removes one retained message from the finite detached queue before returning its RRef ownership.;
-        while let Some(raw) = drained.pop_front() {
-            drop_abi_rref_raw(raw);
-        }
+        drop(drained);
 
         Some(entry)
     }
 
-    fn send_raw(
+    fn send(
         &self,
         handle: ChannelHandle,
         caller: u64,
-        raw: AbiRRefRaw,
+        mut message: IpcMessage,
     ) -> Result<(), KapiError> {
+        let mut channel_states = self.channels.lock().unwrap_or_else(|e| e.into_inner());
         let entry = self.entry_for_caller(handle.id(), caller)?;
-        if entry.role != ChannelRole::Sender {
-            drop_abi_rref_raw(raw);
+        if entry.role != ChannelRole::Sender || message.owner().as_u64() != caller {
             return Err(KapiError::PermissionDenied);
         }
-        if raw.ptr.is_null() {
-            drop_abi_rref_raw(raw);
-            return Err(KapiError::PermissionDenied);
-        }
-
-        let mut channels = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(channel) = channels.get_mut(&entry.channel_id) else {
-            drop_abi_rref_raw(raw);
-            return Err(KapiError::InvalidHandle);
-        };
+        let channel = channel_states
+            .get_mut(&entry.channel_id)
+            .ok_or(KapiError::InvalidHandle)?;
         if channel.receiver_count == 0 {
-            drop_abi_rref_raw(raw);
             return Err(KapiError::NotFound);
         }
-        channel.queue.push_back(raw);
+        channel
+            .queue
+            .try_reserve(1)
+            .map_err(|_| KapiError::OutOfMemory)?;
+        // Transfer only once publication is infallible. On rejection the
+        // unchanged argument is dropped after the registry lock is released.
+        message.transfer_to(DomainId::KERNEL)?;
+        channel.queue.push_back(message);
         Ok(())
     }
 
-    fn recv_raw(&self, handle: ChannelHandle, caller: u64) -> Result<AbiRRefRaw, KapiError> {
+    fn recv(&self, handle: ChannelHandle, caller: u64) -> Result<IpcMessage, KapiError> {
+        let mut channel_states = self.channels.lock().unwrap_or_else(|e| e.into_inner());
         let entry = self.entry_for_caller(handle.id(), caller)?;
         if entry.role != ChannelRole::Receiver {
             return Err(KapiError::PermissionDenied);
         }
-
-        let mut channels = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(channel) = channels.get_mut(&entry.channel_id) else {
-            return Err(KapiError::InvalidHandle);
-        };
-        let Some(raw) = channel.queue.pop_front() else {
+        let channel = channel_states
+            .get_mut(&entry.channel_id)
+            .ok_or(KapiError::InvalidHandle)?;
+        let Some(message) = channel.queue.front_mut() else {
             return Err(if channel.sender_count == 0 {
                 KapiError::NotFound
             } else {
                 KapiError::ResourceExhausted
             });
         };
-        Ok(raw)
+        // Failed transfer leaves the message queued for receive or cleanup.
+        message.transfer_to(DomainId::new(caller))?;
+        channel.queue.pop_front().ok_or(KapiError::IoError)
     }
 
     fn unregister_owned(&self, id: u64, caller: u64) -> Result<(), KapiError> {
@@ -215,16 +210,16 @@ pub(crate) fn unregister_channel_owned(id: u64, caller: u64) -> Result<(), KapiE
     CHANNEL_REGISTRY.unregister_owned(id, caller)
 }
 
-pub(crate) fn send_raw(
+pub(crate) fn send(
     handle: ChannelHandle,
     caller: u64,
-    raw: AbiRRefRaw,
+    message: IpcMessage,
 ) -> Result<(), KapiError> {
-    CHANNEL_REGISTRY.send_raw(handle, caller, raw)
+    CHANNEL_REGISTRY.send(handle, caller, message)
 }
 
-pub(crate) fn recv_raw(handle: ChannelHandle, caller: u64) -> Result<AbiRRefRaw, KapiError> {
-    CHANNEL_REGISTRY.recv_raw(handle, caller)
+pub(crate) fn recv(handle: ChannelHandle, caller: u64) -> Result<IpcMessage, KapiError> {
+    CHANNEL_REGISTRY.recv(handle, caller)
 }
 
 pub(crate) fn cleanup_owner(owner: u64) -> usize {
@@ -241,16 +236,4 @@ pub(crate) fn cleanup_owner(owner: u64) -> usize {
     }
 
     ids.len()
-}
-
-pub(crate) fn drop_abi_rref_raw(raw: AbiRRefRaw) {
-    let Some(drop_fn) = raw.drop_fn else {
-        return;
-    };
-    let Some(ptr) = NonNull::new(raw.ptr) else {
-        return;
-    };
-    unsafe {
-        drop_fn(ptr.as_ptr(), raw.owner, raw.meta, raw.size, raw.align);
-    }
 }

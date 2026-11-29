@@ -32,7 +32,7 @@ use core::sync::atomic::AtomicBool;
 use kernel_api::abi::driver::{
     AbiBlockDeviceRegistration, AbiDmaAllocation, AbiDmaOperation, AbiDmaRequest, AbiDmaResponse,
     AbiDmaStatus, AbiDriverType, AbiError as AbiErrorCode, AbiMsixVectorInfo,
-    AbiNetPortRegistration, AbiNvmeNamespaceRegistration, AbiRRefRaw, DRIVER_EXPORTS_ABI_VERSION,
+    AbiNetPortRegistration, AbiNvmeNamespaceRegistration, DRIVER_EXPORTS_ABI_VERSION,
     DriverCapabilities as AbiDriverCapabilities, DriverContext as AbiDriverContext,
     DriverEntryFn as AbiEntryFn, DriverExportsV1, DriverVTable as AbiDriverVTable,
     KERNEL_API_ABI_VERSION, KernelApiV4, PackedPciLocation,
@@ -1588,7 +1588,7 @@ extern "C" fn kernel_abi_exchange_alloc_raw(
     }
 }
 
-extern "C" fn kernel_abi_exchange_dealloc_raw(
+unsafe extern "C" fn kernel_abi_exchange_dealloc_raw(
     ptr: *mut u8,
     owner: u64,
     size: usize,
@@ -1597,18 +1597,21 @@ extern "C" fn kernel_abi_exchange_dealloc_raw(
     let Some(ptr) = core::ptr::NonNull::new(ptr) else {
         return AbiErrorCode::InvalidParam as i32;
     };
-    match kernel_api::service::kernel::instance().exchange_dealloc_raw(
-        ptr,
-        kernel_api::ipc::DomainId::new(owner),
-        size,
-        align,
-    ) {
+    // SAFETY: the ABI caller supplies the sole owner of this allocation.
+    match unsafe {
+        kernel_api::service::kernel::instance().exchange_dealloc_raw(
+            ptr,
+            kernel_api::ipc::DomainId::new(owner),
+            size,
+            align,
+        )
+    } {
         Ok(()) => AbiErrorCode::Success as i32,
         Err(err) => AbiErrorCode::from(err) as i32,
     }
 }
 
-extern "C" fn kernel_abi_exchange_transfer_raw(
+unsafe extern "C" fn kernel_abi_exchange_transfer_raw(
     ptr: *mut u8,
     from_owner: u64,
     to_owner: u64,
@@ -1616,11 +1619,14 @@ extern "C" fn kernel_abi_exchange_transfer_raw(
     let Some(ptr) = core::ptr::NonNull::new(ptr) else {
         return AbiErrorCode::InvalidParam as i32;
     };
-    match kernel_api::service::kernel::instance().exchange_transfer_raw(
-        ptr,
-        kernel_api::ipc::DomainId::new(from_owner),
-        kernel_api::ipc::DomainId::new(to_owner),
-    ) {
+    // SAFETY: the ABI caller supplies the sole owner of this allocation.
+    match unsafe {
+        kernel_api::service::kernel::instance().exchange_transfer_raw(
+            ptr,
+            kernel_api::ipc::DomainId::new(from_owner),
+            kernel_api::ipc::DomainId::new(to_owner),
+        )
+    } {
         Ok(()) => AbiErrorCode::Success as i32,
         Err(err) => AbiErrorCode::from(err) as i32,
     }
@@ -1652,26 +1658,33 @@ extern "C" fn kernel_abi_ipc_close_raw(handle: u64) -> i32 {
     }
 }
 
-extern "C" fn kernel_abi_ipc_send_raw(handle: u64, raw: *const AbiRRefRaw) -> i32 {
-    if raw.is_null() {
+unsafe extern "C" fn kernel_abi_ipc_send(handle: u64, slot: *mut core::ffi::c_void) -> i32 {
+    // SAFETY: the ABI caller lends an exclusive initialized Option<IpcMessage>.
+    let Some(slot) = (unsafe { slot.cast::<Option<kernel_api::ipc::IpcMessage>>().as_mut() })
+    else {
         return AbiErrorCode::InvalidParam as i32;
-    }
-    let raw = unsafe { *raw };
-    match kernel_api::service::kernel::instance().ipc_send_raw(ChannelHandle::new(handle), raw) {
+    };
+    let Some(message) = slot.take() else {
+        return AbiErrorCode::InvalidParam as i32;
+    };
+    match kernel_api::service::kernel::instance().ipc_send(ChannelHandle::new(handle), message) {
         Ok(()) => AbiErrorCode::Success as i32,
         Err(err) => AbiErrorCode::from(err) as i32,
     }
 }
 
-extern "C" fn kernel_abi_ipc_recv_raw(handle: u64, out_raw: *mut AbiRRefRaw) -> i32 {
-    if out_raw.is_null() {
+unsafe extern "C" fn kernel_abi_ipc_recv(handle: u64, slot: *mut core::ffi::c_void) -> i32 {
+    // SAFETY: the ABI caller lends an exclusive initialized Option<IpcMessage>.
+    let Some(slot) = (unsafe { slot.cast::<Option<kernel_api::ipc::IpcMessage>>().as_mut() })
+    else {
+        return AbiErrorCode::InvalidParam as i32;
+    };
+    if slot.is_some() {
         return AbiErrorCode::InvalidParam as i32;
     }
-    match kernel_api::service::kernel::instance().ipc_recv_raw(ChannelHandle::new(handle)) {
-        Ok(raw) => {
-            unsafe {
-                *out_raw = raw;
-            }
+    match kernel_api::service::kernel::instance().ipc_recv(ChannelHandle::new(handle)) {
+        Ok(message) => {
+            *slot = Some(message);
             AbiErrorCode::Success as i32
         }
         Err(err) => AbiErrorCode::from(err) as i32,
@@ -1708,8 +1721,8 @@ pub static __exorust_kernel_api_v5: KernelApiV4 = KernelApiV4 {
     exchange_transfer_raw: kernel_abi_exchange_transfer_raw,
     ipc_create_channel_raw: kernel_abi_ipc_create_channel_raw,
     ipc_close_raw: kernel_abi_ipc_close_raw,
-    ipc_send_raw: kernel_abi_ipc_send_raw,
-    ipc_recv_raw: kernel_abi_ipc_recv_raw,
+    ipc_send: kernel_abi_ipc_send,
+    ipc_recv: kernel_abi_ipc_recv,
     register_block_device: kernel_abi_register_block_device,
     unregister_block_device: kernel_abi_unregister_block_device,
     register_nvme_namespace: kernel_abi_register_nvme_namespace,

@@ -191,18 +191,12 @@ extern "C" fn test_kernel_ipc_close_raw(_handle: u64) -> i32 {
 }
 
 #[cfg(test)]
-extern "C" fn test_kernel_ipc_send_raw(
-    _handle: u64,
-    _raw: *const kernel_api::abi::driver::AbiRRefRaw,
-) -> i32 {
+unsafe extern "C" fn test_kernel_ipc_send(_handle: u64, _slot: *mut core::ffi::c_void) -> i32 {
     AbiError::NotSupported as i32
 }
 
 #[cfg(test)]
-extern "C" fn test_kernel_ipc_recv_raw(
-    _handle: u64,
-    _out_raw: *mut kernel_api::abi::driver::AbiRRefRaw,
-) -> i32 {
+unsafe extern "C" fn test_kernel_ipc_recv(_handle: u64, _slot: *mut core::ffi::c_void) -> i32 {
     AbiError::NotSupported as i32
 }
 
@@ -237,8 +231,8 @@ pub static __exorust_kernel_api_v5: KernelApiV4 = KernelApiV4 {
     exchange_transfer_raw: test_kernel_exchange_transfer_raw,
     ipc_create_channel_raw: test_kernel_ipc_create_channel_raw,
     ipc_close_raw: test_kernel_ipc_close_raw,
-    ipc_send_raw: test_kernel_ipc_send_raw,
-    ipc_recv_raw: test_kernel_ipc_recv_raw,
+    ipc_send: test_kernel_ipc_send,
+    ipc_recv: test_kernel_ipc_recv,
     register_block_device: test_kernel_register_block_device,
     unregister_block_device: test_kernel_unregister_block_device,
     register_nvme_namespace: test_kernel_register_nvme_namespace,

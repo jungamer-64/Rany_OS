@@ -11,8 +11,8 @@ extern crate alloc;
 
 use crate::KapiResult;
 use crate::abi::driver::{
-    AbiBlockDeviceRegistration, AbiNetPortRegistration, AbiNvmeNamespaceRegistration, AbiRRefRaw,
-    KernelApiV4, PackedPciLocation,
+    AbiBlockDeviceRegistration, AbiNetPortRegistration, AbiNvmeNamespaceRegistration, KernelApiV4,
+    PackedPciLocation,
 };
 use crate::dma::{CpuDmaLease, DmaAllocationRequest};
 #[cfg(feature = "cell_runtime")]
@@ -21,6 +21,7 @@ use crate::dma::{
     DmaLeaseError, DmaLeaseId, DmaLeaseState, DmaQueueIdentity, DmaQuiesceWitness,
     DmaReconcileWitness, DmaResetWitness,
 };
+use crate::ipc::IpcMessage;
 use crate::ipc::{ChannelHandle, DomainId};
 use crate::mmio::{MmioAcquireError, PciMmioRequest};
 use crate::msix::MsixVectorInfo;
@@ -422,11 +423,14 @@ pub trait KernelServices: Send + Sync {
     /// Returns an error if the supplied configuration is invalid or the required resources cannot be acquired.
     fn exchange_alloc_raw(&self, size: usize, align: usize) -> KapiResult<(NonNull<u8>, DomainId)>;
 
-    /// Deallocate a raw Exchange Heap region on behalf of `owner`.
+    /// Deallocate a raw Exchange Heap region on behalf of its owner.
+    ///
+    /// # Safety
+    /// The caller owns the live allocation with this exact layout and no live payload borrows.
     /// # Errors
     ///
     /// Returns an error if the resource is invalid, still in use, or cannot be released.
-    fn exchange_dealloc_raw(
+    unsafe fn exchange_dealloc_raw(
         &self,
         ptr: NonNull<u8>,
         owner: DomainId,
@@ -435,27 +439,30 @@ pub trait KernelServices: Send + Sync {
     ) -> KapiResult<()>;
 
     /// Transfer Exchange Heap ownership between domains.
+    ///
+    /// # Safety
+    /// The caller holds the sole allocation owner and can update that owner on success.
     /// # Errors
     ///
     /// Returns an error if the request is invalid, required resources are unavailable, or the operation fails.
-    fn exchange_transfer_raw(
+    unsafe fn exchange_transfer_raw(
         &self,
         ptr: NonNull<u8>,
         from: DomainId,
         to: DomainId,
     ) -> KapiResult<()>;
 
-    /// Send a raw zero-copy payload through an IPC channel.
-    /// # Errors
+    /// Send an owned zero-copy payload. The service consumes it on every outcome.
     ///
-    /// Returns an error if the request is invalid or the receiver cannot accept the operation.
-    fn ipc_send_raw(&self, channel: ChannelHandle, raw: AbiRRefRaw) -> KapiResult<()>;
+    /// # Errors
+    /// Returns a channel error if the message cannot be admitted.
+    fn ipc_send(&self, channel: ChannelHandle, message: IpcMessage) -> KapiResult<()>;
 
-    /// Receive a raw zero-copy payload from an IPC channel.
-    /// # Errors
+    /// Receive the next owned zero-copy payload.
     ///
-    /// Returns an error if the request is invalid or the required state cannot be read.
-    fn ipc_recv_raw(&self, channel: ChannelHandle) -> KapiResult<AbiRRefRaw>;
+    /// # Errors
+    /// Returns a channel error if no message can be received.
+    fn ipc_recv(&self, channel: ChannelHandle) -> KapiResult<IpcMessage>;
 
     /// Access time management services
     fn time_service(&self) -> Option<&dyn TimeService>;
@@ -1000,20 +1007,26 @@ mod standalone {
         Ok((ptr, DomainId::new(owner)))
     }
 
-    fn exchange_dealloc_raw(
+    unsafe fn exchange_dealloc_raw(
         ptr: NonNull<u8>,
         owner: DomainId,
         size: usize,
         align: usize,
     ) -> KapiResult<()> {
         let api = require_full_kernel_api()?;
-        let status = (api.exchange_dealloc_raw)(ptr.as_ptr(), owner.as_u64(), size, align);
+        let status =
+            unsafe { (api.exchange_dealloc_raw)(ptr.as_ptr(), owner.as_u64(), size, align) };
         AbiError::from_raw(status).into_result()
     }
 
-    fn exchange_transfer_raw(ptr: NonNull<u8>, from: DomainId, to: DomainId) -> KapiResult<()> {
+    unsafe fn exchange_transfer_raw(
+        ptr: NonNull<u8>,
+        from: DomainId,
+        to: DomainId,
+    ) -> KapiResult<()> {
         let api = require_full_kernel_api()?;
-        let status = (api.exchange_transfer_raw)(ptr.as_ptr(), from.as_u64(), to.as_u64());
+        let status =
+            unsafe { (api.exchange_transfer_raw)(ptr.as_ptr(), from.as_u64(), to.as_u64()) };
         AbiError::from_raw(status).into_result()
     }
 
@@ -1032,18 +1045,21 @@ mod standalone {
         AbiError::from_raw(status).into_result()
     }
 
-    fn ipc_send_raw(channel: ChannelHandle, raw: AbiRRefRaw) -> KapiResult<()> {
+    fn ipc_send(channel: ChannelHandle, message: IpcMessage) -> KapiResult<()> {
         let api = require_full_kernel_api()?;
-        let status = (api.ipc_send_raw)(channel.id(), &raw);
+        let mut slot = Some(message);
+        // SAFETY: the ABI borrows this exclusive, initialized slot only for the call.
+        let status = unsafe { (api.ipc_send)(channel.id(), (&raw mut slot).cast()) };
         AbiError::from_raw(status).into_result()
     }
 
-    fn ipc_recv_raw(channel: ChannelHandle) -> KapiResult<AbiRRefRaw> {
+    fn ipc_recv(channel: ChannelHandle) -> KapiResult<IpcMessage> {
         let api = require_full_kernel_api()?;
-        let mut raw = AbiRRefRaw::default();
-        let status = (api.ipc_recv_raw)(channel.id(), &mut raw);
+        let mut slot: Option<IpcMessage> = None;
+        // SAFETY: the ABI borrows this exclusive, empty slot only for the call.
+        let status = unsafe { (api.ipc_recv)(channel.id(), (&raw mut slot).cast()) };
         AbiError::from_raw(status).into_result()?;
-        Ok(raw)
+        slot.ok_or(KapiError::IoError)
     }
 
     struct StandaloneKernelServices;
@@ -1412,31 +1428,31 @@ mod standalone {
             exchange_alloc_raw(size, align)
         }
 
-        fn exchange_dealloc_raw(
+        unsafe fn exchange_dealloc_raw(
             &self,
             ptr: NonNull<u8>,
             owner: DomainId,
             size: usize,
             align: usize,
         ) -> KapiResult<()> {
-            exchange_dealloc_raw(ptr, owner, size, align)
+            unsafe { exchange_dealloc_raw(ptr, owner, size, align) }
         }
 
-        fn exchange_transfer_raw(
+        unsafe fn exchange_transfer_raw(
             &self,
             ptr: NonNull<u8>,
             from: DomainId,
             to: DomainId,
         ) -> KapiResult<()> {
-            exchange_transfer_raw(ptr, from, to)
+            unsafe { exchange_transfer_raw(ptr, from, to) }
         }
 
-        fn ipc_send_raw(&self, channel: ChannelHandle, raw: AbiRRefRaw) -> KapiResult<()> {
-            ipc_send_raw(channel, raw)
+        fn ipc_send(&self, channel: ChannelHandle, message: IpcMessage) -> KapiResult<()> {
+            ipc_send(channel, message)
         }
 
-        fn ipc_recv_raw(&self, channel: ChannelHandle) -> KapiResult<AbiRRefRaw> {
-            ipc_recv_raw(channel)
+        fn ipc_recv(&self, channel: ChannelHandle) -> KapiResult<IpcMessage> {
+            ipc_recv(channel)
         }
 
         fn time_service(&self) -> Option<&dyn TimeService> {

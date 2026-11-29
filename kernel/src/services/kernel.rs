@@ -9,9 +9,10 @@ use super::net::{
 };
 use super::*;
 use kernel_api::abi::driver::{
-    AbiBlockDeviceRegistration, AbiNetPortRegistration, AbiNvmeNamespaceRegistration, AbiRRefRaw,
+    AbiBlockDeviceRegistration, AbiNetPortRegistration, AbiNvmeNamespaceRegistration,
     PackedPciLocation,
 };
+use kernel_api::ipc::IpcMessage;
 use kernel_api::msix::MsixVectorInfo;
 
 impl KernelServices for KernelServiceHost {
@@ -522,7 +523,7 @@ impl KernelServices for KernelServiceHost {
         super::ipc::exchange_alloc_raw(size, align)
     }
 
-    fn exchange_dealloc_raw(
+    unsafe fn exchange_dealloc_raw(
         &self,
         ptr: NonNull<u8>,
         owner: kernel_api::ipc::DomainId,
@@ -532,7 +533,7 @@ impl KernelServices for KernelServiceHost {
         super::ipc::exchange_dealloc_raw(ptr, owner, size, align)
     }
 
-    fn exchange_transfer_raw(
+    unsafe fn exchange_transfer_raw(
         &self,
         ptr: NonNull<u8>,
         from: kernel_api::ipc::DomainId,
@@ -541,12 +542,12 @@ impl KernelServices for KernelServiceHost {
         super::ipc::exchange_transfer_raw(ptr, from, to)
     }
 
-    fn ipc_send_raw(&self, channel: ChannelHandle, raw: AbiRRefRaw) -> Result<(), KapiError> {
-        super::ipc::send_raw(channel, raw)
+    fn ipc_send(&self, channel: ChannelHandle, message: IpcMessage) -> Result<(), KapiError> {
+        super::ipc::send(channel, message)
     }
 
-    fn ipc_recv_raw(&self, channel: ChannelHandle) -> Result<AbiRRefRaw, KapiError> {
-        super::ipc::recv_raw(channel)
+    fn ipc_recv(&self, channel: ChannelHandle) -> Result<IpcMessage, KapiError> {
+        super::ipc::recv(channel)
     }
 
     fn time_service(&self) -> Option<&dyn kernel_api::service::time::TimeService> {

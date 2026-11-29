@@ -307,6 +307,61 @@ fn test_fs_open_with_token_reclaim() {
     finish_domain(caller);
 }
 
+fn ipc_rejection_receive_and_close_each_consume_their_owner_once() {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropProbe(Arc<AtomicUsize>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let owner = fixture_domain("ipc_owned_message");
+    let drops = Arc::new(AtomicUsize::new(0));
+    {
+        let _guard = crate::task::enter_domain(owner).expect("domain entry");
+        let probe = || RRef::new(DropProbe(drops.clone())).expect("exchange allocation");
+
+        let (sender, receiver) = KERNEL_SERVICE_HOST.ipc_create_channel().expect("channel");
+        let sender_id = sender.id();
+        let receiver_id = receiver.id();
+        probe().send(sender).expect("send owned value");
+        assert!(matches!(
+            RRef::<u64>::recv(ChannelHandle::new(receiver_id)),
+            Err(RRefError::TypeMismatch)
+        ));
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        let slice = RRef::<[u16]>::from_slice_copy(&[2, 3, 5]).expect("exchange slice");
+        let data = slice.as_ptr();
+        slice
+            .send(ChannelHandle::new(sender_id))
+            .expect("send slice");
+        let slice = RRef::<[u16]>::recv(ChannelHandle::new(receiver_id)).expect("receive slice");
+        assert_eq!(slice.as_ptr(), data);
+        assert_eq!(&*slice, &[2, 3, 5]);
+
+        probe()
+            .send(ChannelHandle::new(sender_id))
+            .expect("queue for close");
+        KERNEL_SERVICE_HOST
+            .ipc_close(receiver)
+            .expect("close receiver");
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            probe().send(ChannelHandle::new(sender_id)),
+            Err(RRefError::Kernel(KapiError::NotFound))
+        ));
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        KERNEL_SERVICE_HOST
+            .ipc_close(ChannelHandle::new(sender_id))
+            .expect("close sender");
+    }
+    finish_domain(owner);
+}
+
 pub(crate) fn run_kernel_service_ownership_suite() -> bool {
     authorize_dma_device_for_current_subject_rejects_unbound_domain();
     log::info!(target: "init", "[kernel-test][kapi] case authorize_dma_device_for_current_subject_rejects_unbound_domain ok");
@@ -317,6 +372,8 @@ pub(crate) fn run_kernel_service_ownership_suite() -> bool {
     ipc_close_rejects_foreign_owner();
     log::info!(target: "init", "[kernel-test][kapi] case ipc_close_rejects_foreign_owner ok");
     ipc_send_and_recv_reject_foreign_owner();
+    ipc_rejection_receive_and_close_each_consume_their_owner_once();
+    log::info!(target: "init", "[kernel-test][kapi] case ipc_rejection_receive_and_close_each_consume_their_owner_once ok");
     log::info!(target: "init", "[kernel-test][kapi] case ipc_send_and_recv_reject_foreign_owner ok");
     test_fs_open_with_token_reclaim();
     log::info!(target: "init", "[kernel-test][kapi] case test_fs_open_with_token_reclaim ok");

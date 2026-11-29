@@ -41,6 +41,7 @@ const ABI_DECLARATIONS: &[&str] = &[
     "pub struct AbiNetPortInfo",
     "pub struct AbiMmioGrant",
     "pub struct AbiInterfaceScope",
+    "pub struct IpcMessage",
     "pub struct AbiExportedState",
     "pub struct AbiBlockQueueInfo",
     "pub struct AbiBlockSubmission",
@@ -197,6 +198,7 @@ mod tests {
     fn source() -> String {
         [
             include_str!("../src/driver_abi.rs"),
+            include_str!("../src/ipc.rs"),
             include_str!("../src/driver_abi/task.rs"),
             include_str!("../src/driver_abi/time.rs"),
             include_str!("../src/driver_abi/block.rs"),
@@ -213,6 +215,10 @@ mod tests {
             (
                 "pub struct KernelApiV4 {",
                 "pub struct KernelApiV4 { pub added: u64,",
+            ),
+            (
+                "pub struct IpcMessage {",
+                "pub struct IpcMessage { pub added: u64,",
             ),
             (
                 "pub struct AbiTaskOptions {",
