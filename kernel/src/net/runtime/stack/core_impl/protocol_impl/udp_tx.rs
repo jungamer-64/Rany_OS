@@ -7,47 +7,7 @@
 use super::*;
 use crate::net::payload::PacketPayloadView;
 
-fn payload_checksum(view: &PacketPayloadView<'_>, initial: u32) -> u16 {
-    let mut sum = initial;
-    let mut trailing = None;
-
-    view.for_each_chunk(|chunk| {
-        let mut index = 0usize;
-        if let Some(prev) = trailing.take() {
-            if let Some((&first, rest)) = chunk.split_first() {
-                sum = sum.saturating_add(u16::from_be_bytes([prev, first]) as u32);
-                index = 1;
-                if rest.is_empty() {
-                    return;
-                }
-            } else {
-                trailing = Some(prev);
-                return;
-            }
-        }
-
-        // LOOP_PROOF: mode=bounded; reason=index advances by two through the finite UDP payload chunk, leaving at most one trailing byte.;
-        while index + 1 < chunk.len() {
-            sum = sum.saturating_add(u16::from_be_bytes([chunk[index], chunk[index + 1]]) as u32);
-            index += 2;
-        }
-        if index < chunk.len() {
-            trailing = Some(chunk[index]);
-        }
-    });
-
-    if let Some(last) = trailing {
-        sum = sum.saturating_add(u16::from_be_bytes([last, 0]) as u32);
-    }
-
-    // LOOP_PROOF: mode=condition; reason=Each carry fold reduces the high half of the 32-bit checksum accumulator until it fits in 16 bits.;
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-impl NetworkStack {
+mpl NetworkStack {
     pub(crate) fn resolve_ipv4_next_hop_on(
         &mut self,
         if_id: super::NetIfId,
