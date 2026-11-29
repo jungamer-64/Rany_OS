@@ -463,8 +463,15 @@ fn slugify(input: &str) -> String {
     out
 }
 
+fn release_kernel_requested() -> bool {
+    std::env::var("QEMU_TEST_KERNEL_RELEASE").as_deref() == Ok("1")
+}
+
 fn fullboot_label(config: &RunConfig) -> String {
     let mut label = slugify(&config.profile);
+    if release_kernel_requested() {
+        label.push_str("__release");
+    }
     if config.profile == "scheduler" {
         label.push_str(&format!("__smp{}", config.smp));
     }
@@ -671,26 +678,30 @@ pub fn build_exoloader_efi() -> Result<PathBuf, BuildError> {
 pub fn build_kernel_elf() -> Result<PathBuf, BuildError> {
     let root = workspace_root();
     let target_dir = root.join("target");
+    let mut args = vec![
+        "build",
+        "-p",
+        "rany_kernel",
+        "--target",
+        "x86_64-exorust.json",
+        "--features",
+        "qemu-test-export",
+        "-Z",
+        "json-target-spec",
+        "-Z",
+        "build-std=core,compiler_builtins,alloc",
+        "-Z",
+        "build-std-features=compiler-builtins-mem",
+    ];
+    if release_kernel_requested() {
+        args.push("--release");
+    }
     build_cargo_executable(
         &root,
         &target_dir,
         "build kernel elf",
         "exorust_kernel",
-        &[
-            "build",
-            "-p",
-            "rany_kernel",
-            "--target",
-            "x86_64-exorust.json",
-            "--features",
-            "qemu-test-export",
-            "-Z",
-            "json-target-spec",
-            "-Z",
-            "build-std=core,compiler_builtins,alloc",
-            "-Z",
-            "build-std-features=compiler-builtins-mem",
-        ],
+        &args,
     )
 }
 
@@ -1312,6 +1323,7 @@ fn poll_qemu(
     qemu_stderr_path: PathBuf,
     mut child: std::process::Child,
     qmp_client: Option<QmpClient>,
+    mut boot_started: Option<Instant>,
 ) -> Result<RunReport, RunError> {
     let start = Instant::now();
     let timeout = Duration::from_secs(config.timeout_secs);
@@ -1349,7 +1361,18 @@ fn poll_qemu(
         }
 
         let fatal_complete = observed_fatal_report(config, &log_path);
-        match child.try_wait() {
+        let status = child.try_wait();
+        if let Some(started) = boot_started
+            && std::fs::read(&log_path).is_ok_and(|serial| {
+                let marker = b"[boot] BOOT COMPLETE!";
+                serial.windows(marker.len()).any(|window| window == marker)
+            })
+        {
+            eprintln!("[boot-perf] wall_us={}", started.elapsed().as_micros());
+            boot_started = None;
+        }
+
+        match status {
             Ok(Some(status)) => {
                 let host_exit_code = status.code().unwrap_or(-1);
                 let report = make_report(
@@ -1392,7 +1415,11 @@ fn poll_qemu(
                     start.elapsed(),
                 ));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Ok(None) => thread::sleep(Duration::from_millis(if boot_started.is_some() {
+                10
+            } else {
+                100
+            })),
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1551,6 +1578,8 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
         qemu_cmd.arg(extra);
     }
 
+    let boot_started =
+        (release_kernel_requested() && config.profile == "boot-smoke").then(Instant::now);
     let mut child = qemu_cmd.spawn().map_err(RunError::QemuLaunch)?;
     let qmp_client = match qmp_address {
         Some(address) => match QmpClient::connect(address, Instant::now() + QMP_CONNECT_TIMEOUT) {
@@ -1574,6 +1603,7 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
         qemu_stderr_path,
         child,
         qmp_client,
+        boot_started,
     )
 }
 
@@ -1599,6 +1629,7 @@ mod tests {
             log_path.clone(),
             PathBuf::new(),
             child.unwrap(),
+            None,
             None,
         );
 

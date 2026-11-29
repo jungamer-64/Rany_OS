@@ -77,6 +77,8 @@ enum RuntimeTestBody {
     SchedulerCapacityRetirement,
     SchedulerNumaStealing,
     HeapConcurrentReturns,
+    #[cfg(feature = "qemu-test-export")]
+    Performance(super::performance::Case),
 }
 
 fn kernel_service_ownership_suite(_case_filter: Option<&str>) -> RuntimeTestResult {
@@ -314,6 +316,41 @@ fn case_accepts_nested_filter(profile: &str, case_id: &str) -> bool {
 }
 
 static CASES: &[RuntimeTestCase] = &[
+    #[cfg(feature = "qemu-test-export")]
+    RuntimeTestCase {
+        id: "iommu.performance",
+        body: RuntimeTestBody::Performance(super::performance::Case::Iommu),
+        tier: RuntimeTier::NightlyRequired,
+        group: RuntimeGroup::Iommu,
+    },
+    #[cfg(feature = "qemu-test-export")]
+    RuntimeTestCase {
+        id: "scheduler.performance",
+        body: RuntimeTestBody::Performance(super::performance::Case::Scheduler),
+        tier: RuntimeTier::NightlyRequired,
+        group: RuntimeGroup::Scheduler,
+    },
+    #[cfg(feature = "qemu-test-export")]
+    RuntimeTestCase {
+        id: "mm.performance",
+        body: RuntimeTestBody::Performance(super::performance::Case::Memory),
+        tier: RuntimeTier::NightlyRequired,
+        group: RuntimeGroup::Memory,
+    },
+    #[cfg(feature = "qemu-test-export")]
+    RuntimeTestCase {
+        id: "scheduler.ipc_performance",
+        body: RuntimeTestBody::Performance(super::performance::Case::Ipc),
+        tier: RuntimeTier::NightlyRequired,
+        group: RuntimeGroup::Scheduler,
+    },
+    #[cfg(feature = "qemu-test-export")]
+    RuntimeTestCase {
+        id: "storage.performance",
+        body: RuntimeTestBody::Performance(super::performance::Case::Storage),
+        tier: RuntimeTier::NightlyRequired,
+        group: RuntimeGroup::Storage,
+    },
     RuntimeTestCase {
         id: "scheduler.numa_ready_stealing",
         body: RuntimeTestBody::SchedulerNumaStealing,
@@ -629,9 +666,11 @@ fn fatal_oom(_case_filter: Option<&str>) -> RuntimeTestResult {
             let Ok(layout) = core::alloc::Layout::from_size_align(1usize << 40, 8) else {
                 return RuntimeTestResult::fail("fixture allocation layout is invalid");
             };
+            // Keep the allocation observable under LTO even when the only
+            // normal use of a returned pointer would be deallocation.
             // SAFETY: the layout is valid and nonzero. Any unexpected
             // allocation is returned with that exact layout.
-            let pointer = unsafe { alloc::alloc::alloc(layout) };
+            let pointer = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) });
             if !pointer.is_null() {
                 unsafe { alloc::alloc::dealloc(pointer, layout) };
                 return RuntimeTestResult::fail("fixture unexpectedly allocated one TiB");
@@ -724,6 +763,13 @@ pub async fn run(profile: &str, case_filter: Option<&str>) -> RuntimeRunSummary 
             continue;
         }
 
+        #[cfg(feature = "qemu-test-export")]
+        if matches!(case.body, RuntimeTestBody::Performance(_))
+            && !case_filter.is_some_and(|filter| str_eq(case.id, filter))
+        {
+            continue;
+        }
+
         let pass_filter_to_inner = case_accepts_nested_filter(profile, case.id);
 
         if let Some(filter) = case_filter
@@ -746,6 +792,8 @@ pub async fn run(profile: &str, case_filter: Option<&str>) -> RuntimeRunSummary 
         selected_any = true;
         let result = match case.body {
             RuntimeTestBody::Sync(run) => run(nested_case_filter),
+            #[cfg(feature = "qemu-test-export")]
+            RuntimeTestBody::Performance(workload) => super::performance::run(workload).await,
             RuntimeTestBody::FatalPageFault => fatal_page_fault().await,
             RuntimeTestBody::StorageIntegration => {
                 storage_integration_suite(nested_case_filter).await
@@ -1294,6 +1342,7 @@ unsafe extern "sysv64" {
 
 core::arch::global_asm!(
     r#"
+    .text
     .global rany_scheduler_register_probe
     rany_scheduler_register_probe:
         push rbx

@@ -88,6 +88,7 @@ pub(super) unsafe fn exit(context: &TaskContext, poll: u64) -> ! {
 
 core::arch::global_asm!(
     r#"
+    .text
     .global rany_task_start
     rany_task_start:
         push rbx

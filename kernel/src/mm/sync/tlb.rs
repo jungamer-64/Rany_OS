@@ -22,6 +22,11 @@ static LOCAL_PAGE_FLUSHES: AtomicU64 = AtomicU64::new(0);
 static LOCAL_FULL_FLUSHES: AtomicU64 = AtomicU64::new(0);
 static REMOTE_SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "qemu-test-export")]
+pub(crate) fn remote_shootdown_ipis() -> u64 {
+    REMOTE_SHOOTDOWNS.load(Ordering::Relaxed)
+}
+
 fn remote_targets(topology: &CpuSnapshot, current: CpuId) -> impl Iterator<Item = CpuId> + '_ {
     topology
         .slots()

@@ -9,7 +9,7 @@ use core::arch::global_asm;
 // does not depend on a fixed low-memory stack address.
 global_asm!(
     r#"
-.section .ap_trampoline,"a"
+.pushsection .ap_trampoline,"a"
 .balign 16
 .global __ap_trampoline_start
 .global __ap_trampoline_end
@@ -89,6 +89,7 @@ __ap_patch_gdt:
 __ap_mailbox:
     .zero {mailbox_size}
 __ap_trampoline_end:
+.popsection
 "#,
     gdt_code32_selector = const crate::contract::GDT32_CODE_SELECTOR,
     gdt_data32_selector = const crate::contract::GDT32_DATA_SELECTOR,

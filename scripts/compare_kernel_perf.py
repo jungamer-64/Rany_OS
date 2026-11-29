@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Collect interleaved release full-boot measurements from two worktrees."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+
+SCHEDULER = (("scheduler", "scheduler.performance", 1), ("scheduler", "scheduler.performance", 4))
+ALL_CASES = (
+    ("boot-smoke", "boot.smoke_cmdline_dispatch", 1),
+    *SCHEDULER,
+    ("mm", "mm.performance", 4),
+    ("scheduler", "scheduler.ipc_performance", 1),
+    ("storage", "storage.performance", 4),
+    ("network", "network.zero_copy_benchmark", 4),
+    ("iommu", "iommu.performance", 1),
+)
+
+
+def read_metrics(output, serial):
+    metrics = {}
+    repeated = {}
+    for line in serial.splitlines():
+        if "[kernel-perf]" in line:
+            fields = dict(re.findall(r"(\w+)=([^\s]+)", line.split("[kernel-perf]", 1)[1]))
+            if "status" not in fields:
+                name = fields.pop("workload")
+                values = {key: int(value) for key, value in fields.items()}
+                if values["total_cycles"]:
+                    ops_per_million = values["operations"] * 1_000_000 / values["total_cycles"]
+                    values["ops_per_million_cycles"] = ops_per_million
+                    values["bytes_per_million_cycles"] = ops_per_million * values["bytes_per_op"]
+                metrics[name] = values
+        elif "Zero-copy path record:" in line:
+            fields = dict(re.findall(r"(\w+)=([^\s]+)", line.split("Zero-copy path record:", 1)[1]))
+            name = "/".join(fields.pop(key) for key in ("path", "payload", "burst"))
+            values = {key: int(value) for key, value in fields.items() if re.fullmatch(r"-?\d+", value)}
+            if values["cycles"]:
+                values["bytes_per_1000000_cycles"] = values["bytes"] * 1_000_000 / values["cycles"]
+            for key, value in values.items():
+                repeated.setdefault(name, {}).setdefault(key, []).append(value)
+    for name, fields in repeated.items():
+        metrics[name] = {key: statistics.median(values) for key, values in fields.items()}
+
+    boot = re.search(r"\[boot-perf\] wall_us=(\d+)", output)
+    if boot:
+        metrics["boot_complete"] = {"wall_us": int(boot[1])}
+    return metrics
+
+
+def collect(root, case, log_base):
+    profile, case_id, cpus = case
+    env = os.environ | {
+        "QEMU_TEST_ACCEL": os.environ.get("QEMU_TEST_ACCEL", "tcg"),
+        "QEMU_TEST_KERNEL_RELEASE": "1",
+        "QEMU_TEST_SMP": str(cpus),
+        "QEMU_TEST_MAX_CPUS": str(cpus),
+        "QEMU_TEST_TIMEOUT_SECS": "600" if profile == "network" else "240",
+    }
+    command = ["cargo", "run", "--locked", "-p", "qemu_runner", "--", profile, case_id]
+    run = subprocess.run(
+        command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        encoding="utf-8", errors="replace",
+    )
+    log_base.with_suffix(".runner.log").write_text(run.stdout, encoding="utf-8")
+    if run.returncode:
+        raise RuntimeError(f"{case_id} SMP={cpus} failed, see {log_base.with_suffix('.runner.log')}")
+    serial_path = re.search(r"\(log: ([^\r\n]+)\)\s*$", run.stdout)
+    if not serial_path:
+        raise RuntimeError(f"{case_id}: runner did not report its serial log")
+    serial = Path(serial_path[1]).read_text(encoding="utf-8", errors="replace")
+    log_base.with_suffix(".serial.log").write_text(serial, encoding="utf-8")
+    metrics = read_metrics(run.stdout, serial)
+    if not metrics:
+        raise RuntimeError(f"{case_id}: no performance results in {log_base.with_suffix('.serial.log')}")
+    elf = root / "target" / "x86_64-exorust" / "release" / "exorust_kernel"
+    with elf.open("rb") as image:
+        digest = hashlib.file_digest(image, "sha256").hexdigest()
+    return {"elf_sha256": digest, "elf_bytes": elf.stat().st_size, "metrics": metrics}
+
+
+def compare(pairs, noise):
+    left, right = pairs[0]
+    summary = {}
+    for name in left["metrics"]:
+        fields = {}
+        for field in left["metrics"][name]:
+            values = [(a["metrics"][name][field], b["metrics"][name][field]) for a, b in pairs]
+            noise_values = [
+                abs(b["metrics"][name][field] - a["metrics"][name][field]) for a, b in noise
+            ]
+            fields[field] = {
+                "baseline": statistics.median(a for a, _ in values),
+                "candidate": statistics.median(b for _, b in values),
+                "paired_deltas": [b - a for a, b in values],
+                "same_build_median_abs_delta": statistics.median(noise_values) if noise_values else None,
+            }
+        summary[name] = fields
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", required=True, type=Path)
+    parser.add_argument("--candidate", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--suite", choices=("scheduler", "all"), default="all")
+    parser.add_argument("--case", action="append", choices=sorted({case for _, case, _ in ALL_CASES}))
+    parser.add_argument("--pairs", type=int, default=5)
+    parser.add_argument("--noise-pairs", type=int, default=2)
+    args = parser.parse_args()
+    if args.pairs < 1 or args.noise_pairs < 0:
+        parser.error("require at least one comparison pair and nonnegative noise-pairs")
+    roots = {"a": args.baseline.resolve(), "b": args.candidate.resolve()}
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    report = {}
+    cases = SCHEDULER if args.suite == "scheduler" else ALL_CASES
+    selected = [case for case in cases if not args.case or case[1] in args.case]
+    if not selected:
+        parser.error("--case did not select any case in the requested suite")
+    for case in selected:
+        _, name, cpus = case
+        label = f"{name.replace('.', '-')}-smp{cpus}"
+
+        def run_pair(kind, index, sides):
+            results = {}
+            for side in sides[:: 1 if index % 2 == 0 else -1]:
+                key = "b" if side == "b" else "a"
+                print(f"{label} {kind} {index + 1} {side}", flush=True)
+                stem = output / f"{label}-{kind}-{index + 1}-{side}"
+                results[side] = collect(roots[key], case, stem)
+            return tuple(results[side] for side in sides)
+
+        noise = [run_pair("noise", index, ("a1", "a2")) for index in range(args.noise_pairs)]
+        pairs = [run_pair("compare", index, ("a", "b")) for index in range(args.pairs)]
+        baseline_runs = [run for pair in noise for run in pair] + [a for a, _ in pairs]
+        if len({run["elf_sha256"] for run in baseline_runs}) != 1:
+            raise RuntimeError(f"{label}: baseline changed between runs")
+        if len({b["elf_sha256"] for _, b in pairs}) != 1:
+            raise RuntimeError(f"{label}: candidate changed between runs")
+        report[label] = {"noise": noise, "pairs": pairs, "summary": compare(pairs, noise)}
+        (output / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

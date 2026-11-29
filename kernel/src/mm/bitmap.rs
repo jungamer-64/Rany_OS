@@ -615,6 +615,17 @@ impl HierarchicalBitmap {
         low & (u64::MAX << first)
     }
 
+    /// Skip the occupied prefix of the bitmap word containing `page`.
+    /// This observation is only a search hint. The eventual claim still uses CAS.
+    pub(crate) fn next_candidate_after_collision(&self, page: usize) -> usize {
+        let word = page / BITS_PER_WORD;
+        let Some(detail) = self.detail.get(word) else {
+            return page;
+        };
+        let free = detail.load(Ordering::Acquire) & (u64::MAX << (page % BITS_PER_WORD));
+        (word * BITS_PER_WORD + free.trailing_zeros() as usize).min(self.total_units)
+    }
+
     /// Claims whole word masks, rolling back on a conflicting page of any size.
     pub(crate) fn claim_range(
         &self,

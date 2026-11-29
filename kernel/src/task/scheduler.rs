@@ -311,6 +311,14 @@ impl TaskTable {
             .find(|entry| entry.record.id == *id)
     }
 
+    fn at_slot(&self, slot: usize) -> Option<&TaskEntry> {
+        self.0[slot].as_ref()
+    }
+
+    fn at_slot_mut(&mut self, slot: usize) -> Option<&mut TaskEntry> {
+        self.0[slot].as_mut()
+    }
+
     fn contains_key(&self, id: &TaskId) -> bool {
         self.get(id).is_some()
     }
@@ -352,6 +360,23 @@ impl RunQueue {
     fn contains(&self, slot: usize) -> bool {
         self.0[slot / 64] & (1 << (slot % 64)) != 0
     }
+    fn slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(|(index, mut word)| {
+                core::iter::from_fn(move || {
+                    if word == 0 {
+                        return None;
+                    }
+                    let bit = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    Some(index * u64::BITS as usize + bit)
+                })
+            })
+    }
+
     fn len(&self) -> usize {
         self.0.iter().map(|word| word.count_ones() as usize).sum()
     }
@@ -585,23 +610,20 @@ impl SchedulerState {
     }
 
     fn take_ready(&mut self, cpu: CpuId) -> Option<ScheduledTask> {
-        let entry = self
-            .tasks
-            .values()
-            .filter(|entry| self.queues[cpu.as_usize()].contains(entry.record.stack.slot()))
-            .filter(|entry| {
+        let (slot, _) = self.queues[cpu.as_usize()]
+            .slots()
+            .filter_map(|slot| self.tasks.at_slot(slot).map(|entry| (slot, entry)))
+            .filter(|(_, entry)| {
                 matches!(entry.state, TaskRunState::Interrupted { .. })
                     || entry.record.can_begin_poll()
             })
-            .min_by_key(|entry| (entry.virtual_runtime, entry.record.id))?;
-        let id = entry.record.id;
-        let slot = entry.record.stack.slot();
+            .min_by_key(|(_, entry)| (entry.virtual_runtime, entry.record.id))?;
         self.queues[cpu.as_usize()].remove(slot);
-        self.dispatch(id, cpu)
+        self.dispatch(slot, cpu)
     }
 
-    fn dispatch(&mut self, id: TaskId, cpu: CpuId) -> Option<ScheduledTask> {
-        let entry = self.tasks.get_mut(&id)?;
+    fn dispatch(&mut self, slot: usize, cpu: CpuId) -> Option<ScheduledTask> {
+        let entry = self.tasks.at_slot_mut(slot)?;
         let previous = core::mem::replace(
             &mut entry.state,
             TaskRunState::Running {
@@ -633,7 +655,7 @@ impl SchedulerState {
             return Some(record);
         }
         let node = cpu_node(cpu);
-        let (id, donor) = self
+        let (slot, donor) = self
             .tasks
             .iter()
             .filter_map(|(&id, entry)| {
@@ -648,14 +670,16 @@ impl SchedulerState {
                 }
                 let remote_node = cpu_node(donor);
                 let locality_rank = u8::from(node.is_none() || remote_node != node);
-                Some(((locality_rank, entry.virtual_runtime, id), (id, donor)))
+                Some((
+                    (locality_rank, entry.virtual_runtime, id),
+                    (entry.record.stack.slot(), donor),
+                ))
             })
             .min_by_key(|(key, _)| *key)
             .map(|(_, pair)| pair)?;
-        let slot = self.tasks.get(&id)?.record.stack.slot();
         assert!(self.queues[donor.as_usize()].contains(slot));
         self.queues[donor.as_usize()].remove(slot);
-        self.dispatch(id, cpu)
+        self.dispatch(slot, cpu)
     }
 
     fn suspend_poll(&mut self, id: TaskId, cpu: CpuId, execution: ExecutionContext, fuel: u64) {
@@ -1539,6 +1563,20 @@ mod tests {
             Err(SpawnError::SchedulerUnavailable)
         );
         assert!(scheduler_snapshot().is_none());
+    }
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn run_queue_slots_cover_sparse_words() {
+        let mut queue = RunQueue::new();
+        assert_eq!(queue.slots().next(), None);
+
+        let last = super::super::config::SCHEDULER_CONFIG.max_tasks - 1;
+        for slot in [last, 64, 1, 63] {
+            queue.insert(slot);
+        }
+        queue.remove(64);
+        assert!(queue.slots().eq([1, 63, last]));
     }
 
     fn sparse_runtime() -> crate::cpu::CpuRuntime {

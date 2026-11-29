@@ -56,6 +56,33 @@ Accepted ADR を優先してください。
   [../../kernel/src/profiler/mod.rs](../../kernel/src/profiler/mod.rs)
 - TLB miss、cache miss、branch miss、IPC は PMU / profiler / trace を組み合わせて評価する。
 
+### QEMU release の比較
+
+`QEMU_TEST_KERNEL_RELEASE=1` で、full-boot runner が release カーネルを署名して起動する。
+起動時間は `boot-smoke` のシリアル出力に `BOOT COMPLETE!` が現れるまでのホスト側実時間で、UEFI とシリアルの転送時間を含む。
+
+| プロファイル | 明示指定するケース | 測定区間 |
+| --- | --- | --- |
+| `boot-smoke` | `boot.smoke_cmdline_dispatch` | QEMU 起動からカーネルの起動完了通知まで |
+| `scheduler` | `scheduler.performance` | yield 後の再開と、待機した同一 CPU のタスクを wake してから再開するまで |
+| `mm` | `mm.performance` | 4 KiB フレームの割当・解放、8 ページの連続割当・マッピング、別 CPU でのバッチ解放 |
+| `scheduler` | `scheduler.ipc_performance` | 同一ドメイン内の二つのチャネルを通る 64 B 型付きメッセージの往復 |
+| `storage` | `storage.performance` | MemFS の 4 ページスナップショットと、NVMe・VirtIO の 1 ブロック DMA 読み出し・退役 |
+| `network` | `network.zero_copy_benchmark` | 上記の RX・TX データパス |
+| `iommu` | `iommu.performance` | 実際のリングと完了スロットを通るコマンドの往復。ハンドラは成功を返すテスト用の処理 |
+
+比較する 2 つの作業コピーに同じ計測コードを適用し、それぞれにローカルテスト用の署名鍵を用意する。同じホストで次を実行する。
+
+```sh
+python scripts/compare_kernel_perf.py --baseline /path/to/baseline --candidate /path/to/candidate --output target/performance
+```
+
+`--suite scheduler` はスケジューラの 1・4 vCPU に絞る。既定では基準ビルド同士を 2 組測定後、変更前後を交互の順序で 5 組測定する。
+出力する `summary.json` はカーネル ELF の SHA-256、ペアごとの差、中央値を含む。
+`retained_bytes_delta` はサンプルの前後に PMM が保持するページの差分で、別タスクの活動も含む。
+`tlb_ipis` は同区間の TLB shootdown IPI を送信側で数えた値。
+別 CPU での返却は 32 ページ単位で測る。p50/p99 はバッチ全体の値で、処理量は返却ページ数で算出する。
+
 ## Acceptance Policy
 
 - release artifact は benchmark 結果と build hash を対応付けて記録する。

@@ -745,6 +745,7 @@ extern "C" fn apic_timer_dispatch(frame: *const HardwareInterruptFrame) -> usize
 #[cfg(target_os = "none")]
 core::arch::global_asm!(
     r#"
+    .text
     .global rany_apic_timer_entry
     rany_apic_timer_entry:
         push rax

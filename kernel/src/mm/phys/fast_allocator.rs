@@ -148,7 +148,8 @@ impl FastBitmapAllocator {
                 Err(BitmapError::Occupied { index }) => {
                     // Every candidate overlapping this occupied page is invalid.
                     // Skip its entire prefix instead of rescanning every page.
-                    let after = self.base + (index as u64 + 1) * PAGE_SIZE_4K;
+                    let page = self.bitmap.next_candidate_after_collision(index + 1);
+                    let after = self.base + page as u64 * PAGE_SIZE_4K;
                     candidate = match after.checked_add(align - 1) {
                         Some(next) => next & !(align - 1),
                         None => break,
@@ -238,6 +239,26 @@ mod tests {
             Some(PAGE_SIZE_4K * 63)
         );
     }
+    #[test]
+    fn contiguous_search_skips_occupied_words_and_keeps_the_first_fit() {
+        let page = PAGE_SIZE_4K;
+        let pool = FastBitmapAllocator::try_new(page, 260 * page).unwrap();
+        pool.reserve(page, 130 * page).unwrap();
+        pool.reserve(133 * page, page).unwrap();
+        let available = pool.free_count();
+
+        assert_eq!(
+            pool.allocate_contiguous_below(4 * page, page, 137 * page),
+            Err(AddressPoolError::Exhausted)
+        );
+        assert_eq!(pool.free_count(), available);
+        assert_eq!(
+            pool.allocate_contiguous_below(4 * page, page, 138 * page),
+            Ok(134 * page)
+        );
+        assert_eq!(pool.free_count(), available - 4);
+    }
+
     #[test]
     fn invalid_ranges_and_alignment_do_not_claim_pages() {
         assert!(matches!(
