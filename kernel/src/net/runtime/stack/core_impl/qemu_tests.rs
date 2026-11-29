@@ -626,10 +626,13 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
 }
 
 fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
-    use crate::net::l4::socket::{Socket, bind_udp_dual_stack_in};
+    use crate::net::l4::socket::{Socket, bind_udp_dual_stack_in, register_raw_scope_in};
     use crate::net::runtime::command::{IngressCommand, RuntimeCommand};
     use crate::net::runtime::command_handler::RuntimeCommandHandler;
     use crate::net::runtime::manager::{self, PrimaryPreference};
+    use crate::net::security::firewall::{
+        FirewallAction, FirewallDirection, set_default_policy_in,
+    };
     use crate::net::types::InterfaceScope;
 
     let runtime = crate::net::runtime::create_runtime().expect("network runtime");
@@ -732,6 +735,37 @@ fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
     assert_eq!(
         PacketPayloadView::new(&payload).read_array::<8>(0),
         Some(*b"fragment")
+    );
+
+    let raw = Socket::new_raw_in(runtime);
+    register_raw_scope_in(runtime, InterfaceScope::Pinned(if_id), raw.socket_id())
+        .expect("scope the RAW endpoint");
+    set_default_policy_in(runtime, FirewallDirection::Ingress, FirewallAction::Deny)
+        .expect("block ingress");
+    let _ = ingress(0, false, &datagram, 0);
+    assert!(
+        raw.try_recv_raw_payload().is_err(),
+        "apply the firewall before RAW delivery"
+    );
+    set_default_policy_in(runtime, FirewallDirection::Ingress, FirewallAction::Allow)
+        .expect("allow ingress to RAW");
+    let _ = ingress(0, true, &datagram[..8], 0);
+    assert!(
+        raw.try_recv_raw_payload().is_err(),
+        "RAW waits for reassembly"
+    );
+    let _ = ingress(1, false, &datagram[8..], 0);
+    let (original, received_if) = raw
+        .try_recv_raw_payload()
+        .expect("RAW receives the datagram");
+    assert_eq!(received_if, if_id);
+    assert_eq!(
+        PacketPayloadView::new(&original).read_array::<16>(20),
+        Some(datagram)
+    );
+    assert!(
+        endpoint.try_recv_udp_payload().is_err(),
+        "RAW has delivery precedence"
     );
 }
 
