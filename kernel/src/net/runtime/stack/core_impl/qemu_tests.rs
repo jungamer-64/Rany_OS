@@ -191,8 +191,11 @@ fn timeout_retries_after_queue_loss_and_manager_contention() {
     let dirty = queue.recv().expect("timeout retry command");
     let manager_guard = runtime.context().manager.lock().expect("lock manager");
     assert!(matches!(
-        crate::net::runtime::command_handler::RuntimeCommandHandler::new()
-            .handle_event_with_stack_in(runtime, dirty, &mut stack),
+        crate::net::runtime::command_handler::RuntimeCommandHandler::new().dispatch(
+            runtime,
+            dirty,
+            Some(&mut stack)
+        ),
         crate::net::runtime::command_handler::EventHandleResult::Success
     ));
     assert!(stack.needs_interface_topology_revision(changed_revision));
@@ -201,8 +204,11 @@ fn timeout_retries_after_queue_loss_and_manager_contention() {
     stack.process_timeouts();
     let dirty = queue.recv().expect("contention retry command");
     assert!(matches!(
-        crate::net::runtime::command_handler::RuntimeCommandHandler::new()
-            .handle_event_with_stack_in(runtime, dirty, &mut stack),
+        crate::net::runtime::command_handler::RuntimeCommandHandler::new().dispatch(
+            runtime,
+            dirty,
+            Some(&mut stack)
+        ),
         crate::net::runtime::command_handler::EventHandleResult::Success
     ));
     assert!(!stack.needs_interface_topology_revision(changed_revision));
@@ -604,10 +610,10 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
     };
     let payload = front.try_append(remainder).expect("segmented IPv6 payload");
     let handler = crate::net::runtime::command_handler::RuntimeCommandHandler::new();
-    let _ = handler.handle_event_with_stack_in(
+    let _ = handler.dispatch(
         runtime,
         RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 { if_id, payload }),
-        &mut stack,
+        Some(&mut stack),
     );
     let (received_if, _, _, payload) = socket.try_recv_udp_payload().expect("allowed UDP delivery");
     assert_eq!(received_if, if_id);
@@ -673,13 +679,13 @@ fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
         packet[10..12].copy_from_slice(&checksum.to_be_bytes());
         packet[IPV4..].copy_from_slice(datagram);
         let backing = packet.as_ptr().wrapping_add(IPV4 + data_offset);
-        let _ = handler.handle_event_with_stack_in(
+        let _ = handler.dispatch(
             runtime,
             RuntimeCommand::Ingress(IngressCommand::Packet {
                 if_id,
                 packet: frame,
             }),
-            &mut stack,
+            Some(&mut stack),
         );
         backing
     };

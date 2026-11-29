@@ -31,7 +31,7 @@ impl RuntimeCommandHandler {
         finish_command(reply, v4.is_some() || v6.is_some())
     }
 
-    pub(super) fn handle_query_event_with_stack(
+    pub(super) fn handle_query_event(
         &self,
         runtime: NetRuntimeHandle,
         event: RuntimeCommand,

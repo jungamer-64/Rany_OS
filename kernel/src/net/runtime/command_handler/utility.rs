@@ -7,26 +7,26 @@ use crate::net::l2::ethernet::MacAddress;
 use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::RuntimeCommand;
-use crate::net::runtime::command_handler::common::finish_command;
+use crate::net::runtime::command_handler::common::{finish_command, with_stack};
 use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
 use crate::net::runtime::manager::NetIfId;
 
 impl RuntimeCommandHandler {
-    pub(super) fn handle_utility_event_with_stack(
+    pub(super) fn handle_utility_event(
         &self,
         runtime: NetRuntimeHandle,
         event: RuntimeCommand,
-        stack: &mut crate::net::runtime::stack::NetworkStack,
+        stack: Option<&mut crate::net::runtime::stack::NetworkStack>,
     ) -> EventHandleResult {
         match event {
             RuntimeCommand::Control(crate::net::runtime::command::ControlCommand::ArpProbe {
                 if_id,
                 target_ip,
-            }) => {
+            }) => with_stack(stack, |stack| {
                 let ip = crate::net::l3::ipv4::Ipv4Address::new(target_ip);
                 stack.send_arp_probe_on(if_id, ip);
                 EventHandleResult::Success
-            }
+            }),
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::GetPrimaryInterfaceConfig { reply },
             ) => {
@@ -56,14 +56,17 @@ impl RuntimeCommandHandler {
                 crate::net::api::config::interface_stats_snapshot_with_stack_in(
                     runtime,
                     NetIfId(if_id),
-                    Some(stack),
+                    stack.as_deref(),
                 ),
             ),
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::ListInterfaceStats { reply },
             ) => finish_command(
                 reply,
-                crate::net::api::config::list_interface_stats_with_stack_in(runtime, Some(stack)),
+                crate::net::api::config::list_interface_stats_with_stack_in(
+                    runtime,
+                    stack.as_deref(),
+                ),
             ),
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::ListInterfaces { reply },
@@ -145,8 +148,8 @@ impl RuntimeCommandHandler {
                 crate::net::runtime::command::ControlCommand::GetArpCache { reply },
             ) => {
                 let entries: alloc::vec::Vec<_> = stack
-                    .arp_cache()
-                    .iter()
+                    .into_iter()
+                    .flat_map(|stack| stack.arp_cache().into_iter())
                     .map(|(ip, mac)| crate::net::api::connections::ArpCacheEntry {
                         ip: *ip.as_bytes(),
                         mac: *mac.as_bytes(),
@@ -159,23 +162,23 @@ impl RuntimeCommandHandler {
                 if_id,
                 ip,
                 mac,
-            }) => {
+            }) => with_stack(stack, |stack| {
                 let now = crate::time::get_uptime_ms();
                 let ipv4 = crate::net::l3::ipv4::Ipv4Address::new(ip);
                 let mac_addr = MacAddress::new(mac);
                 stack.arp_cache_insert_on(if_id, ipv4, mac_addr, now);
                 EventHandleResult::Success
-            }
+            }),
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::NeighborResolvedV4 { if_id, ip, mac },
-            ) => {
+            ) => with_stack(stack, |stack| {
                 let now = crate::time::get_uptime_ms();
                 let ipv4 = crate::net::l3::ipv4::Ipv4Address::new(ip);
                 let mac_addr = crate::net::l2::ethernet::MacAddress::new(mac);
                 stack.arp_cache_insert_on(if_id, ipv4, mac_addr, now);
                 stack.drain_arp_pending_on(if_id, &ipv4);
                 EventHandleResult::Success
-            }
+            }),
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::NeighborCacheV6 {
                     if_id,
@@ -183,10 +186,10 @@ impl RuntimeCommandHandler {
                     update,
                     observed_at,
                 },
-            ) => {
+            ) => with_stack(stack, |stack| {
                 stack.apply_ndp_peer_update(if_id, ip, update, observed_at);
                 EventHandleResult::Success
-            }
+            }),
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::GetUdpEndpoints { reply },
             ) => finish_command(
@@ -195,7 +198,7 @@ impl RuntimeCommandHandler {
             ),
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::InterfaceTopologyDirty { revision },
-            ) => {
+            ) => with_stack(stack, |stack| {
                 if !stack.needs_interface_topology_revision(revision) {
                     return EventHandleResult::Success;
                 }
@@ -206,7 +209,7 @@ impl RuntimeCommandHandler {
                     stack.reconcile_interface_topology(topology);
                 }
                 EventHandleResult::Success
-            }
+            }),
             _ => EventHandleResult::ProtocolError(EndpointError::InvalidStateTransition),
         }
     }

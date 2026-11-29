@@ -11,95 +11,45 @@ use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
 use crate::net::runtime::transport::tcp_table_in;
 
-/// ネットワークイベント処理タスク（完全非同期版）
-///
-/// 【完全非同期化】イベントキュー経由でプロトコルスタックにアクセスする。
-/// NETWORK_STACKのロック取得はこのタスク内でのみ行われ、
-/// 他の全てのネットワーク操作はイベントキュー経由で非同期にオフロードされる。
-///
-/// ## ロック取得の設計方針
-/// - スタックロックは1回のバッチ処理で取得し、バッチ内の全イベントを処理
-/// - バッチサイズに上限を設け、長時間のロック保持によるスターベーションを防止
-/// - バッチ間でロックを解放し、yield_now()で他のタスクに実行機会を与える
-/// - ISR内でwake()を直接呼ばない（設計書準拠: 2段階Wake方式）
+/// Each CPU drains its own command queue. The stack guard ends at the
+/// batch boundary, before a full batch yields or the worker awaits more work.
 pub(crate) async fn runtime_command_task_in(
     runtime: NetRuntimeHandle,
     resources: alloc::sync::Arc<super::context::NetCpuResources>,
 ) {
     log::info!(
-        "[NET] runtime_command_task started on CPU {} (fully async)",
+        "[NET] network command worker started on CPU {}",
         resources.cpu_id
     );
-    log::info!("[NET][boot] runtime_command_task stage: awaiting first event batch");
     super::command::mark_command_task_running(&resources);
 
-    /// 1回のバッチで処理するイベントの最大数
-    /// ロック保持時間を制限し、他タスクのスターベーションを防止
     const MAX_BATCH_SIZE: usize = 128;
-
     let handler = RuntimeCommandHandler::new();
 
-    // LOOP_PROOF: mode=event; reason=Each iteration awaits a command and consumes a bounded batch, releasing the stack guard before yielding.;
+    // LOOP_PROOF: mode=event; reason=Each iteration awaits a command and consumes one bounded batch, releasing the stack guard before yielding.;
     loop {
-        let Some(event) = resources.command_queue.wait_for_events().await else {
+        let Some(first) = resources.command_queue.wait_for_events().await else {
             super::command::mark_command_task_stopped(&resources);
             return;
         };
-
-        // The lock result and its preemption guard end before the yield point.
-        // Return the unhandled command when the stack is unavailable.
-        let handled = {
-            if let Ok(mut stack_guard) = resources.stack.lock() {
-                if let Some(ref mut stack) = *stack_guard {
-                    let result = handler.handle_event_with_stack_in(runtime, event, stack);
-                    process_handle_result(runtime, result);
-
-                    let mut batch_count = 1usize;
-                    // LOOP_PROOF: mode=bounded; reason=Every consumed command advances batch_count toward MAX_BATCH_SIZE and an empty queue ends the batch.;
-                    while batch_count < MAX_BATCH_SIZE {
-                        match resources.command_queue.recv() {
-                            Some(batch_event) => {
-                                let result =
-                                    handler.handle_event_with_stack_in(runtime, batch_event, stack);
-                                process_handle_result(runtime, result);
-                                batch_count += 1;
-                            }
-                            None => break,
-                        }
-                    }
-
-                    Ok(batch_count)
-                } else {
-                    Err(event)
-                }
-            } else {
-                Err(event)
+        let count = {
+            let mut guard = resources.stack.lock().ok();
+            let mut stack = guard.as_deref_mut().and_then(Option::as_mut);
+            let mut next = Some(first);
+            let mut count = 0;
+            for _ in 0..MAX_BATCH_SIZE {
+                let Some(event) = next.take().or_else(|| resources.command_queue.recv()) else {
+                    break;
+                };
+                process_handle_result(
+                    runtime,
+                    handler.dispatch(runtime, event, stack.as_deref_mut()),
+                );
+                count += 1;
             }
+            count
         };
-        let event = match handled {
-            Ok(batch_count) => {
-                if batch_count == MAX_BATCH_SIZE {
-                    crate::task::yield_now().await;
-                }
-                continue;
-            }
-            Err(event) => event,
-        };
-
-        let result = handler.handle_event_in(runtime, event);
-        process_handle_result(runtime, result);
-
-        let mut batch_count = 1;
-        // LOOP_PROOF: mode=bounded; reason=Every consumed command advances batch_count toward MAX_BATCH_SIZE and an empty queue ends the batch.;
-        while batch_count < MAX_BATCH_SIZE {
-            let Some(batch_event) = resources.command_queue.recv() else {
-                break;
-            };
-            let result = handler.handle_event_in(runtime, batch_event);
-            process_handle_result(runtime, result);
-            batch_count += 1;
-        }
-        if batch_count == MAX_BATCH_SIZE {
+        if count == MAX_BATCH_SIZE {
             crate::task::yield_now().await;
         }
     }

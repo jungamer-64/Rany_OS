@@ -3,6 +3,7 @@
 // ============================================================================
 //! RuntimeCommandHandler ソケット制御/ライフサイクル系メソッド
 
+use super::common::with_stack;
 use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::RuntimeCommand;
@@ -11,11 +12,11 @@ use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHand
 use crate::net::runtime::transport::tcp_table_in;
 
 impl RuntimeCommandHandler {
-    pub(super) fn handle_lifecycle_event_with_stack(
+    pub(super) fn handle_lifecycle_event(
         &self,
         runtime: NetRuntimeHandle,
         event: RuntimeCommand,
-        stack: &mut crate::net::runtime::stack::NetworkStack,
+        stack: Option<&mut crate::net::runtime::stack::NetworkStack>,
     ) -> EventHandleResult {
         match event {
             RuntimeCommand::Control(
@@ -23,7 +24,7 @@ impl RuntimeCommandHandler {
                     if_id,
                     target_ip,
                 },
-            ) => {
+            ) => with_stack(stack, |stack| {
                 let ip = crate::net::l3::ipv4::Ipv4Address::new(target_ip);
                 let current_time = stack.current_time();
                 if let Some(mac) = stack.arp_resolve_on(if_id, ip, current_time) {
@@ -37,13 +38,13 @@ impl RuntimeCommandHandler {
                     stack.send_arp_request_on(if_id, ip);
                 }
                 EventHandleResult::Success
-            }
+            }),
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::NdpResolveRequest {
                     if_id,
                     target_ip,
                 },
-            ) => {
+            ) => with_stack(stack, |stack| {
                 let ip = crate::net::l3::ipv6::Ipv6Address::new(target_ip);
 
                 if ip.is_multicast() {
@@ -69,7 +70,7 @@ impl RuntimeCommandHandler {
                     );
                 }
                 EventHandleResult::Success
-            }
+            }),
             RuntimeCommand::Transport(
                 crate::net::runtime::command::TransportCommand::TcpDial {
                     local,
@@ -78,8 +79,11 @@ impl RuntimeCommandHandler {
                     reply,
                 },
             ) => {
-                let result =
-                    self.make_tcp_connection_with_stack(runtime, local, remote, scope, stack);
+                let result = stack
+                    .ok_or(crate::net::l4::tcp::TcpError::InvalidState)
+                    .and_then(|stack| {
+                        self.make_tcp_connection_with_stack(runtime, local, remote, scope, stack)
+                    });
                 complete_command(reply, result);
                 EventHandleResult::Success
             }
@@ -91,7 +95,8 @@ impl RuntimeCommandHandler {
                 },
             ) => {
                 let ip = crate::net::l3::ipv4::Ipv4Address::new(group);
-                let success = stack.join_multicast_group_on(if_id, ip).is_ok();
+                let success =
+                    stack.is_some_and(|stack| stack.join_multicast_group_on(if_id, ip).is_ok());
                 complete_command(reply, success);
                 EventHandleResult::Success
             }
@@ -103,7 +108,8 @@ impl RuntimeCommandHandler {
                 },
             ) => {
                 let ip = crate::net::l3::ipv4::Ipv4Address::new(group);
-                let success = stack.leave_multicast_group_on(if_id, ip).is_ok();
+                let success =
+                    stack.is_some_and(|stack| stack.leave_multicast_group_on(if_id, ip).is_ok());
                 complete_command(reply, success);
                 EventHandleResult::Success
             }
@@ -115,7 +121,11 @@ impl RuntimeCommandHandler {
                     reply,
                 },
             ) => {
-                let result = self.make_tcp_acceptor_with_stack(runtime, local, scope, backlog);
+                let result = stack
+                    .ok_or(crate::net::l4::tcp::TcpError::InvalidState)
+                    .and_then(|_| {
+                        self.make_tcp_acceptor_with_stack(runtime, local, scope, backlog)
+                    });
                 complete_command(reply, result);
                 EventHandleResult::Success
             }
@@ -123,9 +133,10 @@ impl RuntimeCommandHandler {
                 crate::net::runtime::command::ControlCommand::ProcessLocalTimeouts,
             ) => {
                 // NetworkStack内部タイマーの基準時刻を同期する。
-                let now = crate::task::current_tick();
-                stack.update_time(now);
-                stack.process_timeouts();
+                if let Some(stack) = stack {
+                    stack.update_time(crate::task::current_tick());
+                    stack.process_timeouts();
+                }
 
                 // ICMP Echo待ちの期限切れエントリをクリーンアップ
                 crate::net::api::icmp::cleanup_icmp_echo_waiters_in(runtime);
@@ -138,14 +149,19 @@ impl RuntimeCommandHandler {
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::ProcessGlobalTimeouts,
             ) => {
-                if let Err(error) = stack.maintain_ipv6_addresses(crate::task::current_tick()) {
+                let has_stack = stack.is_some();
+                if let Some(stack) = stack
+                    && let Err(error) = stack.maintain_ipv6_addresses(crate::task::current_tick())
+                {
                     log::warn!("[NET] IPv6 topology maintenance failed: {:?}", error);
                 }
                 // --- RFC Compliance: Process TCP periodic tasks ---
                 // 1. TCB table maintenance (RTO, TimeWait, FinWait2, etc.)
                 tcp_table_in(runtime).tick(runtime);
                 // 2. Delayed ACK flushing (RFC 1122 Section 4.2.3.2)
-                crate::net::l4::tcp::tcp_rx::flush_delayed_acks_in(runtime);
+                if has_stack {
+                    crate::net::l4::tcp::tcp_rx::flush_delayed_acks_in(runtime);
+                }
                 EventHandleResult::Success
             }
             _ => EventHandleResult::ProtocolError(EndpointError::InvalidStateTransition),

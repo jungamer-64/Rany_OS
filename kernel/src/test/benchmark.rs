@@ -468,7 +468,7 @@ fn drain_runtime_commands(
                 .ok_or("benchmark stack is not initialized")?;
             // LOOP_PROOF: mode=condition; reason=This benchmark drain consumes each admitted command until the queue is empty, with handler failure returning immediately.;
             while let Some(command) = resources.command_queue.recv() {
-                let result = handler.handle_event_with_stack_in(runtime, command, core_stack);
+                let result = handler.dispatch(runtime, command, Some(core_stack));
                 if !matches!(
                     result,
                     crate::net::runtime::command_handler::EventHandleResult::Success

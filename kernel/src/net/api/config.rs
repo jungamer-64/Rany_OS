@@ -193,13 +193,6 @@ pub(crate) fn list_interface_configs_from_runtime_in(
         .collect()
 }
 
-pub(crate) fn get_interface_stats_without_stack_in(
-    runtime: NetRuntimeHandle,
-    if_id: NetIfId,
-) -> Option<InterfaceStatsSnapshot> {
-    interface_stats_snapshot_with_stack_in(runtime, if_id, None)
-}
-
 pub(crate) fn list_interface_stats_with_stack_in(
     runtime: NetRuntimeHandle,
     stack: Option<&stack::NetworkStack>,

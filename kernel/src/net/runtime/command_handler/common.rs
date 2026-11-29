@@ -55,3 +55,14 @@ pub(super) fn finish_command<T: CommandReplyPayload>(
     crate::net::runtime::command::complete_command(reply, value);
     EventHandleResult::Success
 }
+
+#[inline]
+pub(super) fn with_stack(
+    stack: Option<&mut crate::net::runtime::stack::NetworkStack>,
+    run: impl FnOnce(&mut crate::net::runtime::stack::NetworkStack) -> EventHandleResult,
+) -> EventHandleResult {
+    match stack {
+        Some(stack) => run(stack),
+        None => EventHandleResult::ProtocolError(EndpointError::ResourceExhausted),
+    }
+}

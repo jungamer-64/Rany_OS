@@ -16,15 +16,6 @@ use crate::net::runtime::transport::tcp_table_in;
 use kernel_api::resource::net::PacketPayload;
 
 impl RuntimeCommandHandler {
-    pub(super) fn handle_tcp_data_ready_with_stack(
-        &self,
-        runtime: NetRuntimeHandle,
-        fd: SocketId,
-        _stack: &mut crate::net::runtime::stack::NetworkStack,
-    ) -> EventHandleResult {
-        self.handle_data_ready_in(runtime, fd)
-    }
-
     pub(super) fn handle_data_ready_in(
         &self,
         runtime: NetRuntimeHandle,

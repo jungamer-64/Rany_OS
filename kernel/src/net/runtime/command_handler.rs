@@ -7,13 +7,12 @@
 
 // Building block: Socket handler implementation
 
-use alloc::vec::Vec;
-
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId};
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::command::RuntimeCommand;
-use crate::net::runtime::manager::NetIfId;
-use crate::net::runtime::transport::tcp_table_in;
+use crate::net::runtime::command::{
+    ControlCommand, IngressCommand, RuntimeCommand, TransportCommand,
+};
+use crate::net::runtime::stack::NetworkStack;
 use kernel_api::resource::net::PacketPayload;
 
 mod common;
@@ -28,240 +27,146 @@ mod utility;
 
 pub use self::common::EventHandleResult;
 
-use self::common::finish_command;
+use self::common::with_stack;
 
-/// ネットワークイベントハンドラ
-/// プロトコルスタック（TCP/UDP）と連携する
-pub struct RuntimeCommandHandler {
-    /// ソケットマネージャへの参照を使用
-    _marker: core::marker::PhantomData<()>,
-}
+#[derive(Default)]
+pub(crate) struct RuntimeCommandHandler;
 
 impl RuntimeCommandHandler {
-    /// 新規ハンドラ作成
-    pub fn new() -> Self {
-        Self {
-            _marker: core::marker::PhantomData,
-        }
+    pub(crate) const fn new() -> Self {
+        Self
     }
 
-    pub fn handle_event_with_stack_in(
+    pub(crate) fn dispatch(
         &self,
         runtime: NetRuntimeHandle,
         event: RuntimeCommand,
-        stack: &mut crate::net::runtime::stack::NetworkStack,
+        mut stack: Option<&mut NetworkStack>,
     ) -> EventHandleResult {
-        stack.refresh_interface_topology();
+        if let Some(stack) = stack.as_deref_mut() {
+            stack.refresh_interface_topology();
+        }
+
         match event {
-            RuntimeCommand::Ingress(crate::net::runtime::command::IngressCommand::Packet {
-                if_id,
-                packet,
-            }) => {
-                self.receive_frame(runtime, if_id, packet, stack);
-                EventHandleResult::Success
-            }
-            RuntimeCommand::Ingress(
-                crate::net::runtime::command::IngressCommand::ReassembledIpv6 { if_id, payload },
-            ) => {
-                self.receive_reassembled_ipv6(runtime, if_id, payload, stack);
-                EventHandleResult::Success
-            }
-            RuntimeCommand::Transport(
-                crate::net::runtime::command::TransportCommand::TcpDataReady { socket_id },
-            ) => self.handle_tcp_data_ready_with_stack(runtime, socket_id, stack),
-            RuntimeCommand::Transport(
-                crate::net::runtime::command::TransportCommand::UdpSendTo {
-                    socket_id,
-                    payload,
-                    remote,
-                },
-            ) => self.handle_send_to_with_stack(runtime, socket_id, remote, payload, stack),
-            raw_event @ RuntimeCommand::Transport(
-                crate::net::runtime::command::TransportCommand::RawSend { .. },
-            ) => self.handle_raw_event_with_stack(runtime, raw_event, stack),
-            RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::IcmpEchoRequest { target, sequence },
-            ) => {
-                let target_ip = crate::net::l3::ipv4::Ipv4Address::new(target);
-                let Ok(if_id) = crate::net::runtime::manager::resolve_ipv4_interface_in(
-                    runtime,
-                    crate::net::types::InterfaceScope::Any,
-                    target_ip,
-                ) else {
-                    return EventHandleResult::ProtocolError(EndpointError::NetworkUnreachable);
-                };
-                match stack.send_icmp_echo_request_on(if_id, target_ip, sequence) {
-                    Ok(_send_time) => EventHandleResult::Success,
-                    Err(_) => EventHandleResult::ProtocolError(EndpointError::ResourceExhausted),
+            RuntimeCommand::Ingress(event) => with_stack(stack, |stack| {
+                match event {
+                    IngressCommand::Packet { if_id, packet } => {
+                        self.receive_frame(runtime, if_id, packet, stack);
+                    }
+                    IngressCommand::ReassembledIpv6 { if_id, payload } => {
+                        self.receive_reassembled_ipv6(runtime, if_id, payload, stack);
+                    }
                 }
+                EventHandleResult::Success
+            }),
+            RuntimeCommand::Transport(TransportCommand::TcpDataReady { socket_id }) => {
+                self.handle_data_ready_in(runtime, socket_id)
             }
-            RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::IcmpEchoReply {
-                    source,
-                    sequence,
-                    rtt_us,
-                },
-            ) => {
-                // ICMP応答をFutureレジストリに通知（スタックロック保持版）
+            RuntimeCommand::Transport(TransportCommand::CloseSocket { socket_id }) => {
+                self.handle_close_in(runtime, socket_id)
+            }
+            RuntimeCommand::Transport(TransportCommand::UdpSendTo {
+                socket_id,
+                payload,
+                remote,
+            }) => with_stack(stack, |stack| {
+                self.handle_send_to_with_stack(runtime, socket_id, remote, payload, stack)
+            }),
+            RuntimeCommand::Transport(TransportCommand::RawSend { command, reply }) => {
+                self.handle_raw_send_command(runtime, stack, command, reply)
+            }
+            RuntimeCommand::Control(ControlCommand::IcmpEchoRequest { target, sequence }) => {
+                with_stack(stack, |stack| {
+                    let target_ip = crate::net::l3::ipv4::Ipv4Address::new(target);
+                    let Ok(if_id) = crate::net::runtime::manager::resolve_ipv4_interface_in(
+                        runtime,
+                        crate::net::types::InterfaceScope::Any,
+                        target_ip,
+                    ) else {
+                        return EventHandleResult::ProtocolError(EndpointError::NetworkUnreachable);
+                    };
+                    match stack.send_icmp_echo_request_on(if_id, target_ip, sequence) {
+                        Ok(_) => EventHandleResult::Success,
+                        Err(_) => {
+                            EventHandleResult::ProtocolError(EndpointError::ResourceExhausted)
+                        }
+                    }
+                })
+            }
+            RuntimeCommand::Control(ControlCommand::IcmpEchoReply {
+                source,
+                sequence,
+                rtt_us,
+            }) => {
                 crate::net::api::icmp::notify_icmp_echo_reply_in(runtime, source, sequence, rtt_us);
                 EventHandleResult::Success
             }
-            lifecycle_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ArpResolveRequest { .. },
+            RuntimeCommand::Control(ControlCommand::DhcpRelease { reply }) => {
+                self.handle_dhcp_release(runtime, reply, stack)
+            }
+            RuntimeCommand::Transport(
+                TransportCommand::TcpDial { .. } | TransportCommand::TcpBind { .. },
             )
-            | lifecycle_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::NdpResolveRequest { .. },
-            )
-            | lifecycle_event @ RuntimeCommand::Transport(
-                crate::net::runtime::command::TransportCommand::TcpDial { .. },
-            )
-            | lifecycle_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::MulticastJoin { .. },
-            )
-            | lifecycle_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::MulticastLeave { .. },
-            )
-            | lifecycle_event @ RuntimeCommand::Transport(
-                crate::net::runtime::command::TransportCommand::TcpBind { .. },
-            )
-            | lifecycle_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ProcessLocalTimeouts,
-            ) => self.handle_lifecycle_event_with_stack(runtime, lifecycle_event, stack),
-            // ================================================================
-            // Async utility events (with stack)
-            // ================================================================
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ArpProbe { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::GetPrimaryInterfaceConfig { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::GetInterfaceConfig { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ListInterfaceConfigs { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::GetInterfaceStats { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ListInterfaceStats { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ListInterfaces { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::GetNetworkSnapshot { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::GetNetworkRecentEvents { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::FirewallEnable { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::FirewallDisable { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::FirewallStatus { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::FirewallListRules { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::FirewallStats { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::FirewallAddRule { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::FirewallRemoveRule { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::FirewallClearRules { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::FirewallSetDefaultPolicy { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::GetArpCache { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ArpInsert { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::GetUdpEndpoints { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::InterfaceTopologyDirty { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::NeighborResolvedV4 { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            utility_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::NeighborCacheV6 { .. },
-            ) => self.handle_utility_event_with_stack(runtime, utility_event, stack),
-            lifecycle_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ProcessGlobalTimeouts,
-            ) => self.handle_lifecycle_event_with_stack(runtime, lifecycle_event, stack),
-
-            // ============================================================
-            // 非同期DHCP/TCP クエリ（スタックロック保持中に処理）
-            // ============================================================
-            query_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::GetDhcpState { .. },
-            ) => self.handle_query_event_with_stack(runtime, query_event),
-            query_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ListDhcpStates { .. },
-            ) => self.handle_query_event_with_stack(runtime, query_event),
-            query_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::DhcpRenew { .. },
-            ) => self.handle_query_event_with_stack(runtime, query_event),
+            | RuntimeCommand::Control(
+                ControlCommand::ArpResolveRequest { .. }
+                | ControlCommand::NdpResolveRequest { .. }
+                | ControlCommand::MulticastJoin { .. }
+                | ControlCommand::MulticastLeave { .. }
+                | ControlCommand::ProcessLocalTimeouts
+                | ControlCommand::ProcessGlobalTimeouts,
+            ) => self.handle_lifecycle_event(runtime, event, stack),
             RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::DhcpRelease { reply },
-            ) => self.handle_dhcp_release(runtime, reply, Some(stack)),
-            query_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::DhcpDiscover { .. },
-            ) => self.handle_query_event_with_stack(runtime, query_event),
-            query_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::DhcpInform { .. },
-            ) => self.handle_query_event_with_stack(runtime, query_event),
-            query_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::DhcpLastDeclined { .. },
-            ) => self.handle_query_event_with_stack(runtime, query_event),
-            query_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::DhcpLastReleased { .. },
-            ) => self.handle_query_event_with_stack(runtime, query_event),
-            query_event @ RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::GetTcpConnections { .. },
-            ) => self.handle_query_event_with_stack(runtime, query_event),
-
-            // その他のイベントはスタック非依存（再帰的ロック取得を回避）
-            other => self.handle_event_stackless_in(runtime, other),
+                ControlCommand::GetDhcpState { .. }
+                | ControlCommand::ListDhcpStates { .. }
+                | ControlCommand::DhcpRenew { .. }
+                | ControlCommand::DhcpDiscover { .. }
+                | ControlCommand::DhcpInform { .. }
+                | ControlCommand::DhcpLastDeclined { .. }
+                | ControlCommand::DhcpLastReleased { .. }
+                | ControlCommand::GetTcpConnections { .. },
+            ) => self.handle_query_event(runtime, event),
+            RuntimeCommand::Control(
+                ControlCommand::ArpProbe { .. }
+                | ControlCommand::GetPrimaryInterfaceConfig { .. }
+                | ControlCommand::GetInterfaceConfig { .. }
+                | ControlCommand::ListInterfaceConfigs { .. }
+                | ControlCommand::GetInterfaceStats { .. }
+                | ControlCommand::ListInterfaceStats { .. }
+                | ControlCommand::ListInterfaces { .. }
+                | ControlCommand::GetNetworkSnapshot { .. }
+                | ControlCommand::GetNetworkRecentEvents { .. }
+                | ControlCommand::FirewallEnable { .. }
+                | ControlCommand::FirewallDisable { .. }
+                | ControlCommand::FirewallStatus { .. }
+                | ControlCommand::FirewallListRules { .. }
+                | ControlCommand::FirewallStats { .. }
+                | ControlCommand::FirewallAddRule { .. }
+                | ControlCommand::FirewallRemoveRule { .. }
+                | ControlCommand::FirewallClearRules { .. }
+                | ControlCommand::FirewallSetDefaultPolicy { .. }
+                | ControlCommand::GetArpCache { .. }
+                | ControlCommand::ArpInsert { .. }
+                | ControlCommand::GetUdpEndpoints { .. }
+                | ControlCommand::InterfaceTopologyDirty { .. }
+                | ControlCommand::NeighborResolvedV4 { .. }
+                | ControlCommand::NeighborCacheV6 { .. },
+            ) => self.handle_utility_event(runtime, event, stack),
         }
     }
-
-    // IPv6パケットの処理は handle_event_with_stack 内で
-    // stack.process_ipv6_ingress() 経由で処理されるため、
-    // 個別のメソッドは不要。
-    //
-    // ARP/ICMPパケットの処理も同様にNetworkStack側で処理される。
 }
 
-impl Default for RuntimeCommandHandler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Run a command in the calling context, for a command the runtime queue
-/// rejected.
+/// Run a rejected queue command synchronously using the caller's CPU resources.
 pub(crate) fn drive_command_in(
     runtime: NetRuntimeHandle,
     command: RuntimeCommand,
 ) -> EventHandleResult {
-    RuntimeCommandHandler::new().handle_event_in(runtime, command)
+    let stack = crate::net::runtime::stack::stack_in(runtime).ok();
+    let mut guard = stack.as_deref().and_then(|stack| stack.lock().ok());
+    RuntimeCommandHandler::new().dispatch(
+        runtime,
+        command,
+        guard.as_deref_mut().and_then(Option::as_mut),
+    )
 }
 
 /// ネットワークイベント処理の初期化
@@ -269,4 +174,62 @@ pub fn init_network_event_handler() {
     // イベントキューは既に初期化済み（NETWORK_EVENT_QUEUE）
     // runtime_command_task の登録は、scheduler 初期化後の起動シーケンスが担当する。
     log::info!("Network: Event handler initialized");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::l4::tcp::TcpError;
+    use crate::net::runtime::command::new_command_channel_in;
+    use crate::net::runtime::context::tests::runtime_fixture;
+    use crate::net::types::InterfaceScope;
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+
+    #[test]
+    fn unavailable_stack_completes_queued_transport_and_runtime_replies() {
+        let runtime = runtime_fixture();
+        let cpu = runtime
+            .context()
+            .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
+            .expect("bootstrap command queue");
+        let (bind_reply, bind) = new_command_channel_in(runtime);
+        let (firewall_reply, firewall) = new_command_channel_in(runtime);
+        assert!(
+            cpu.command_queue
+                .send(RuntimeCommand::Transport(TransportCommand::TcpBind {
+                    local: EndpointAddr::new([0, 0, 0, 0], 8080),
+                    scope: InterfaceScope::Any,
+                    backlog: 1,
+                    reply: bind_reply,
+                }))
+        );
+        assert!(
+            cpu.command_queue
+                .send(RuntimeCommand::Control(ControlCommand::FirewallStatus {
+                    reply: firewall_reply,
+                }))
+        );
+        let handler = RuntimeCommandHandler::new();
+        for _ in 0..2 {
+            let command = cpu.command_queue.recv().expect("queued command");
+            assert!(matches!(
+                handler.dispatch(runtime, command, None),
+                EventHandleResult::Success
+            ));
+        }
+
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            core::pin::pin!(bind).as_mut().poll(&mut context),
+            Poll::Ready(Err(TcpError::InvalidState))
+        ));
+        let Poll::Ready(status) = core::pin::pin!(firewall).as_mut().poll(&mut context) else {
+            panic!("firewall state should be returned without a CPU stack");
+        };
+        assert_eq!(
+            status,
+            crate::net::api::firewall::firewall_status_text_in(runtime)
+        );
+    }
 }

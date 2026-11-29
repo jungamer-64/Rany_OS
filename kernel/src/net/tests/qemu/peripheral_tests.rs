@@ -714,7 +714,7 @@ fn process_runtime_commands(
                         }),
                     _ => None,
                 };
-                let result = handler.handle_event_with_stack_in(runtime, command, core_stack);
+                let result = handler.dispatch(runtime, command, Some(core_stack));
                 match result {
                     crate::net::runtime::command_handler::EventHandleResult::Success => {}
                     crate::net::runtime::command_handler::EventHandleResult::ProtocolError(
@@ -1219,7 +1219,7 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
             }
             let mut stack = resources.stack.lock().ok()?;
             matches!(
-                handler.handle_event_with_stack_in(runtime, command, stack.as_mut()?),
+                handler.dispatch(runtime, command, stack.as_mut()),
                 crate::net::runtime::command_handler::EventHandleResult::Success
             )
             .then_some(())?;
@@ -1227,7 +1227,7 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
         state_a.update_link(false).ok()?;
         let mut stack = resources.stack.lock().ok()?;
         matches!(
-            handler.handle_event_with_stack_in(runtime, admitted_send?, stack.as_mut()?),
+            handler.dispatch(runtime, admitted_send?, stack.as_mut()),
             crate::net::runtime::command_handler::EventHandleResult::ProtocolError(
                 crate::net::l4::types::EndpointError::NetworkUnreachable
             )

@@ -8,8 +8,7 @@ use crate::net::l3::ipv6::Ipv6Address;
 use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::{
-    CommandReplyTicket, RawIpv4Transport, RawIpv6Transport, RawSendCommand, RuntimeCommand,
-    TransportCommand, complete_command,
+    CommandReplyTicket, RawIpv4Transport, RawIpv6Transport, RawSendCommand, complete_command,
 };
 use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
 use crate::net::runtime::stack::NetworkStack;
@@ -27,13 +26,16 @@ fn finish_raw_send(
 }
 
 impl RuntimeCommandHandler {
-    fn handle_raw_send_command(
+    pub(super) fn handle_raw_send_command(
         &self,
         runtime: NetRuntimeHandle,
-        stack: &mut NetworkStack,
+        stack: Option<&mut NetworkStack>,
         command: RawSendCommand,
         reply: CommandReplyTicket<Result<(), EndpointError>>,
     ) -> EventHandleResult {
+        let Some(stack) = stack else {
+            return finish_raw_send(reply, Err(EndpointError::ResourceExhausted));
+        };
         let result = match command {
             RawSendCommand::Ipv4 {
                 scope,
@@ -102,19 +104,5 @@ impl RuntimeCommandHandler {
             }
         };
         finish_raw_send(reply, result)
-    }
-
-    pub(super) fn handle_raw_event_with_stack(
-        &self,
-        runtime: NetRuntimeHandle,
-        event: RuntimeCommand,
-        stack: &mut NetworkStack,
-    ) -> EventHandleResult {
-        match event {
-            RuntimeCommand::Transport(TransportCommand::RawSend { command, reply }) => {
-                self.handle_raw_send_command(runtime, stack, command, reply)
-            }
-            _ => EventHandleResult::ProtocolError(EndpointError::InvalidStateTransition),
-        }
     }
 }
