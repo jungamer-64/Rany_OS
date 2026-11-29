@@ -1097,7 +1097,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejected_raw_datagrams_return_their_payload_without_retaining_replies() {
+    fn rejected_raw_datagrams_return_their_payload_without_retaining_replies()
+    -> Result<(), &'static str> {
         use crate::net::l4::test_support::packet_fixture_with_data;
         use crate::net::runtime::context::tests::runtime_fixture;
 
@@ -1130,12 +1131,20 @@ mod tests {
             };
             assert_eq!(payload.segments()[0].data().as_ptr(), original);
         }
-        let entries = registry.entries.lock().expect("reply registry");
+        let entries = registry
+            .entries
+            .lock()
+            .map_err(|_| "reply registry poisoned")?;
         assert_eq!(entries.len(), 1);
         assert!(entries.contains_key(&ticket.id));
         drop(entries);
         drop(response);
-        assert!(registry.entries.lock().expect("reply registry").is_empty());
+        let entries = registry
+            .entries
+            .lock()
+            .map_err(|_| "reply registry poisoned")?;
+        assert!(entries.is_empty());
+        Ok(())
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
