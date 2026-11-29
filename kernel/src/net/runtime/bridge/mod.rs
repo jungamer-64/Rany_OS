@@ -170,14 +170,7 @@ pub(super) fn enqueue_received_frame(
     count_interface_packet_in(runtime, if_id, |counters| &counters.rx_packets);
 
     compute_and_set_flow_hash(&mut packet);
-    if crate::net::runtime::command::try_enqueue_command_from_isr_in(
-        runtime,
-        crate::net::runtime::command::RuntimeCommand::Ingress(
-            crate::net::runtime::command::IngressCommand::Packet { if_id, packet },
-        ),
-    )
-    .is_err()
-    {
+    if super::command::try_enqueue_ingress_packet_in(runtime, if_id, packet).is_err() {
         // The rejected command returns the packet to its pool when dropped.
         observability.counters().record_drop();
         observability.trace().push(

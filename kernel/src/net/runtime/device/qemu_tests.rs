@@ -1,9 +1,19 @@
 use super::tx::NetPortTx;
 use super::*;
 use crate::net::runtime::NetRuntimeHandle;
+use alloc::task::Wake;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::task::Waker;
 use kernel_api::resource::net::{PacketByteCount, PacketPayload, PacketRef};
 use kernel_api::service::netdev::NetRxMeta;
+
+struct WakeCounter(AtomicUsize);
+
+impl Wake for WakeCounter {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 struct FakeDriverState {
     bind_calls: AtomicUsize,
@@ -632,8 +642,22 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
             .map(|stats| stats.rx_packets.load(Ordering::Relaxed))
     };
 
+    for _ in 0..NETWORK_EVENT_QUEUE_CAPACITY {
+        if queue.recv().is_none() {
+            break;
+        }
+    }
+    let wakes = Arc::new(WakeCounter(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    let mut wait = queue.wait_for_events();
+    assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
+    let before = wakes.0.load(Ordering::Relaxed);
     assert_eq!(callback.submit_rx(completed(0xd000)), Ok(()));
-    let command = take_frame();
+    assert_eq!(wakes.0.load(Ordering::Relaxed), before + 1);
+    let Poll::Ready(Some(command)) = Pin::new(&mut wait).poll(&mut cx) else {
+        panic!("task completion must be ready after the direct wake");
+    };
     let RuntimeCommand::Ingress(IngressCommand::Packet { packet, .. }) = &command else {
         unreachable!("take_frame returned an Ethernet command");
     };
@@ -644,7 +668,19 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
     assert_eq!(dispatch(command), Some(1));
     assert_eq!(releases.load(Ordering::Relaxed), 1);
 
-    assert_eq!(callback.submit_rx(completed(0xe000)), Ok(()));
+    assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
+    let before = wakes.0.load(Ordering::Relaxed);
+    let received = completed(0xe000);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        {
+            let current = crate::cpu::CurrentCpu::acquire().expect("interrupt injection CPU");
+            let _interrupt = current.enter_interrupt();
+            assert_eq!(callback.submit_rx(received), Ok(()));
+            assert_eq!(wakes.0.load(Ordering::Relaxed), before);
+        }
+        crate::sync::atomic_waker::process_deferred_wakes();
+    });
+    assert_eq!(wakes.0.load(Ordering::Relaxed), before + 1);
     let queued = take_frame();
     manager::set_interface_down_in(runtime, if_id).expect("disable RX interface");
     assert!(dispatch(queued).is_none_or(|received| received == 1));
@@ -975,16 +1011,6 @@ fn stop_during_tx_batch_releases_only_unsubmitted_leases(runtime: NetRuntimeHand
 }
 
 fn tx_wakes_parked_worker_when_the_queue_becomes_nonempty(runtime: NetRuntimeHandle) {
-    use alloc::task::Wake;
-    use core::task::Waker;
-
-    struct WakeCounter(AtomicUsize);
-    impl Wake for WakeCounter {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     let (_, driver) = fake_driver();
     let handle = unpublished_handle(
         runtime,

@@ -7,6 +7,7 @@
 
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::context::{NetCpuResourceError, NetCpuResources};
+use crate::sync::atomic_waker::AtomicWaker;
 use crate::sync::{MpscRingBuffer, PoisonLock, WakerQueue};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -657,12 +658,11 @@ const NETWORK_EVENT_QUEUE_BACKING_CAPACITY: usize = NETWORK_EVENT_QUEUE_CAPACITY
 /// - 固定サイズリングバッファ（実効容量 256）
 /// - shared `MpscRingBuffer` による順序保証付き配信
 /// - `AtomicWaker` による ISR-safe タスク起床
-/// - 全操作がロック取得なしで完了（ISR コンテキストから安全に呼び出し可能）
 pub(crate) struct RuntimeCommandQueue {
     queue: MpscRingBuffer<RuntimeCommand, NETWORK_EVENT_QUEUE_BACKING_CAPACITY>,
     producer_state: AtomicUsize,
-    /// マルチコンシューマー向け ISR-safe Waker Queue
-    consumer_waiters: WakerQueue,
+    /// The service host admits one consumer per runtime and CPU.
+    consumer: AtomicWaker,
     /// タスクコンテキストのプロデューサー向け空き待ち通知
     space_waiters: WakerQueue,
 }
@@ -690,9 +690,9 @@ impl Drop for ProducerAdmission<'_> {
         );
         if previous == (PRODUCER_ADMISSION_CLOSED | 1) {
             if crate::cpu::CurrentCpu::acquire().is_some_and(|cpu| cpu.in_interrupt()) {
-                self.queue.consumer_waiters.wake_all_from_isr();
+                self.queue.consumer.wake_from_isr();
             } else {
-                self.queue.consumer_waiters.wake_all();
+                self.queue.consumer.wake();
             }
         }
     }
@@ -707,7 +707,7 @@ impl RuntimeCommandQueue {
                 CommandAdmissionState::Open => 0,
                 CommandAdmissionState::Draining => PRODUCER_ADMISSION_CLOSED,
             }),
-            consumer_waiters: WakerQueue::new(),
+            consumer: AtomicWaker::new(),
             space_waiters: WakerQueue::new(),
         }
     }
@@ -738,7 +738,7 @@ impl RuntimeCommandQueue {
         }
     }
 
-    fn try_admit_producer_from_isr(&self) -> Option<ProducerAdmission<'_>> {
+    fn try_admit_producer(&self) -> Option<ProducerAdmission<'_>> {
         let state = self.producer_state.load(Ordering::Acquire);
         if state & PRODUCER_ADMISSION_CLOSED != 0
             || state & ACTIVE_PRODUCER_MASK == ACTIVE_PRODUCER_MASK
@@ -755,7 +755,7 @@ impl RuntimeCommandQueue {
         self.producer_state
             .fetch_or(PRODUCER_ADMISSION_CLOSED, Ordering::AcqRel);
         self.space_waiters.wake_all();
-        self.consumer_waiters.wake_all();
+        self.consumer.wake();
     }
 
     pub(crate) fn publish_online(&self) {
@@ -778,28 +778,24 @@ impl RuntimeCommandQueue {
         let Some(_admission) = self.admit_producer() else {
             return Err(command);
         };
-        match self.queue.push(command) {
-            Ok(()) => {
-                self.consumer_waiters.wake_all();
-                Ok(())
-            }
-            Err(command) => Err(command),
-        }
+        self.queue.push(command)?;
+        self.consumer.wake();
+        Ok(())
     }
 
-    /// イベント送信（ISR コンテキスト用・非同期・フェイルファスト）
-    /// 既存のプッシュ操作（先行の予約コミットなど）で競合した場合はspinせず即座に破棄する
-    fn try_send_owned_from_isr(&self, command: RuntimeCommand) -> Result<(), RuntimeCommand> {
-        let Some(_admission) = self.try_admit_producer_from_isr() else {
+    /// Returns the command on contention, saturation or closed admission.
+    /// An interrupt may have preempted an unfinished producer reservation.
+    fn try_send_owned(&self, command: RuntimeCommand) -> Result<(), RuntimeCommand> {
+        let Some(_admission) = self.try_admit_producer() else {
             return Err(command);
         };
-        match self.queue.try_push(command) {
-            Ok(()) => {
-                self.consumer_waiters.wake_all_from_isr();
-                Ok(())
-            }
-            Err(command) => Err(command),
+        self.queue.try_push(command)?;
+        if crate::cpu::CurrentCpu::acquire().is_none_or(|cpu| cpu.in_interrupt()) {
+            self.consumer.wake_from_isr();
+        } else {
+            self.consumer.wake();
         }
+        Ok(())
     }
 
     /// イベント送信（プロデューサー側 — 通常コンテキストから安全に呼び出し可能）
@@ -810,9 +806,7 @@ impl RuntimeCommandQueue {
         self.send_owned(command).is_ok()
     }
 
-    /// イベント受信（コンシューマー側 — マルチコンシューマー安全）
-    ///
-    /// MPMC ロックフリーキューからアトミックに次のイベントを読み出す。
+    /// Remove the next command. The queue's sole consumer owns this operation.
     pub(crate) fn recv(&self) -> Option<RuntimeCommand> {
         let command = self.queue.pop()?;
         self.space_waiters.wake_all();
@@ -839,8 +833,7 @@ impl<'a> Future for CommandWaitFuture<'a> {
             return Poll::Ready(Some(command));
         }
 
-        // Multi-consumer WakerQueue に Waker を登録
-        self.queue.consumer_waiters.register(cx.waker());
+        self.queue.consumer.register(cx.waker());
 
         // 再度チェック（Waker 登録中にイベントが来た可能性）
         if let Some(command) = self.queue.recv() {
@@ -894,17 +887,19 @@ pub(crate) fn try_enqueue_command_in(
 }
 
 #[inline]
-pub(crate) fn try_enqueue_command_from_isr_in(
+pub(super) fn try_enqueue_ingress_packet_in(
     runtime: NetRuntimeHandle,
-    command: RuntimeCommand,
+    if_id: NetIfId,
+    packet: PacketRef,
 ) -> Result<(), RuntimeCommand> {
+    let command = RuntimeCommand::Ingress(IngressCommand::Packet { if_id, packet });
     let Some(target_cpu) = command_target(&command) else {
         return Err(command);
     };
     let Ok(resources) = command_resources_for_cpu_in(runtime, target_cpu) else {
         return Err(command);
     };
-    resources.command_queue.try_send_owned_from_isr(command)
+    resources.command_queue.try_send_owned(command)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
