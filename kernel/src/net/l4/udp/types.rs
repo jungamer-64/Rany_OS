@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::net::l4::socket::find_udp_by_port_in;
+use crate::net::payload::{PayloadSpanRef, alloc_packet_with_headroom_in};
 use crate::net::runtime::NetRuntimeHandle;
 
 /// Validates received UDP datagrams and transfers their payload to a socket.
@@ -20,48 +21,92 @@ pub enum UdpResult {
     Invalid,
 }
 
-impl UdpProcessor {
-    fn payload_span_checksum(span: crate::net::payload::PayloadSpanRef<'_>, initial: u32) -> u16 {
-        let mut sum = initial;
-        let mut trailing = None;
+fn datagram_checksum(span: PayloadSpanRef<'_>, initial: u32) -> u16 {
+    let mut sum = initial;
+    let mut trailing = None;
 
-        span.for_each_chunk(|chunk| {
-            let mut index = 0usize;
-            if let Some(prev) = trailing.take() {
-                if let Some((&first, rest)) = chunk.split_first() {
-                    sum = sum.saturating_add(u16::from_be_bytes([prev, first]) as u32);
-                    index = 1;
-                    if rest.is_empty() {
-                        return;
-                    }
-                } else {
-                    trailing = Some(prev);
+    span.for_each_chunk(|chunk| {
+        let mut index = 0usize;
+        if let Some(prev) = trailing.take() {
+            if let Some((&first, rest)) = chunk.split_first() {
+                sum = sum.saturating_add(u16::from_be_bytes([prev, first]) as u32);
+                index = 1;
+                if rest.is_empty() {
                     return;
                 }
+            } else {
+                trailing = Some(prev);
+                return;
             }
-
-            // LOOP_PROOF: mode=bounded; reason=index advances by two through the finite UDP payload chunk and leaves at most one trailing byte.;
-            while index + 1 < chunk.len() {
-                sum =
-                    sum.saturating_add(u16::from_be_bytes([chunk[index], chunk[index + 1]]) as u32);
-                index += 2;
-            }
-            if index < chunk.len() {
-                trailing = Some(chunk[index]);
-            }
-        });
-
-        if let Some(last) = trailing {
-            sum = sum.saturating_add(u16::from_be_bytes([last, 0]) as u32);
         }
 
-        // LOOP_PROOF: mode=condition; reason=Carry folding reduces the high half of this 32-bit checksum until the accumulator fits in 16 bits.;
-        while (sum >> 16) != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
+        // LOOP_PROOF: mode=bounded; reason=index advances by two through the finite UDP payload chunk and leaves at most one trailing byte.;
+        while index + 1 < chunk.len() {
+            sum = sum.saturating_add(u16::from_be_bytes([chunk[index], chunk[index + 1]]) as u32);
+            index += 2;
         }
-        !(sum as u16)
+        if index < chunk.len() {
+            trailing = Some(chunk[index]);
+        }
+    });
+
+    if let Some(last) = trailing {
+        sum = sum.saturating_add(u16::from_be_bytes([last, 0]) as u32);
     }
 
+    // LOOP_PROOF: mode=condition; reason=Carry folding reduces the high half of this 32-bit checksum until the accumulator fits in 16 bits.;
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+pub(crate) fn datagram_length(data_len: usize) -> Result<u16, NetworkError> {
+    data_len
+        .checked_add(UdpHeader::SIZE)
+        .and_then(|length| u16::try_from(length).ok())
+        .ok_or(NetworkError::BufferTooSmall)
+}
+
+pub(crate) fn build_datagram(
+    runtime: NetRuntimeHandle,
+    ports: UdpPorts,
+    length: u16,
+    data: PacketPayload,
+    pseudo_header_checksum: u32,
+) -> Result<PacketPayload, NetworkError> {
+    let mut packet = alloc_packet_with_headroom_in(
+        runtime,
+        UdpHeader::SIZE,
+        kernel_api::resource::net::DEFAULT_PACKET_HEADROOM,
+    )
+    .ok_or(NetworkError::ResourceExhausted)?;
+    packet
+        .try_resize(UdpHeader::SIZE)
+        .map_err(|_| NetworkError::BufferTooSmall)?;
+    let header = crate::util::get_mut_ref::<UdpHeader>(packet.data_mut(), 0)
+        .ok_or(NetworkError::BufferTooSmall)?;
+    header.set_src_port(ports.source());
+    header.set_dst_port(ports.destination());
+    header.set_length(length);
+    header.set_checksum(0);
+
+    let mut datagram = PacketPayload::try_single(packet)
+        .map_err(|_| NetworkError::BufferTooSmall)?
+        .try_append(data)
+        .map_err(|_| NetworkError::ResourceExhausted)?;
+    let checksum = datagram_checksum(
+        PayloadSpanRef::from_payload(&datagram),
+        pseudo_header_checksum,
+    );
+    let encoded = if checksum == 0 { u16::MAX } else { checksum };
+    if let Some(first) = datagram.chunks_mut().next() {
+        first[6..8].copy_from_slice(&encoded.to_be_bytes());
+    }
+    Ok(datagram)
+}
+
+impl UdpProcessor {
     pub fn process_window_on(
         runtime: NetRuntimeHandle,
         if_id: NetIfId,
@@ -87,7 +132,7 @@ impl UdpProcessor {
             let Some(checksum_span) = segment.subspan(0, length) else {
                 return Err((UdpResult::Invalid, packet.into_original_payload()));
             };
-            if Self::payload_span_checksum(checksum_span, pseudo) != 0 {
+            if datagram_checksum(checksum_span, pseudo) != 0 {
                 return Err((UdpResult::ChecksumError, packet.into_original_payload()));
             }
         }
@@ -157,7 +202,7 @@ impl UdpProcessor {
         let Some(checksum_span) = segment.subspan(0, length) else {
             return Err((UdpResult::Invalid, packet.into_original_payload()));
         };
-        if Self::payload_span_checksum(checksum_span, pseudo) != 0 {
+        if datagram_checksum(checksum_span, pseudo) != 0 {
             return Err((UdpResult::ChecksumError, packet.into_original_payload()));
         }
 

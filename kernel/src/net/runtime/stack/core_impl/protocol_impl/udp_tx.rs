@@ -5,7 +5,7 @@
 //! and packet-owned UDP TX.
 
 use super::*;
-use crate::net::payload::PacketPayloadView;
+use crate::net::l4::udp::{UdpPorts, build_datagram, datagram_length};
 
 impl NetworkStack {
     pub(crate) fn resolve_ipv4_next_hop_on(
@@ -92,56 +92,23 @@ impl NetworkStack {
             }
         };
         let path_mtu = self.effective_ipv4_pmtu(if_id, dst_ip, current_time);
-        let Some(total_len) = 8usize.checked_add(payload_len) else {
+        let Ok(length) = datagram_length(payload_len) else {
             return false;
         };
-        let Ok(total_len_u16) = u16::try_from(total_len) else {
-            return false;
-        };
-        let mut header_packet = match crate::net::payload::alloc_packet_with_headroom_in(
+        let pseudo =
+            crate::net::l3::ipv4::pseudo_header_checksum(src_ip, dst_ip, IpProtocol::Udp, length);
+        let data = pending_payload
+            .take()
+            .expect("resolved UDP payload must exist");
+        let Ok(udp_payload) = build_datagram(
             self.runtime,
-            crate::net::l4::udp::UdpHeader::SIZE,
-            kernel_api::resource::net::DEFAULT_PACKET_HEADROOM,
-        ) {
-            Some(packet) => packet,
-            None => return false,
-        };
-        if set_packet_visible_len(&mut header_packet, crate::net::l4::udp::UdpHeader::SIZE).is_err()
-        {
-            return false;
-        }
-        let Some(header) =
-            crate::util::get_mut_ref::<crate::net::l4::udp::UdpHeader>(header_packet.data_mut(), 0)
-        else {
-            return false;
-        };
-        header.set_src_port(src_port);
-        header.set_dst_port(dst_port);
-        header.set_length(total_len_u16);
-        header.set_checksum(0);
-
-        let Ok(udp_payload) = kernel_api::resource::net::PacketPayload::try_single(header_packet)
-        else {
-            return false;
-        };
-        let Ok(mut udp_payload) = udp_payload.try_append(
-            pending_payload
-                .take()
-                .expect("resolved UDP payload must exist"),
+            UdpPorts::new(src_port, dst_port),
+            length,
+            data,
+            pseudo,
         ) else {
             return false;
         };
-        let pseudo = crate::net::l3::ipv4::pseudo_header_checksum(
-            src_ip,
-            dst_ip,
-            IpProtocol::Udp,
-            total_len_u16,
-        );
-        let checksum = payload_checksum(&PacketPayloadView::new(&udp_payload), pseudo);
-        let final_checksum = if checksum == 0 { 0xFFFF } else { checksum };
-        if let Some(first) = udp_payload.chunks_mut().next() {
-            first[6..8].copy_from_slice(&final_checksum.to_be_bytes());
-        }
         self.send_ipv4_l4_payload_with_pmtu(
             if_id,
             config.mac,

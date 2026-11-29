@@ -11,6 +11,7 @@
 // =============================================================================
 
 use super::*;
+use crate::net::l4::udp::{build_datagram, datagram_length};
 use crate::net::runtime::device::tx::TxReporter;
 use crate::net::runtime::manager::Ipv6Path;
 use crate::net::types::{InterfaceScope, NetworkError};
@@ -579,10 +580,7 @@ impl NetworkStack {
         let data_total_len = data.total_len();
         let (path, config, resolved_src) = self.resolve_ipv6_egress(scope, Some(src_ip), dst)?;
         let if_id = path.if_id;
-        let total_len_u16 = data_total_len
-            .checked_add(8)
-            .and_then(|len| u16::try_from(len).ok())
-            .ok_or(NetworkError::BufferTooSmall)?;
+        let length = datagram_length(data_total_len)?;
 
         if !crate::net::security::firewall::check_egress_in(
             self.runtime,
@@ -612,43 +610,13 @@ impl NetworkStack {
             );
         };
 
-        let mut header_packet = crate::net::payload::alloc_packet_with_headroom_in(
-            self.runtime,
-            crate::net::l4::udp::UdpHeader::SIZE,
-            kernel_api::resource::net::DEFAULT_PACKET_HEADROOM,
-        )
-        .ok_or(crate::net::types::NetworkError::BufferTooSmall)?;
-        set_packet_visible_len(&mut header_packet, crate::net::l4::udp::UdpHeader::SIZE)?;
-        let Some(header) =
-            crate::util::get_mut_ref::<crate::net::l4::udp::UdpHeader>(header_packet.data_mut(), 0)
-        else {
-            return Err(crate::net::types::NetworkError::BufferTooSmall);
-        };
-        header.set_src_port(ports.source());
-        header.set_dst_port(ports.destination());
-        header.set_length(total_len_u16);
-        header.set_checksum(0);
-
-        let udp_payload = kernel_api::resource::net::PacketPayload::try_single(header_packet)
-            .map_err(|_| crate::net::types::NetworkError::BufferTooSmall)?;
-        let payload = data;
-        let mut udp_payload = udp_payload
-            .try_append(payload)
-            .map_err(|_| crate::net::types::NetworkError::BufferTooSmall)?;
         let pseudo = crate::net::l3::ipv6::ipv6_pseudo_header_checksum(
             &resolved_src,
             &dst,
             IpProtocol::Udp,
-            u32::from(total_len_u16),
+            u32::from(length),
         );
-        let checksum = payload_checksum(
-            &crate::net::payload::PacketPayloadView::new(&udp_payload),
-            pseudo,
-        );
-        let final_checksum = if checksum == 0 { 0xFFFF } else { checksum };
-        if let Some(first) = udp_payload.chunks_mut().next() {
-            first[6..8].copy_from_slice(&final_checksum.to_be_bytes());
-        }
+        let udp_payload = build_datagram(self.runtime, ports, length, data, pseudo)?;
         let path_mtu = self.effective_ipv6_pmtu(if_id, &dst, current_time);
         self.send_ipv6_l4_payload_with_pmtu(
             if_id,
