@@ -9,6 +9,7 @@ mod fault;
 mod mapped_range;
 mod page_table_pool;
 pub(crate) use fault::context_publication_retains_owner;
+pub(crate) use fault::multi_unit_domain_admission;
 pub(crate) use fault::scalable_fault_domain_resolution;
 pub(crate) use mapped_range::{abandoned_leases_retire_with_owner, masked_mapping_retirement};
 
@@ -18,6 +19,49 @@ pub fn page_table_recycling_retains_ownership_smoke() -> bool {
     page_table_pool::retirement_cohort_excludes_later_unlinks();
     page_table_pool::attached_rollback_retains_ram_until_completion();
     true
+}
+
+pub(crate) fn firmware_identity_retires_with_domain() {
+    let backend =
+        crate::io::iommu::runtime::registry::get_iommu_driver().expect("boot IOMMU driver");
+    let backing = alloc_contiguous_frames_aligned(2, PAGE_SIZE_4K).expect("firmware fixture RAM");
+    let phys = backing.as_u64();
+    let size = PAGE_SIZE_4K as u64;
+    let id = backend
+        .create_domain(None, IommuDomainType::Translated)
+        .unwrap();
+    let domain = backend.get_domain(id).unwrap();
+    // SAFETY: the fixture owns the identity-mapped RAM through domain retirement.
+    unsafe {
+        domain
+            .map_firmware_identity(phys, size, true, false)
+            .unwrap();
+        domain
+            .map_firmware_identity(phys, 2 * size, true, false)
+            .unwrap();
+        assert_eq!(
+            domain.map_firmware_identity(phys, size, true, true),
+            Err(IommuError::AlreadyMapped)
+        );
+    }
+    assert_eq!(domain.mapped_size(), 2 * size);
+    assert_eq!(domain.active_dma_count(), 0);
+    assert_eq!(domain.unmap(phys).unwrap_err(), IommuError::NotMapped);
+    assert_eq!(
+        domain.clear_mapping_only(phys, size),
+        Err(IommuError::NotMapped)
+    );
+    assert!(domain.mapping(phys).is_some());
+    assert_eq!(backend.destroy_domain(id), Err(IommuError::InUse));
+    drop(domain);
+    backend
+        .destroy_domain(id)
+        .expect("retire domain with firmware identity mapping");
+    assert!(matches!(
+        backend.get_domain(id),
+        Err(IommuError::DomainNotFound)
+    ));
+    backing.release();
 }
 
 enum OverlapLayout {

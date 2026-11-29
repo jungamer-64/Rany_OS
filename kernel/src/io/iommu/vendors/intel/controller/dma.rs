@@ -26,21 +26,10 @@ fn align_up(value: u64, align: usize) -> u64 {
     crate::util::align_up_u64(value, align as u64)
 }
 
-fn try_map_rmrr_region(
-    domain: &IommuDomain,
-    _device: DeviceId,
-    start: u64,
-    size: u64,
-) -> Result<(), IommuError> {
-    // Security: RMRR regions are parsed from trusted ACPI tables.
-    // We use map_privileged here because these regions are often located in
-    // BIOS-reserved memory that is protected from general DMA in the
-    // global security monitor.
-    match unsafe { domain.map_privileged(start, start, size, true, true) } {
-        Ok(()) => Ok(()),
-        Err(IommuError::AlreadyMapped) => Ok(()),
-        Err(_err) => Err(IommuError::RmrrMapFailed),
-    }
+fn try_map_rmrr_region(domain: &IommuDomain, start: u64, size: u64) -> Result<(), IommuError> {
+    // SAFETY: the caller matched this firmware reservation to the device.
+    unsafe { domain.map_firmware_identity(start, size, true, true) }
+        .map_err(|_| IommuError::RmrrMapFailed)
 }
 
 fn map_rmrr_for_device(domain: &IommuDomain, device: DeviceId) -> Result<(), IommuError> {
@@ -60,7 +49,7 @@ fn map_rmrr_for_device(domain: &IommuDomain, device: DeviceId) -> Result<(), Iom
         let start = align_down(region.base, page_size);
         let end = align_up(region.limit.saturating_add(1), page_size);
         if end > start {
-            try_map_rmrr_region(domain, device, start, end - start)?;
+            try_map_rmrr_region(domain, start, end - start)?;
         }
     }
     Ok(())
@@ -281,6 +270,7 @@ impl IommuController {
                 .and_then(|t| t.get_mut(devfn))
             {
                 entry.qwords[0] &= !1;
+                self.structure_cache().writeback_entry(entry);
             }
         } else if let Some(entry) = hardware
             .legacy_context_tables
@@ -288,6 +278,7 @@ impl IommuController {
             .and_then(|t| t.get_mut(devfn))
         {
             entry.lo &= !1;
+            self.structure_cache().writeback_entry(entry);
         }
     }
 
@@ -306,6 +297,9 @@ impl IommuController {
                 domain.id(),
             )?;
         }
+        let cache = self.structure_cache();
+        table.table.writeback(cache);
+        table.directory.writeback(cache);
         Ok(table)
     }
 
@@ -316,6 +310,7 @@ impl IommuController {
         devfn: usize,
         binding: &PublishedContext,
     ) -> Result<(), IommuError> {
+        let cache = self.structure_cache();
         let root_entry = hw
             .root_table
             .as_mut()
@@ -340,8 +335,12 @@ impl IommuController {
             entry.qwords[1..].copy_from_slice(&next.qwords[1..]);
             core::sync::atomic::fence(Ordering::Release);
             entry.qwords[0] = next.qwords[0];
-            if !root_entry.is_present() {
+            if root_entry.is_present() {
+                cache.writeback_entry(entry);
+            } else {
+                table.writeback(cache);
                 root_entry.set_context_table_pair(table_phys, table_phys + 0x1000);
+                cache.writeback_entry(root_entry);
             }
         } else {
             let table = hw
@@ -360,8 +359,12 @@ impl IommuController {
             } else {
                 entry.set_sl_pt(binding.domain.page_table_addr(), did, agaw);
             }
-            if !root_entry.is_present() {
+            if root_entry.is_present() {
+                cache.writeback_entry(entry);
+            } else {
+                table.writeback(cache);
                 root_entry.set_context_table(table_phys);
+                cache.writeback_entry(root_entry);
             }
         }
         Ok(())

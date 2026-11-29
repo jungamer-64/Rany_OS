@@ -111,6 +111,8 @@ pub mod cap_bits {
 
 /// Extended capability register bits
 pub mod ecap_bits {
+    /// Hardware snoops CPU caches for remapping structures.
+    pub const ECAP_C: u64 = 1 << 0;
     /// Queued Invalidation support
     pub const ECAP_QI: u64 = 1 << 1;
     /// Device-TLB support

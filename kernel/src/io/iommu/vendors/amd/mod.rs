@@ -44,7 +44,7 @@ use crate::io::iommu::common::dma::page_table_pool::PageTablePool;
 use crate::io::iommu::common::domain::IommuDomain as DomainState;
 use crate::io::iommu::runtime::backend::IommuBackend;
 use crate::io::iommu::runtime::registry::{get_iommu_driver, init_driver};
-use crate::io::iommu::types::{DeviceId, IommuDomainType, IommuError, PteFormat};
+use crate::io::iommu::types::{DeviceId, IommuError};
 
 use self::device_table::AmdDeviceTable;
 use self::domain::AmdDeviceBinding;
@@ -237,14 +237,13 @@ impl AmdIommuDriver {
             .unwrap_or(AMD_DEFAULT_MAX_ADDR_BITS)
             .min(57)
             .max(12);
-        let iova_bits = max_addr_bits.min(48).max(12);
+        // The allocator has one bit per 4 KiB. A 36-bit window keeps its
+        // metadata near 2 MiB while still allowing IOVAs above 4 GiB.
+        let iova_bits = max_addr_bits.min(36);
         let iova_base: u64 = PAGE_SIZE_4K as u64;
         let iova_limit = 1u64 << iova_bits;
-        let iova_size = iova_limit.saturating_sub(iova_base);
-        let iova_allocator = Arc::new(
-            IovaAllocator::new(iova_base, iova_size)
-                .expect("AMD controller cannot operate without its IOVA pool"),
-        );
+        let iova_allocator = Arc::try_new(IovaAllocator::new(iova_base, iova_limit - iova_base)?)
+            .map_err(|_| IommuError::MetadataAllocation)?;
         let alloc_base = iova_allocator.base();
         let alloc_end = alloc_base.saturating_add(iova_allocator.size());
 
@@ -266,40 +265,8 @@ impl AmdIommuDriver {
                 continue;
             }
 
-            let reserve_size = clamped_end - clamped_start;
-            match iova_allocator.reserve(clamped_start, reserve_size) {
-                Ok(()) | Err(IommuError::AlreadyMapped) => {}
-                Err(IommuError::InvalidAddress) => {
-                    log::warn!(
-                        "AMD-Vi IVMD reservation outside IOVA window: range={:#x}-{:#x}",
-                        clamped_start,
-                        clamped_end
-                    );
-                }
-                Err(err) => {
-                    log::warn!("AMD-Vi IVMD IOVA reservation failed: {:?}", err);
-                }
-            }
+            iova_allocator.reserve(clamped_start, clamped_end - clamped_start)?;
         }
-        let mut domain_map = HashMap::new();
-        let default_domain = DomainState::new(
-            0,
-            None,
-            false,
-            false,
-            max_addr_bits,
-            4,
-            IommuDomainType::Translated,
-            page_table_pool.clone(),
-            PteFormat::Amd,
-        );
-        let default_domain = Arc::new(default_domain);
-        domain_map.insert(
-            0,
-            AmdDomainInfo {
-                domain: default_domain,
-            },
-        );
 
         let x2apic = crate::drivers::apic::local_apic()
             .is_ok_and(|apic| apic.mode() == crate::drivers::apic::ApicMode::X2Apic);
@@ -319,7 +286,7 @@ impl AmdIommuDriver {
             cmd_states,
             event_logs,
             device_tables,
-            domains: PoisonLock::new(domain_map),
+            domains: PoisonLock::new(HashMap::new()),
             device_bindings: PoisonLock::new(HashMap::new()),
             requester_aliases,
             next_domain_id: AtomicU64::new(1),
@@ -349,7 +316,6 @@ impl AmdIommuDriver {
         }
         let driver =
             AmdIommuDriver::new(units, ivmd_ranges, cmd_states, event_logs, device_tables)?;
-        driver.populate_default_entries()?;
         init_driver(Arc::new(IommuBackend::Amd(Arc::new(driver))));
         #[cfg(not(test))]
         crate::services::start_amd_services()?;
@@ -463,5 +429,58 @@ impl AmdIommuDriver {
         }
         self.enabled.store(false, Ordering::Release);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+    #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+    fn bounds_the_iova_pool_and_leaves_requesters_unassigned() {
+        let device = DeviceId::new(0, 0, 1, 0);
+        let page = PAGE_SIZE_4K as u64;
+        let range = AmdIvmdRange {
+            segment: device.segment,
+            devid_start: device.requester_id(),
+            devid_end: device.requester_id(),
+            range_start: page,
+            range_end: 2 * page,
+            unity_map: true,
+            read: true,
+            write: false,
+            exclusion: false,
+        };
+        let driver = AmdIommuDriver::new(
+            Vec::new(),
+            alloc::vec![range],
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            driver.iova_allocator.base() + driver.iova_allocator.size(),
+            1 << 36
+        );
+        assert_eq!(
+            driver.iova_allocator.allocate_contiguous(page, page),
+            Some(2 * page)
+        );
+        assert_eq!(driver.ivmd_ranges_for_device(device).len(), 1);
+        assert!(
+            driver
+                .ivmd_ranges_for_device(DeviceId::new(0, 0, 2, 0))
+                .is_empty()
+        );
+        assert!(matches!(
+            driver.domain_for_id(0),
+            Err(IommuError::DomainNotFound)
+        ));
+        assert_eq!(
+            driver.domain_id_for_device(device),
+            Err(IommuError::DomainNotFound)
+        );
     }
 }

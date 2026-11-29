@@ -325,11 +325,12 @@ struct RegistryState {
 }
 
 impl RegistryState {
-    fn new() -> Self {
-        let mut buckets_vec = Vec::with_capacity(REGISTRY_HASH_BUCKETS);
-        for _ in 0..REGISTRY_HASH_BUCKETS {
-            buckets_vec.push(REGISTRY_INVALID_INDEX);
-        }
+    fn try_new() -> Result<Self, IommuError> {
+        let mut buckets_vec = Vec::new();
+        buckets_vec
+            .try_reserve_exact(REGISTRY_HASH_BUCKETS)
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        buckets_vec.resize(REGISTRY_HASH_BUCKETS, REGISTRY_INVALID_INDEX);
 
         let mut state = Self {
             chunks: Vec::new(),
@@ -337,28 +338,43 @@ impl RegistryState {
             free_head: REGISTRY_INVALID_INDEX,
         };
         // Allocate initial chunk
-        state.allocate_chunk();
-        state
+        state.allocate_chunk()?;
+        Ok(state)
     }
 
-    fn allocate_chunk(&mut self) {
-        let chunk_idx = self.chunks.len();
-        // If we exceed u32 index space, we essentially panic/fail, but that's 4B * 4K = 16T entries.
-        let base_idx = (chunk_idx * REGISTRY_CHUNK_CAPACITY) as u32;
+    fn allocate_chunk(&mut self) -> Result<(), IommuError> {
+        let base = self.chunks.len() * REGISTRY_CHUNK_CAPACITY;
+        if base + REGISTRY_CHUNK_CAPACITY > REGISTRY_INVALID_INDEX as usize {
+            return Err(IommuError::MetadataAllocation);
+        }
+        let base_idx = base as u32;
 
-        let mut chunk = Box::new([RegistrySlot::empty(); REGISTRY_CHUNK_CAPACITY]);
+        self.chunks
+            .try_reserve(1)
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        // Initialize the chunk in heap storage to stay within the kernel stack budget.
+        let mut chunk = Vec::new();
+        chunk
+            .try_reserve_exact(REGISTRY_CHUNK_CAPACITY)
+            .map_err(|_| IommuError::MetadataAllocation)?;
 
         // Link all slots in the new chunk to the free list
         for i in 0..REGISTRY_CHUNK_CAPACITY {
-            chunk[i].next = if i < REGISTRY_CHUNK_CAPACITY - 1 {
+            let next = if i < REGISTRY_CHUNK_CAPACITY - 1 {
                 base_idx + (i + 1) as u32
             } else {
                 self.free_head
             };
+            chunk.push(RegistrySlot {
+                next,
+                ..RegistrySlot::empty()
+            });
         }
 
+        let chunk = chunk.try_into().expect("fixed-size DMA registry chunk");
         self.free_head = base_idx;
         self.chunks.push(chunk);
+        Ok(())
     }
 
     #[inline]
@@ -396,13 +412,17 @@ pub struct DmaResourceRegistry {
 }
 
 impl DmaResourceRegistry {
-    /// Create a new empty registry with pre-allocated slab
     pub fn new() -> Self {
-        Self {
-            state: PoisonLock::new(RegistryState::new()),
+        Self::try_new().expect("IOMMU DMA registry allocation")
+    }
+
+    /// Create a new empty registry with pre-allocated slab
+    fn try_new() -> Result<Self, IommuError> {
+        Ok(Self {
+            state: PoisonLock::new(RegistryState::try_new()?),
             active_count: AtomicU64::new(0),
             total_bytes: AtomicU64::new(0),
-        }
+        })
     }
 
     /// Hash function for IOVA to bucket index
@@ -430,7 +450,7 @@ impl DmaResourceRegistry {
     ) -> Result<(), IommuError> {
         // Refill free list if needed by allocating a new chunk
         if state.free_head == REGISTRY_INVALID_INDEX {
-            state.allocate_chunk();
+            state.allocate_chunk()?;
         }
 
         let slot_idx = state.free_head;
@@ -617,10 +637,10 @@ struct DomainShard {
 }
 
 impl DomainShard {
-    fn new() -> Self {
-        Self {
-            mappings: MappingSlab::new(),
-        }
+    fn try_new() -> Result<Self, IommuError> {
+        Ok(Self {
+            mappings: MappingSlab::try_new()?,
+        })
     }
 }
 
@@ -634,6 +654,7 @@ pub struct IommuDomain {
     pub(crate) page_table: *mut SlPte,
     /// Second-level page table root physical address
     pub(crate) page_table_phys: u64,
+    page_table_cache: super::tables::TableCache,
     /// Mapped regions
     shards: Box<[PoisonLock<DomainShard>]>,
     /// Total mapped size

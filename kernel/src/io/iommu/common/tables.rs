@@ -154,6 +154,29 @@ impl SlPte {
 // SAFETY: SlPte with all zeros represents "not present" - a valid state
 unsafe impl Zeroable for SlPte {}
 
+/// CPU cache policy for memory read by a remapping unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::io::iommu) enum TableCache {
+    Coherent,
+    Writeback,
+}
+
+impl TableCache {
+    pub(in crate::io::iommu) fn writeback_entry<T>(self, entry: &T) {
+        // SAFETY: a shared reference keeps one initialized entry accessible.
+        unsafe { self.writeback(core::ptr::from_ref(entry), 1) };
+    }
+
+    /// # Safety
+    /// `entries` must address `count` accessible table entries. The caller
+    /// serializes changes through writeback and before publishing or invalidating.
+    pub(in crate::io::iommu) unsafe fn writeback<T>(self, entries: *const T, count: usize) {
+        if self == Self::Writeback {
+            crate::io::dma::writeback_cache_range(entries.cast(), count * size_of::<T>());
+        }
+    }
+}
+
 /// A not-yet-committed table owner. Unattached rollback returns directly to
 /// its pool; attached rollback clears the parent and retains RAM in quarantine.
 /// The pending queue outlives the scope, and admission reserves capacity before
@@ -166,6 +189,7 @@ pub(in crate::io::iommu) struct PageTableScope<'a> {
     >,
     parent_entry: Option<*mut SlPte>,
     parent_phys: Option<u64>,
+    cache: TableCache,
 }
 
 impl<'a> PageTableScope<'a> {
@@ -175,6 +199,7 @@ impl<'a> PageTableScope<'a> {
         pending: &'a crate::sync::PoisonLock<
             crate::io::iommu::common::dma::page_table_pool::TableRetirement,
         >,
+        cache: TableCache,
     ) -> Result<Self, IommuError> {
         // At most four scopes exist in a 5-level path; capture holds the paging
         // lock and cannot invalidate admission while these scopes remain live.
@@ -189,6 +214,7 @@ impl<'a> PageTableScope<'a> {
             pending,
             parent_entry: None,
             parent_phys: None,
+            cache,
         })
     }
     #[cfg(feature = "qemu-test-export")]
@@ -221,8 +247,14 @@ impl<'a> PageTableScope<'a> {
             PteFormat::Intel => SlPte::mapping(self.phys(), true, true),
             PteFormat::Amd => SlPte(AmdPte::table_pointer(self.phys(), next_level).0),
         };
-        // SAFETY: caller retains and exclusively mutates the aligned parent entry.
-        unsafe { parent_entry.write(pte) };
+        let child = self.allocation.as_ref().expect("uncommitted owner");
+        // SAFETY: the scope owns a full zeroed child page, and the caller
+        // retains and exclusively mutates the aligned parent entry.
+        unsafe {
+            self.cache.writeback(child.ptr().as_ptr(), PT_ENTRIES);
+            parent_entry.write(pte);
+            self.cache.writeback(parent_entry, 1);
+        }
         self.parent_entry = Some(parent_entry);
         self.parent_phys = Some(parent_phys);
     }
@@ -245,7 +277,10 @@ impl Drop for PageTableScope<'_> {
         if let Some(parent) = self.parent_entry {
             // SAFETY: attach retains the parent and paging mutation authority
             // through rollback; clearing removes the sole published reference.
-            unsafe { parent.write(SlPte::new()) };
+            unsafe {
+                parent.write(SlPte::new());
+                self.cache.writeback(parent, 1);
+            }
             // SAFETY: this scope cleared its sole parent. RAM stays quarantined.
             let retired = unsafe {
                 crate::io::iommu::common::dma::page_table_pool::QuarantinedPt::from_unlinked(table)
@@ -495,6 +530,11 @@ impl<T: Sized + Zeroable> HardwareTable<T> {
 }
 
 impl<T: Sized + Copy> HardwareTable<T> {
+    pub(in crate::io::iommu) fn writeback(&self, cache: TableCache) {
+        // SAFETY: the table owns every entry for the duration of this call.
+        unsafe { cache.writeback(self.ptr.as_ptr(), self.count) };
+    }
+
     /// Release a hardware table only after its last translation or interrupt user retires.
     /// # Safety
     /// Every device/controller reference to this table has been removed, and

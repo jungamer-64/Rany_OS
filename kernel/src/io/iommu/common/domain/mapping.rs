@@ -141,7 +141,7 @@ impl IommuDomain {
             .map_err(|_| IommuError::Poisoned)?;
         let mapping = guard
             .mappings
-            .lookup(iova)
+            .lookup_dma(iova)
             .cloned()
             .ok_or(IommuError::NotMapped)?;
         let (_, end_shard) = self.shard_range(iova, mapping.size)?;

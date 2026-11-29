@@ -62,6 +62,11 @@ impl AmdDeviceTableEntry {
         data: [DTE_FLAG_V | DTE_FLAG_TV, 0, 1, 0],
     };
 
+    /// Retain platform interrupt delivery with DMA permissions cleared.
+    pub(super) const PLATFORM_INTERRUPT: Self = Self {
+        data: [DTE_FLAG_V | DTE_FLAG_TV, 0, 0, 0],
+    };
+
     pub(super) fn translated(domain_id: u16, root: u64, flags: u8) -> Self {
         let mut entry = Self {
             data: [
@@ -216,16 +221,6 @@ impl AmdDeviceTable {
         }
         Ok(())
     }
-
-    pub(super) fn fill(&self, entry: AmdDeviceTableEntry) -> Result<(), IommuError> {
-        let _guard = self.lock.lock().map_err(|_| IommuError::Poisoned)?;
-        for idx in 0..self.entry_count {
-            unsafe {
-                self.virt_base.as_ptr().add(idx).write_volatile(entry);
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -236,6 +231,12 @@ mod tests {
     #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
     fn blocked_dte_keeps_permission_checks_and_aborts_fixed_interrupts() {
         assert_eq!(AmdDeviceTableEntry::BLOCKED.data, [0x3, 0, 0x1, 0]);
+    }
+
+    #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+    #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+    fn platform_interrupt_dte_keeps_dma_blocked() {
+        assert_eq!(AmdDeviceTableEntry::PLATFORM_INTERRUPT.data, [0x3, 0, 0, 0]);
     }
 
     #[cfg_attr(any(feature = "std", target_os = "linux"), test)]

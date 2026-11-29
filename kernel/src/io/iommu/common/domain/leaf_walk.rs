@@ -1,6 +1,6 @@
 //! Leaf-size-aware traversal and metadata admission bounds. These operations
 //! borrow table storage without releasing RAM or publishing a translation.
-use crate::io::iommu::common::tables::{PT_ENTRIES, SlPte, phys_to_virt_usize};
+use crate::io::iommu::common::tables::{PT_ENTRIES, SlPte, TableCache, phys_to_virt_usize};
 use crate::io::iommu::types::{IommuError, PteFormat};
 
 use crate::io::iommu::common::dma::page_table_pool::inc_ref;
@@ -27,7 +27,13 @@ impl PreparedDmaRange<'_> {
     /// # Safety
     /// The caller holds the same paging lock as preparation. Metadata admission
     /// succeeded, and all table owners and conflict checks remain unchanged.
-    pub(super) unsafe fn commit(self, format: PteFormat, read: bool, write: bool) {
+    pub(super) unsafe fn commit(
+        self,
+        format: PteFormat,
+        cache: TableCache,
+        read: bool,
+        write: bool,
+    ) {
         for scope in self.scopes {
             scope.commit();
         }
@@ -46,6 +52,8 @@ impl PreparedDmaRange<'_> {
                 unsafe { leaf.table.add(leaf.index + offset).write(entry) };
                 inc_ref(leaf.table_phys);
             }
+            // SAFETY: preparation retained the complete leaf run until commit.
+            unsafe { cache.writeback(leaf.table.add(leaf.index), leaf.count) };
         }
     }
 }

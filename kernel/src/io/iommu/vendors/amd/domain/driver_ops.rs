@@ -16,21 +16,6 @@ impl AmdIommuDriver {
         flags_for_entries(&unit.device_entries, devid)
     }
 
-    pub(super) fn ivhd_global_flags(&self, segment: u16) -> u8 {
-        let mut flags = 0u8;
-        for unit in &self.units {
-            if unit.segment != segment {
-                continue;
-            }
-            for entry in &unit.device_entries {
-                if let IvhdDeviceEntry::All { flags: entry_flags } = entry {
-                    flags |= *entry_flags;
-                }
-            }
-        }
-        flags
-    }
-
     pub(crate) fn domain_for_id(&self, domain_id: u16) -> Result<Arc<DomainState>, IommuError> {
         let domains = self.domains.lock().map_err(|_| IommuError::Poisoned)?;
         let info = domains.get(&domain_id).ok_or(IommuError::DomainNotFound)?;
@@ -116,20 +101,6 @@ impl AmdIommuDriver {
 
     pub(crate) fn domain_id_for_device(&self, device: DeviceId) -> Result<u16, IommuError> {
         Ok(self.attached_domain(device)?.id())
-    }
-
-    pub(crate) fn populate_default_entries(&self) -> Result<(), IommuError> {
-        let default_domain = self.domain_for_id(0)?;
-        map_ivmd_ranges(default_domain.as_ref(), &self.ivmd_ranges)?;
-
-        for (segment, table) in &self.device_tables {
-            let flags = AmdIommuDriver::ivhd_global_flags(self, *segment);
-            let domain = self.domain_for_id(0)?;
-            let entry = self.build_dte_entry(0, domain.as_ref(), flags)?;
-            table.fill(entry)?;
-        }
-
-        Ok(())
     }
 
     pub(crate) fn create_domain(
@@ -246,7 +217,7 @@ impl AmdIommuDriver {
                     .requesters
                     .try_reserve(1)
                     .map_err(|_| IommuError::MetadataAllocation)?;
-                // Each newly admitted requester may still cache the default DTE.
+                // Each newly admitted requester may still cache its blocked DTE.
                 table.write_requesters(&[requester], entry)?;
                 binding.requesters.push(requester);
             }

@@ -30,14 +30,14 @@ use self::utils::IommuUtils;
 use crate::io::iommu::common::dma::iova_allocator::IovaAllocator;
 use crate::io::iommu::common::dma::page_table_pool::PageTablePool;
 use crate::io::iommu::common::domain::IommuDomain;
-use crate::io::iommu::common::tables::HardwareTable;
+use crate::io::iommu::common::tables::{HardwareTable, TableCache};
 use crate::io::iommu::runtime::command::queue::CommandQueue;
 use crate::io::iommu::runtime::fault_log::FaultLog;
 use crate::io::iommu::runtime::security::{SecurityEvent, SecurityNotifier};
 use crate::io::iommu::types::{DeviceId, IommuDeviceScope, IommuError};
 use crate::io::iommu::vendors::intel::qi::{InvalidationQueue, InvalidationQueueEntry, QiStats};
 use crate::io::iommu::vendors::intel::registers::{
-    cap_bits, fsts_bits, gcmd_bits, gsts_bits, rtaddr_bits,
+    cap_bits, ecap_bits, fsts_bits, gcmd_bits, gsts_bits, rtaddr_bits,
 };
 use crate::io::iommu::vendors::intel::tables::{ContextEntry, RootEntry, ScalableContextEntry};
 
@@ -224,6 +224,23 @@ impl IommuController {
         self.scalable_mode_enabled.load(Ordering::Acquire)
     }
 
+    fn structure_cache(&self) -> TableCache {
+        if self.ecap & ecap_bits::ECAP_C != 0 {
+            TableCache::Coherent
+        } else {
+            TableCache::Writeback
+        }
+    }
+
+    fn page_table_cache(&self) -> TableCache {
+        // Scalable-mode PASID entries in this driver leave PWSNP clear.
+        if self.is_scalable_mode_enabled() {
+            TableCache::Writeback
+        } else {
+            self.structure_cache()
+        }
+    }
+
     /// Check if IOMMU translation is enabled on this controller
     pub fn is_translation_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
@@ -322,6 +339,13 @@ impl IommuController {
 
         self.log_caps();
         let scalable_enabled = self.resolve_scalable_mode(enable_scalable_mode);
+        if self.page_table_cache() == TableCache::Writeback {
+            let cpu = core::arch::x86_64::__cpuid(1);
+            let line_bytes = ((cpu.ebx >> 8) & 0xff) as usize * 8;
+            if cpu.edx & (1 << 19) == 0 || line_bytes < crate::io::dma::CACHE_LINE_SIZE {
+                return Err(IommuError::NotSupported);
+            }
+        }
         unsafe {
             self.allocate_context_tables(scalable_enabled)?;
             self.setup_and_program_root_table()?;
@@ -361,6 +385,7 @@ impl IommuController {
         let root_phys = {
             let mut hw = self.hardware.lock().map_err(|_| IommuError::Poisoned)?;
             let root_table = HardwareTable::new(256, None)?;
+            root_table.writeback(self.structure_cache());
             hw.root_table = Some(root_table);
 
             let mut root_phys = hw

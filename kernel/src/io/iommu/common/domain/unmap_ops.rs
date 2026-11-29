@@ -28,6 +28,8 @@ impl IommuDomain {
                 *pt_entry = SlPte::new();
                 let _ = dec_ref(pt_phys);
             }
+            self.page_table_cache
+                .writeback(pt_table.add(pt_idx), pages_in_pt);
 
             if get_ref_count(pt_phys) == 0 {
                 self.reclaim_empty_table_cascade(1, &table_phys_by_level, &parent_entry_by_level);

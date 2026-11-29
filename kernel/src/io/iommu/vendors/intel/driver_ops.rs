@@ -247,32 +247,11 @@ impl IntelIommuDriver {
             return controller.create_domain(numa_node, domain_type);
         }
         let registry = self.registry()?;
-        if registry.controllers.is_empty() {
-            return Err(IommuError::NotPresent);
-        }
-
-        // SECURITY: Create the domain on ALL controllers to ensure Domain ID consistency
-        // across the entire IOMMU topology. This is critical for global DMA (Domain 0)
-        // to function correctly on multi-controller systems.
-        let mut first_id = None;
-        for (idx, controller) in registry.controllers.iter().enumerate() {
-            let id = controller.create_domain(numa_node, domain_type)?;
-            if first_id.is_none() {
-                first_id = Some(id);
-            } else if first_id != Some(id) {
-                log::error!(
-                    "[IOMMU][SECURITY] Domain ID mismatch during creation on controller {}: expected {}, got {}. Consistency broken.",
-                    idx,
-                    first_id.unwrap(),
-                    id
-                );
-                // SECURITY: Refuse to proceed with inconsistent domain IDs across controllers.
-                // This prevents subtle isolation bypasses on multi-IOMMU systems.
-                return Err(IommuError::HardwareError);
-            }
-        }
-
-        first_id.ok_or(IommuError::NotPresent)
+        controller::IommuController::create_domain_on_all(
+            registry.controllers.iter().map(Arc::as_ref),
+            numa_node,
+            domain_type,
+        )
     }
 
     pub(crate) fn destroy_domain(&self, domain_id: u16) -> Result<(), IommuError> {

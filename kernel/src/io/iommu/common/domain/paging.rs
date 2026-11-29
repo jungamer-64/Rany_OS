@@ -149,6 +149,7 @@ impl IommuDomain {
 
             unsafe {
                 *parent_entry = SlPte::new();
+                self.page_table_cache.writeback(parent_entry, 1);
             }
             let emptied_phys = table_phys_by_level[emptied_level as usize];
             if emptied_phys != 0 {
@@ -220,6 +221,7 @@ impl IommuDomain {
             self.page_table_pool.clone(),
             self.numa_node(),
             &self.pending_pt_release,
+            self.page_table_cache,
         )
     }
 }

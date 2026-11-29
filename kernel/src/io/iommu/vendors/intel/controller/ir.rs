@@ -12,7 +12,7 @@ use core::sync::atomic::Ordering;
 use super::IommuController;
 use super::qi_ops::InvalidationOps;
 use crate::cpu::ApicId;
-use crate::io::iommu::common::tables::HardwareTable;
+use crate::io::iommu::common::tables::{HardwareTable, TableCache};
 use crate::io::iommu::types::IommuError;
 use crate::mm::value::Zeroable;
 
@@ -91,13 +91,17 @@ unsafe impl Zeroable for InterruptRemapEntry {}
 pub struct InterruptRemapTable {
     pub table: HardwareTable<InterruptRemapEntry>,
     bitmap: Vec<u64>,
+    cache: TableCache,
 }
 
 impl InterruptRemapTable {
-    fn new() -> Result<Self, IommuError> {
+    fn new(cache: TableCache) -> Result<Self, IommuError> {
+        let table = HardwareTable::new(INTERRUPT_REMAP_ENTRY_COUNT, None)?;
+        table.writeback(cache);
         Ok(Self {
-            table: HardwareTable::new(INTERRUPT_REMAP_ENTRY_COUNT, None)?,
+            table,
             bitmap: alloc::vec![0; INTERRUPT_REMAP_ENTRY_COUNT.div_ceil(u64::BITS as usize)],
+            cache,
         })
     }
 
@@ -137,6 +141,7 @@ impl InterruptRemapTable {
                     core::ptr::write_volatile(&mut e.lo, 0);
                 }
                 core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                self.cache.writeback_entry(e);
             }
 
             if is_present {
@@ -158,6 +163,7 @@ impl InterruptRemapTable {
                     core::ptr::write_volatile(&mut e.hi, entry.hi);
                 }
             }
+            self.cache.writeback_entry(e);
             true
         } else {
             false
@@ -297,7 +303,7 @@ impl IommuController {
             return Err(IommuError::NotSupported);
         }
 
-        let table = InterruptRemapTable::new()?;
+        let table = InterruptRemapTable::new(self.structure_cache())?;
         let mut slot = self
             .interrupt_remap_table
             .lock()

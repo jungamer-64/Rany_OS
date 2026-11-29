@@ -21,7 +21,7 @@ use crate::sync::PoisonLock;
 use acpi_driver::ivrs::{IvhdDeviceEntry, IvhdInfo};
 
 use super::cmd;
-use super::device_table::AmdDeviceTable;
+use super::device_table::{AmdDeviceTable, AmdDeviceTableEntry};
 use super::event_log::AmdEventLog;
 use super::invalidation::AmdCommandState;
 use super::{AmdIommuDriver, AmdIommuUnit, AmdIvmdRange};
@@ -177,6 +177,9 @@ pub(super) fn max_devid_for_entries(entries: &[IvhdDeviceEntry]) -> u16 {
 pub(super) fn init_device_tables(
     units: &[AmdIommuUnit],
 ) -> Result<HashMap<u16, AmdDeviceTable>, IommuError> {
+    const IVHD_SPECIAL_IOAPIC: u8 = 1;
+    const IVHD_SPECIAL_HPET: u8 = 2;
+
     let mut max_by_segment = HashMap::<u16, u16>::new();
     for unit in units {
         let max_devid = max_devid_for_entries(&unit.device_entries);
@@ -195,6 +198,21 @@ pub(super) fn init_device_tables(
         let entry_count = (max_devid as usize).saturating_add(1);
         let table = AmdDeviceTable::new(segment, entry_count)?;
         tables.insert(segment, table);
+    }
+    // The kernel routes these platform interrupts directly. Only requester
+    // IDs explicitly identified by IVHD retain that path when DMA is blocked.
+    for unit in units {
+        let table = &tables[&unit.segment];
+        for entry in &unit.device_entries {
+            if let IvhdDeviceEntry::Special {
+                devid,
+                variety: IVHD_SPECIAL_IOAPIC | IVHD_SPECIAL_HPET,
+                ..
+            } = entry
+            {
+                table.write_requesters(&[*devid], AmdDeviceTableEntry::PLATFORM_INTERRUPT)?;
+            }
+        }
     }
     Ok(tables)
 }

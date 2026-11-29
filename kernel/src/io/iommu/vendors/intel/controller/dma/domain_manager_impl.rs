@@ -5,18 +5,78 @@
 use super::*;
 use crate::io::iommu::common::domain::IommuDomain;
 use crate::io::iommu::vendors::intel::controller::init::CapabilityManager;
+use alloc::vec::Vec;
 
-impl DomainManager for IommuController {
-    fn create_domain(
-        &self,
+impl IommuController {
+    pub(in crate::io::iommu) fn create_domain_on_all<'a>(
+        controllers: impl ExactSizeIterator<Item = &'a Self>,
         numa_node: Option<usize>,
         domain_type: IommuDomainType,
     ) -> Result<u16, IommuError> {
-        let mut domains = self.domains.lock().map_err(|_| IommuError::HardwareError)?;
+        // Hold the registries in controller order through the entire admission.
+        // Attach and per-controller creation cannot observe a partial domain.
+        let mut units = Vec::new();
+        units
+            .try_reserve_exact(controllers.len())
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        let mut first = 0;
+        let mut limit = 1 << 16;
+        for controller in controllers {
+            let mut domains = controller
+                .domains
+                .lock()
+                .map_err(|_| IommuError::HardwareError)?;
+            domains
+                .try_reserve(1)
+                .map_err(|_| IommuError::MetadataAllocation)?;
+            let ids = controller.domain_ids();
+            first = first.max(ids.start);
+            limit = limit.min(ids.end);
+            units.push((controller, domains));
+        }
 
-        // Security: Respect hardware domain ID limits (ND field in CAP register)
-        let nd_bits = (self.cap & 0x7) as u8;
-        let max_ids = match nd_bits {
+        let (lead, _) = units.first().ok_or(IommuError::NotPresent)?;
+        let count = limit - first;
+        let hint = lead.next_domain_id.load(Ordering::Relaxed) % count;
+        let offset = (hint..count)
+            .chain(0..hint)
+            .find(|offset| {
+                let id = (first + offset) as u16;
+                units.iter().all(|(_, domains)| !domains.contains_key(&id))
+            })
+            .ok_or(IommuError::OutOfMemory)?;
+        let id = (first + offset) as u16;
+
+        let mut prepared = Vec::new();
+        prepared
+            .try_reserve_exact(units.len())
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        for (controller, _) in &units {
+            match controller.prepare_domain(id, numa_node, domain_type) {
+                Ok(domain) => prepared.push(domain),
+                Err(error) => {
+                    for owner in prepared {
+                        let domain = Arc::into_inner(owner).expect("unpublished VT-d domain");
+                        // SAFETY: this domain never entered a registry or a
+                        // hardware table, so no invalidation is needed.
+                        unsafe { domain.retire_after_invalidation() };
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        lead.next_domain_id
+            .store((offset + 1) % count, Ordering::Relaxed);
+        for ((_, domains), domain) in units.iter_mut().zip(prepared) {
+            domains.insert(id, domain);
+        }
+        Ok(id)
+    }
+
+    fn domain_ids(&self) -> core::ops::Range<u64> {
+        // CAP.ND gives the hardware's domain count.
+        let limit = match self.cap & 0x7 {
             0b000 => 16,
             0b001 => 64,
             0b010 => 256,
@@ -27,49 +87,46 @@ impl DomainManager for IommuController {
             _ => 65536,
         };
 
-        // Find a free domain ID starting from next_domain_id hint
         // CAP.CM reserves DID 0 for cache entries that produce faults.
         let first = u64::from(self.cap & (1 << 7) != 0);
-        let count = max_ids as u64 - first;
-        let mut offset = self.next_domain_id.load(Ordering::Relaxed) % count;
-        let mut id = (first + offset) as u16;
-        let mut found = false;
-        for _ in 0..count {
-            if !domains.contains_key(&id) {
-                found = true;
-                break;
-            }
-            offset = (offset + 1) % count;
-            id = (first + offset) as u16;
-        }
+        first..limit
+    }
 
-        if !found {
-            log::error!("[IOMMU] Out of Domain IDs (max {})", max_ids);
-            return Err(IommuError::OutOfMemory);
-        }
-        self.next_domain_id
-            .store((offset + 1) % count, Ordering::Relaxed);
-
-        let supports_2mb = self.supports_2mb_pages();
-        let supports_1gb = self.supports_1gb_pages();
-        let max_addr_bits = self.selected_addr_bits();
-        let pt_levels = self.selected_levels();
-
+    fn prepare_domain(
+        &self,
+        id: u16,
+        numa_node: Option<usize>,
+        domain_type: IommuDomainType,
+    ) -> Result<Arc<IommuDomain>, IommuError> {
+        let mut owner =
+            Arc::<IommuDomain>::try_new_uninit().map_err(|_| IommuError::MetadataAllocation)?;
         let domain = IommuDomain::try_new(
             id,
             numa_node,
-            supports_2mb,
-            supports_1gb,
-            max_addr_bits,
-            pt_levels,
+            self.supports_2mb_pages(),
+            self.supports_1gb_pages(),
+            self.selected_addr_bits(),
+            self.selected_levels(),
             domain_type,
             self.page_table_pool.clone(),
             PteFormat::Intel,
-        )?;
-        let domain_arc = Arc::new(domain);
+        )?
+        .with_page_table_cache(self.page_table_cache());
+        Arc::get_mut(&mut owner)
+            .expect("new domain owner")
+            .write(domain);
+        // SAFETY: the uniquely owned allocation now contains a complete domain.
+        Ok(unsafe { owner.assume_init() })
+    }
+}
 
-        domains.insert(id, domain_arc.clone());
-        Ok(id)
+impl DomainManager for IommuController {
+    fn create_domain(
+        &self,
+        numa_node: Option<usize>,
+        domain_type: IommuDomainType,
+    ) -> Result<u16, IommuError> {
+        Self::create_domain_on_all(core::iter::once(self), numa_node, domain_type)
     }
 
     fn set_domain_numa(&self, domain_id: u16, numa_node: Option<usize>) -> Result<(), IommuError> {

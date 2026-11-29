@@ -2,7 +2,7 @@ use crate::io::iommu::common::dma::page_table_pool::{
     PageTablePool, TableRetirement, dec_ref, get_ref_count, inc_ref, publish_table,
     take_unlinked_table,
 };
-use crate::io::iommu::common::tables::{PT_ENTRIES, PageTableScope, SlPte};
+use crate::io::iommu::common::tables::{PT_ENTRIES, PageTableScope, SlPte, TableCache};
 use crate::io::iommu::types::PteFormat;
 
 pub(super) fn committed_scope_preserves_live_child_entries() {
@@ -12,7 +12,8 @@ pub(super) fn committed_scope_preserves_live_child_entries() {
     let pending = crate::sync::PoisonLock::new(TableRetirement::default());
     let parent = pool.acquire(Some(0)).expect("owned parent table");
     let mut scope =
-        PageTableScope::new_with_pool(pool.clone(), Some(0), &pending).expect("owned child table");
+        PageTableScope::new_with_pool(pool.clone(), Some(0), &pending, TableCache::Coherent)
+            .expect("owned child table");
     let child_physical = scope.phys();
     // LOOP_PROOF: mode=bounded; reason=The two owned data frames populate exactly two child entries.;
     for index in 0..2 {
@@ -125,8 +126,9 @@ pub(super) fn attached_rollback_retains_ram_until_completion() {
     let mut parent = SlPte::new();
     let physical;
     {
-        let mut scope = PageTableScope::new_with_pool(pool.clone(), Some(0), &pending)
-            .expect("rollback table admission");
+        let mut scope =
+            PageTableScope::new_with_pool(pool.clone(), Some(0), &pending, TableCache::Coherent)
+                .expect("rollback table admission");
         physical = scope.phys();
         // SAFETY: the scope exclusively owns all entries. The retained stack
         // parent and data RAM never enter a hardware context or another domain.

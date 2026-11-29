@@ -535,6 +535,20 @@ pub async fn test_iommu() -> IntegrationTestSuite {
     let mut suite = IntegrationTestSuite::new("IOMMU");
 
     #[cfg(feature = "qemu-test-export")]
+    suite.add_result(run_test("iommu_multi_unit_domain_admission", || {
+        crate::io::iommu::qemu_tests::multi_unit_domain_admission();
+        Ok(String::from("Failed admission leaves both units unchanged"))
+    }));
+
+    #[cfg(feature = "qemu-test-export")]
+    suite.add_result(run_test("iommu_firmware_domain_retirement", || {
+        crate::io::iommu::qemu_tests::firmware_identity_retires_with_domain();
+        Ok(String::from(
+            "Firmware mapping survives until its domain retires",
+        ))
+    }));
+
+    #[cfg(feature = "qemu-test-export")]
     suite.add_result(run_test("iommu_context_publication_retains_owner", || {
         if crate::io::iommu::qemu_tests::context_publication_retains_owner() {
             Ok(String::from("Failed invalidation retains context backing"))

@@ -3,9 +3,16 @@
 // ============================================================================
 
 use super::*;
+use crate::io::iommu::common::tables::TableCache;
 
 unsafe impl Send for IommuDomain {}
 unsafe impl Sync for IommuDomain {}
+
+#[derive(PartialEq, Eq)]
+enum MappingKind {
+    Dma,
+    Firmware,
+}
 
 impl IommuDomain {
     /// Create a new domain
@@ -31,16 +38,20 @@ impl IommuDomain {
         pte_format: PteFormat,
     ) -> Result<Self, IommuError> {
         let pt_levels = pt_levels.clamp(MIN_PT_LEVELS, MAX_PT_LEVELS);
+        debug_assert_eq!(PT_ENTRIES % DOMAIN_SHARD_COUNT, 0);
+        debug_assert!(PML4_ENTRIES_PER_SHARD > 0);
+        let mut shards = Vec::new();
+        shards
+            .try_reserve_exact(DOMAIN_SHARD_COUNT)
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        for _i in 0..DOMAIN_SHARD_COUNT {
+            shards.push(PoisonLock::new(DomainShard::try_new()?));
+        }
+        let shards = shards.into_boxed_slice();
+        let dma_registry = DmaResourceRegistry::try_new()?;
         let root = page_table_pool.acquire(numa_node)?;
         let page_table = root.ptr().as_ptr();
         let root_phys = root.phys();
-
-        debug_assert_eq!(PT_ENTRIES % DOMAIN_SHARD_COUNT, 0);
-        debug_assert!(PML4_ENTRIES_PER_SHARD > 0);
-        let mut shards = Vec::with_capacity(DOMAIN_SHARD_COUNT);
-        for _i in 0..DOMAIN_SHARD_COUNT {
-            shards.push(PoisonLock::new(DomainShard::new()));
-        }
 
         crate::io::iommu::common::dma::page_table_pool::publish_table(root);
 
@@ -49,7 +60,8 @@ impl IommuDomain {
             domain_type,
             page_table,
             page_table_phys: root_phys,
-            shards: shards.into_boxed_slice(),
+            page_table_cache: TableCache::Coherent,
+            shards,
             mapped_size: AtomicU64::new(0),
             numa_node: RwLock::new(numa_node),
             supports_2mb: supports_2mb && pt_levels >= 2,
@@ -58,12 +70,20 @@ impl IommuDomain {
             pt_levels,
             page_table_pool,
             pte_format,
-            dma_registry: DmaResourceRegistry::new(),
+            dma_registry,
             pending_pt_release: PoisonLock::new(
                 crate::io::iommu::common::dma::page_table_pool::TableRetirement::default(),
             ),
             paging_lock: IrqMutex::new(()),
         })
+    }
+
+    /// Configure and synchronize the root before publishing this domain.
+    pub(in crate::io::iommu) fn with_page_table_cache(mut self, cache: TableCache) -> Self {
+        self.page_table_cache = cache;
+        // SAFETY: the newly constructed domain owns an unpublished root page.
+        unsafe { cache.writeback(self.page_table, PT_ENTRIES) };
+        self
     }
 
     pub fn new(
@@ -219,7 +239,7 @@ impl IommuDomain {
         let guards = self.lock_shards(start_shard, end_shard)?;
         let mapping = guards[0]
             .mappings
-            .lookup(iova)
+            .lookup_dma(iova)
             .cloned()
             .ok_or(IommuError::NotMapped)?;
         if mapping.size != size {
@@ -305,6 +325,9 @@ impl IommuDomain {
             return Err(IommuError::InvalidAlignment);
         }
         let end = iova.checked_add(size).ok_or(IommuError::InvalidAddress)?;
+        if end > 1u64 << (self.root_level_shift() + 9) {
+            return Err(IommuError::InvalidAddress);
+        }
         let last = end.saturating_sub(1);
         let start = self.shard_for_iova(iova);
         let end = self.shard_for_iova(last);
@@ -411,51 +434,76 @@ impl IommuDomain {
         write: bool,
     ) -> Result<(), IommuError> {
         self.validate_map_args(iova, phys, size)?;
-        self.map_internal(iova, phys, size, read, write)
+        let _paging_guard = self.paging_lock.lock();
+        self.map_internal(iova, phys, size, read, write, MappingKind::Dma)
     }
 
-    /// Map a physical range to an IOVA with permissions, bypassing security checks.
+    /// Identity-map a firmware reservation for the lifetime of this domain.
     ///
     /// # Safety
-    /// This should ONLY be used for trusted system regions like RMRR or IVMD
-    /// that are parsed from ACPI and must be mapped for device functionality.
-    pub unsafe fn map_privileged(
+    /// The caller must have validated the firmware scope for this domain and
+    /// ensure the reserved physical range remains owned through domain teardown.
+    pub(in crate::io::iommu) unsafe fn map_firmware_identity(
         &self,
-        iova: u64,
         phys: u64,
         size: u64,
         read: bool,
         write: bool,
     ) -> Result<(), IommuError> {
-        // SECURITY: Still perform basic alignment and width checks for stability and safety.
-        // Privileged mappings must still be page-aligned to prevent unexpected hardware behavior.
-        if (iova | phys | size) & 0xFFF != 0 {
-            log::error!(
-                "[IOMMU][SECURITY] Unaligned privileged mapping attempt: iova={:#x}, phys={:#x}, size={:#x}",
-                iova,
-                phys,
-                size
-            );
+        if size == 0 || (phys | size) & 0xFFF != 0 {
             return Err(IommuError::InvalidAlignment);
         }
-        if !self.within_addr_width(iova, size) || !self.within_addr_width(phys, size) {
-            log::error!(
-                "[IOMMU][SECURITY] Out-of-bounds privileged mapping attempt: iova={:#x}, phys={:#x}, size={:#x}",
-                iova,
-                phys,
-                size
-            );
+        if !self.within_addr_width(phys, size) {
             return Err(IommuError::InvalidAddress);
         }
+        if !read && !write {
+            return Err(IommuError::InvalidPermissions);
+        }
 
-        // SECURITY: Even privileged mappings MUST NOT overlap with truly critical system memory.
-        // The improved validate_critical_dma_region now checks all protected regions (APIC, Page Tables, etc.)
         crate::io::iommu::runtime::security::validate_critical_dma_region(phys, size)?;
 
-        self.map_internal(iova, phys, size, read, write)
+        let _paging_guard = self.paging_lock.lock();
+        let (first, last) = self.shard_range(phys, size)?;
+        let end = phys + size;
+        let mut covered = Vec::new();
+        for (shard, guard) in (first..=last).zip(self.lock_shards(first, last)?) {
+            for mapping in guard.mappings.iter() {
+                let mapping_end = mapping.iova + mapping.size;
+                // A range is present in every shard it crosses.
+                if mapping.iova >= end
+                    || mapping_end <= phys
+                    || shard != first.max(self.shard_for_iova(mapping.iova))
+                {
+                    continue;
+                }
+                if guard.mappings.lookup_firmware(mapping.iova).is_none()
+                    || mapping.read != read
+                    || mapping.write != write
+                {
+                    return Err(IommuError::AlreadyMapped);
+                }
+                covered
+                    .try_reserve(1)
+                    .map_err(|_| IommuError::MetadataAllocation)?;
+                covered.push((mapping.iova.max(phys), mapping_end.min(end)));
+            }
+        }
+
+        // Attach and retry may supply overlapping reservations. Publish only
+        // the uncovered extents, while retaining the requested permissions.
+        covered.sort_unstable();
+        let mut next = phys;
+        for (start, stop) in covered.into_iter().chain(core::iter::once((end, end))) {
+            if next < start {
+                self.map_internal(next, next, start - next, read, write, MappingKind::Firmware)?;
+            }
+            next = stop;
+        }
+        Ok(())
     }
 
-    /// Internal mapping implementation (shared by map and map_privileged)
+    /// Install leaves and retain their metadata until unmap or domain teardown.
+    /// The caller holds the paging lock through this operation.
     fn map_internal(
         &self,
         iova: u64,
@@ -463,16 +511,17 @@ impl IommuDomain {
         size: u64,
         read: bool,
         write: bool,
+        kind: MappingKind,
     ) -> Result<(), IommuError> {
-        let _paging_guard = self.paging_lock.lock();
         let (start_shard, end_shard) = self.shard_range(iova, size)?;
         let mut guards = self.lock_shards(start_shard, end_shard)?;
-
-        self.check_no_overlap(&guards, iova, size)?;
 
         if !read && !write {
             return Err(IommuError::InvalidPermissions);
         }
+        let firmware = kind == MappingKind::Firmware;
+        self.check_no_overlap(&guards, iova, size)?;
+
         let prepared = if self.domain_type != IommuDomainType::Passthrough {
             Some(self.prepare_range(iova, phys, size)?)
         } else {
@@ -488,7 +537,7 @@ impl IommuDomain {
             domain_id_placeholder: self.id,
         };
         for guard in guards.iter_mut() {
-            if guard.mappings.insert(mapping.clone()).is_err() {
+            if guard.mappings.insert(mapping.clone(), firmware).is_err() {
                 log::error!(
                     "[IOMMU] Mapping slab full: failed to insert iova={:#x} size={:#x}",
                     iova,
@@ -501,20 +550,26 @@ impl IommuDomain {
             }
         }
 
-        // Keep registry observers excluded through leaf commit. Lock failure
-        // precedes publication, so caller still owns wholly unmapped data RAM.
-        let mut registry = match self.dma_registry.state.lock() {
-            Ok(registry) => registry,
-            Err(_) => {
-                for guard in guards.iter_mut() {
-                    guard.mappings.remove(iova);
+        // Firmware reservations have no DMA handle. The domain's mapping
+        // ledger and page tables retain them until the last context retires.
+        // For a DMA handle, exclude registry observers through the leaf commit.
+        let mut registry = if kind == MappingKind::Dma {
+            match self.dma_registry.state.lock() {
+                Ok(registry) => Some(registry),
+                Err(_) => {
+                    for guard in guards.iter_mut() {
+                        guard.mappings.remove(iova);
+                    }
+                    return Err(IommuError::Poisoned);
                 }
-                return Err(IommuError::Poisoned);
             }
+        } else {
+            None
         };
-        if let Err(e) = self
-            .dma_registry
-            .register_locked(&mut registry, iova, phys, size)
+        if let Some(registry) = &mut registry
+            && let Err(e) = self
+                .dma_registry
+                .register_locked(registry, iova, phys, size)
         {
             log::error!(
                 "[IOMMU] Failed to register DMA mapping in registry: {:?}",
@@ -530,7 +585,7 @@ impl IommuDomain {
         if let Some(prepared) = prepared {
             // SAFETY: all metadata admission succeeded and paging/shard locks
             // retain the exact conflict-checked hierarchy through this commit.
-            unsafe { prepared.commit(self.pte_format, read, write) };
+            unsafe { prepared.commit(self.pte_format, self.page_table_cache, read, write) };
         }
         self.mapped_size.fetch_add(size, Ordering::Relaxed);
 
@@ -564,6 +619,7 @@ impl IommuDomain {
             }
 
             *l2_entry = SlPte::new();
+            self.page_table_cache.writeback(l2_entry, 1);
 
             let l2_phys = table_phys_by_level[2];
             if l2_phys != 0 && dec_ref(l2_phys) && self.page_table_levels() > 2 {
@@ -588,6 +644,7 @@ impl IommuDomain {
             }
 
             *l3_entry = SlPte::new();
+            self.page_table_cache.writeback(l3_entry, 1);
 
             let l3_phys = table_phys_by_level[3];
             if l3_phys != 0 && dec_ref(l3_phys) && self.page_table_levels() > 3 {

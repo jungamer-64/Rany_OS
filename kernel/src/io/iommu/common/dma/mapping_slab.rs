@@ -37,7 +37,7 @@
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::io::iommu::types::DmaMapping;
+use crate::io::iommu::types::{DmaMapping, IommuError};
 
 // ============================================================================
 // Configuration
@@ -95,6 +95,8 @@ bitflags::bitflags! {
         const IN_USE = 0b0001;
         /// Slot is part of a super-page mapping.
         const SUPERPAGE = 0b0010;
+        /// The mapping is owned by the domain until retirement.
+        const FIRMWARE = 0b0100;
     }
 }
 
@@ -201,12 +203,18 @@ pub struct MappingSlab {
 }
 
 impl MappingSlab {
-    /// Create a new slab with all slots in the free list.
     pub fn new() -> Self {
+        Self::try_new().expect("IOMMU mapping slab allocation")
+    }
+
+    /// Create a new slab with all slots in the free list.
+    pub fn try_new() -> Result<Self, IommuError> {
         // Initialize slots array
         let slots: Box<[MappingSlot; SLAB_CAPACITY]> = {
             // Use vec for initialization, then convert
-            let mut v = alloc::vec::Vec::with_capacity(SLAB_CAPACITY);
+            let mut v = alloc::vec::Vec::new();
+            v.try_reserve_exact(SLAB_CAPACITY)
+                .map_err(|_| IommuError::MetadataAllocation)?;
             for i in 0..SLAB_CAPACITY {
                 let mut slot = MappingSlot::new();
                 // Link to next free slot
@@ -224,19 +232,22 @@ impl MappingSlab {
 
         // Initialize hash buckets to empty
         let hash_buckets: Box<[u16; HASH_BUCKETS]> = {
-            let v = alloc::vec![INVALID_INDEX; HASH_BUCKETS];
+            let mut v = alloc::vec::Vec::new();
+            v.try_reserve_exact(HASH_BUCKETS)
+                .map_err(|_| IommuError::MetadataAllocation)?;
+            v.resize(HASH_BUCKETS, INVALID_INDEX);
             v.try_into().unwrap_or_else(|_| {
                 panic!("MappingSlab: hash bucket size mismatch");
             })
         };
 
-        Self {
+        Ok(Self {
             slots,
             hash_buckets,
             free_head: 0,
             active_head: INVALID_INDEX,
             stats: SlabStats::default(),
-        }
+        })
     }
 
     /// Compute hash bucket index for an IOVA.
@@ -255,7 +266,7 @@ impl MappingSlab {
     /// # Errors
     ///
     /// Returns `Err(DmaMapping)` if slab is full or IOVA already exists.
-    pub fn insert(&mut self, mapping: DmaMapping) -> Result<u16, DmaMapping> {
+    pub fn insert(&mut self, mapping: DmaMapping, firmware: bool) -> Result<u16, DmaMapping> {
         // Check if IOVA already mapped
         if self.lookup(mapping.iova).is_some() {
             return Err(mapping);
@@ -292,6 +303,7 @@ impl MappingSlab {
         let slot = &mut self.slots[slot_idx as usize];
         slot.mapping = mapping;
         slot.flags = SlotFlags::IN_USE;
+        slot.flags.set(SlotFlags::FIRMWARE, firmware);
         slot.prev = INVALID_INDEX;
         slot.next = old_head;
         slot.hash_next = existing;
@@ -305,6 +317,22 @@ impl MappingSlab {
 
     /// Look up a mapping by IOVA.
     pub fn lookup(&self, iova: u64) -> Option<&DmaMapping> {
+        self.lookup_slot(iova).map(|slot| &slot.mapping)
+    }
+
+    pub fn lookup_dma(&self, iova: u64) -> Option<&DmaMapping> {
+        self.lookup_slot(iova)
+            .filter(|slot| !slot.flags.contains(SlotFlags::FIRMWARE))
+            .map(|slot| &slot.mapping)
+    }
+
+    pub fn lookup_firmware(&self, iova: u64) -> Option<&DmaMapping> {
+        self.lookup_slot(iova)
+            .filter(|slot| slot.flags.contains(SlotFlags::FIRMWARE))
+            .map(|slot| &slot.mapping)
+    }
+
+    fn lookup_slot(&self, iova: u64) -> Option<&MappingSlot> {
         let bucket = Self::hash_iova(iova);
         let mut idx = self.hash_buckets[bucket];
 
@@ -312,7 +340,7 @@ impl MappingSlab {
         while idx != INVALID_INDEX {
             let slot = &self.slots[idx as usize];
             if slot.mapping.iova == iova && slot.is_used() {
-                return Some(&slot.mapping);
+                return Some(slot);
             }
             idx = slot.hash_next;
         }
@@ -426,7 +454,7 @@ impl Default for MappingSlab {
 #[cfg(feature = "qemu-test-export")]
 #[cfg(test)]
 pub fn qemu_smoke_insert_lookup_remove() -> bool {
-    let mut slab = MappingSlab::new();
+    let mut slab = MappingSlab::try_new().unwrap();
 
     let mapping = DmaMapping {
         iova: 0x1000,
@@ -437,7 +465,7 @@ pub fn qemu_smoke_insert_lookup_remove() -> bool {
         domain_id_placeholder: 0,
     };
 
-    if slab.insert(mapping).is_err() {
+    if slab.insert(mapping, false).is_err() {
         return false;
     }
     if slab.len() != 1 {
@@ -456,7 +484,7 @@ pub fn qemu_smoke_insert_lookup_remove() -> bool {
 #[cfg(feature = "qemu-test-export")]
 #[cfg(test)]
 pub fn qemu_smoke_overlap_detection() -> bool {
-    let mut slab = MappingSlab::new();
+    let mut slab = MappingSlab::try_new().unwrap();
 
     let mapping = DmaMapping {
         iova: 0x1000,
@@ -467,7 +495,7 @@ pub fn qemu_smoke_overlap_detection() -> bool {
         domain_id_placeholder: 0,
     };
 
-    if slab.insert(mapping).is_err() {
+    if slab.insert(mapping, false).is_err() {
         return false;
     }
 
@@ -512,7 +540,7 @@ mod tests {
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     fn test_insert_lookup_remove() {
-        let mut slab = MappingSlab::new();
+        let mut slab = MappingSlab::try_new().unwrap();
 
         let mapping = DmaMapping {
             iova: 0x1000,
@@ -523,7 +551,7 @@ mod tests {
             domain_id_placeholder: 0,
         };
 
-        assert!(slab.insert(mapping.clone()).is_ok());
+        assert!(slab.insert(mapping.clone(), false).is_ok());
         assert_eq!(slab.len(), 1);
 
         let found = slab.lookup(0x1000);
@@ -538,7 +566,7 @@ mod tests {
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     fn test_overlap_detection() {
-        let mut slab = MappingSlab::new();
+        let mut slab = MappingSlab::try_new().unwrap();
 
         let mapping = DmaMapping {
             iova: 0x1000,
@@ -549,7 +577,7 @@ mod tests {
             domain_id_placeholder: 0,
         };
 
-        slab.insert(mapping).unwrap();
+        slab.insert(mapping, false).unwrap();
 
         // Should overlap
         assert!(slab.overlaps(0x1500, 0x1000));

@@ -35,6 +35,56 @@ fn unpublished_controller(fault_high: u64) -> IommuController {
     IommuController::new(registers, 0).expect("unpublished controller admission")
 }
 
+pub(crate) fn multi_unit_domain_admission() {
+    use crate::io::iommu::common::dma::page_table_pool::PageTablePool;
+
+    let first = unpublished_controller(0);
+    let mut second = unpublished_controller(0);
+    second.page_table_pool = PageTablePool::new(0, 0);
+    let node = crate::mm::numa::topology::current_node();
+    let cached = first.page_table_pool.cached_count(node);
+    assert_eq!(
+        IommuController::create_domain_on_all(
+            [&first, &second].into_iter(),
+            None,
+            IommuDomainType::Translated,
+        ),
+        Err(IommuError::InvalidAddress)
+    );
+    assert!(first.domains.lock().unwrap().is_empty());
+    assert!(second.domains.lock().unwrap().is_empty());
+    assert_eq!(first.page_table_pool.cached_count(node), cached.max(1));
+
+    second.page_table_pool = PageTablePool::new(node + 1, 1);
+    second.cap &= !(1 << 7);
+    let local = second
+        .create_domain(None, IommuDomainType::Translated)
+        .unwrap();
+    let occupied = second
+        .create_domain(None, IommuDomainType::Translated)
+        .unwrap();
+    assert_eq!((local, occupied), (0, 1));
+    let shared = IommuController::create_domain_on_all(
+        [&first, &second].into_iter(),
+        None,
+        IommuDomainType::Translated,
+    )
+    .unwrap();
+    assert_eq!(shared, 2);
+    assert!(first.domain(shared).is_some() && second.domain(shared).is_some());
+
+    for (controller, id) in [
+        (&first, shared),
+        (&second, shared),
+        (&second, local),
+        (&second, occupied),
+    ] {
+        let owner = controller.domains.lock().unwrap().remove(&id).unwrap();
+        // SAFETY: neither fixture was ever exposed to a hardware requester.
+        unsafe { Arc::into_inner(owner).unwrap().retire_after_invalidation() };
+    }
+}
+
 #[derive(Debug)]
 struct Observation {
     event: PoisonLock<Option<SecurityEvent>>,
