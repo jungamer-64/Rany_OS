@@ -133,7 +133,7 @@ pub struct NetRuntimeContext {
     /// Created when the first port starts the network stack.
     pub(crate) packet_pools: crate::sync::InitOnce<RuntimePacketPools>,
     pub(crate) device_manager: PoisonRwLock<NetDeviceManager>,
-    pub(crate) stack_initialized: AtomicBool,
+    pub(super) stack_initialized: crate::sync::InitOnce<()>,
     pub(crate) bridge: NetBridgeRuntimeState,
     pub(crate) dhcp: DhcpRuntimeState,
     pub(crate) dns: DnsRuntimeState,
@@ -179,7 +179,7 @@ impl NetRuntimeContext {
             ndp_waiters: NeighborWaiters::new(),
             packet_pools: crate::sync::InitOnce::new(),
             device_manager: PoisonRwLock::new(NetDeviceManager::new()),
-            stack_initialized: AtomicBool::new(false),
+            stack_initialized: crate::sync::InitOnce::new(),
             bridge: NetBridgeRuntimeState::new(),
             dhcp: DhcpRuntimeState::new(),
             dns: DnsRuntimeState::new(),

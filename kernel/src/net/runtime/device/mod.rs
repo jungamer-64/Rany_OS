@@ -452,7 +452,11 @@ impl NetDeviceHandle {
         }
     }
 
-    fn publish_running(&self, runtime: NetRuntimeHandle) -> Result<(), &'static str> {
+    fn publish_running(
+        &self,
+        runtime: NetRuntimeHandle,
+        config: NetworkConfig,
+    ) -> Result<(), &'static str> {
         let link = self
             .link_transition
             .lock()
@@ -462,6 +466,12 @@ impl NetDeviceHandle {
         self.lifecycle
             .store(PortLifecycle::Running as u8, Ordering::Release);
         self.event_sink.wake();
+        let if_id = self.binding.if_id;
+        if let Err(error) =
+            crate::net::services::dhcp::ensure_interface_runtime_in(runtime, if_id, config)
+        {
+            log::warn!(target: "net::device", "DHCP interface runtime init failed for if{}: {error}", if_id.0);
+        }
         Ok(())
     }
 
@@ -861,53 +871,34 @@ fn handle_interface_departure_in(
 }
 
 pub fn ensure_stack_initialized_in(runtime: NetRuntimeHandle) -> Result<(), &'static str> {
-    if runtime_context_for(runtime)
+    runtime
+        .context()
         .stack_initialized
-        .load(Ordering::Acquire)
-    {
-        return Ok(());
-    }
+        .try_call_once(|| {
+            crate::net::runtime::transport::ensure_tcp_runtime_initialized_in(runtime).map_err(
+                |error| {
+                    log::warn!(target: "net::device", "TCP runtime init failed: {error:?}");
+                    "network secure entropy unavailable"
+                },
+            )?;
 
-    if runtime_context_for(runtime)
-        .stack_initialized
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Ok(());
-    }
+            if let Err(error) = crate::net::datapath::mempool::init_net_mempool_in(runtime) {
+                log::warn!(target: "net::device", "mempool init failed: {error}");
+            }
 
-    if let Err(err) = crate::net::runtime::transport::ensure_tcp_runtime_initialized_in(runtime) {
-        runtime_context_for(runtime)
-            .stack_initialized
-            .store(false, Ordering::Release);
-        log::warn!(target: "net::device", "TCP runtime init failed: {:?}", err);
-        return Err("network secure entropy unavailable");
-    }
-
-    if let Err(err) = crate::net::datapath::mempool::init_net_mempool_in(runtime) {
-        log::warn!(target: "net::device", "mempool init failed: {}", err);
-    }
-
-    manager::init_network_manager_in(runtime);
-    if let Err(error) = stack::init_in(runtime) {
-        runtime_context_for(runtime)
-            .stack_initialized
-            .store(false, Ordering::Release);
-        log::warn!(target: "net::device", "per-CPU stack resource init failed: {:?}", error);
-        return Err("network CPU resources unavailable");
-    }
-
-    if let Err(err) = crate::net::api::dhcp::init_dhcp_runtime_in(runtime) {
-        log::warn!(target: "net::device", "DHCP runtime init failed: {}", err);
-    }
-
-    Ok(())
+            manager::init_network_manager_in(runtime);
+            stack::init_in(runtime).map_err(|error| {
+                log::warn!(target: "net::device", "per-CPU stack resource init failed: {error:?}");
+                "network CPU resources unavailable"
+            })?;
+            crate::net::services::initialize_for_runtime(runtime);
+            Ok(())
+        })
+        .map(|_| ())
 }
 
 pub fn is_initialized_in(runtime: NetRuntimeHandle) -> bool {
-    runtime_context_for(runtime)
-        .stack_initialized
-        .load(Ordering::Acquire)
+    runtime.context().stack_initialized.get().is_some()
 }
 
 fn rollback_interface_registration_in(runtime: NetRuntimeHandle, if_id: NetIfId) {
@@ -1070,16 +1061,11 @@ pub fn register_port_in(
 
     let startup = start_port_workers(&handle)
         .and_then(|()| handle.driver.start(handle.runtime))
-        .and_then(|()| handle.publish_running(runtime));
+        .and_then(|()| handle.publish_running(runtime, config));
     if let Err(cause) = startup {
         return Err(finish_failed_registration(runtime, &handle, cause));
     }
 
-    if let Err(err) =
-        crate::net::services::dhcp::ensure_interface_runtime_in(runtime, if_id, config)
-    {
-        log::warn!(target: "net::device", "DHCP interface runtime init failed for if{}: {}", if_id.0, err);
-    }
     Ok(if_id)
 }
 

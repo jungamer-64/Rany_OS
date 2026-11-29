@@ -4,7 +4,6 @@
 //! DHCPv4/v6クライアントの初期化、discover/request/release/renew、状態取得。
 
 use alloc::string::String;
-use alloc::vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -12,7 +11,6 @@ use core::task::{Context, Poll};
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::{CommandFuture, CommandReplyTicket, new_command_channel_in};
 use crate::net::runtime::manager::{self, NetIfId};
-use crate::net::runtime::stack;
 use crate::net::runtime::transport::tcp_table_in;
 use crate::net::services::dhcp;
 
@@ -72,75 +70,6 @@ pub fn dhcp_v6_state_name(state: dhcp::DhcpV6State) -> &'static str {
 pub fn lease_remaining_secs(total: u32, obtained_at: u64, now: u64, tick_rate: u64) -> u32 {
     let elapsed = (now.saturating_sub(obtained_at)) / tick_rate;
     total.saturating_sub(core::cmp::min(elapsed, u32::MAX as u64) as u32)
-}
-
-/// 指定runtimeのDHCP/mDNS/DNSランタイム初期化
-///
-/// エグゼキュータ起動前の初期化処理のため、同期版スタックアクセスを使用。
-/// この関数は一度だけ呼ばれるブートストラップ処理であり、
-/// 同期ロック取得は許容される。
-pub fn init_dhcp_runtime_in(runtime: NetRuntimeHandle) -> Result<(), String> {
-    let interfaces = manager::list_interfaces_in(runtime)
-        .ok()
-        .unwrap_or_default();
-    let bootstrap_config = interfaces
-        .iter()
-        .find_map(|iface| iface.config)
-        .or_else(|| match stack::stack_in(runtime) {
-            Ok(stack_lock) => match stack_lock.lock() {
-                Ok(guard) => guard
-                    .as_ref()
-                    .and_then(|stack_guard| stack_guard.primary_interface_config()),
-                Err(_) => None,
-            },
-            Err(_) => None,
-        })
-        .ok_or_else(|| String::from("Network stack is not initialized"))?;
-
-    let ipv6_enabled = bootstrap_config.ipv6.is_some();
-
-    for iface in interfaces {
-        let Some(config) = iface.config else {
-            continue;
-        };
-        if let Err(err) = dhcp::ensure_interface_runtime_in(runtime, iface.if_id, config) {
-            log::warn!(
-                "[NET] DHCPv4 interface runtime init failed: if{} err={}",
-                iface.if_id.0,
-                err
-            );
-        }
-    }
-
-    if ipv6_enabled {
-        log::info!("[NET] DHCPv6 enabled via multi-interface system");
-    } else {
-        log::info!("[NET] DHCPv6 runtime disabled: IPv6 is not configured");
-    }
-
-    let dns_servers = if let Some(d) = bootstrap_config.ipv4.dns {
-        vec![d]
-    } else {
-        vec![]
-    };
-    let hostname = String::from("ranyos");
-    let ip = bootstrap_config.ipv4.address;
-    crate::net::services::mdns::init_in(runtime, hostname, ip);
-
-    // DNS 初期化
-    crate::net::services::dns::init_in(runtime, 1000);
-    if !dns_servers.is_empty() {
-        crate::net::services::dns::set_ipv4_servers_in(runtime, &dns_servers);
-    }
-
-    // DHCPv4 is driven by the per-interface runtime registry; bootstrap only
-    // ensures interface runtimes exist for already-registered interfaces.
-
-    log::info!(
-        "[NET][boot] DHCP runtime initialized; background network service tasks deferred until runtime spawn"
-    );
-
-    Ok(())
 }
 
 fn snapshot_for_interface_in(runtime: NetRuntimeHandle, if_id: NetIfId) -> DhcpRuntimeState {

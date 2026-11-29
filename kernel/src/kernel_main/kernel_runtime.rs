@@ -683,10 +683,8 @@ pub(crate) fn start_async_boot_runtime(context: KernelBootContext) -> ! {
 /// Executor起動後にスポーンされ、ドライバ側の port registration・
 /// DHCP完了待機・接続性確認をすべてasyncコンテキストで実行する。
 /// 設計書 §3「Async-First」原則に準拠し、同期ブロッキングI/Oを排除する。
-/// `net::runtime::device` が `init_dhcp_runtime_in()` 経由で DHCPv4/v6 クライアント
-/// タスクを `spawn_global` するため、port registration 後は DHCP が自動的に
-/// 非同期で走る。このタスクは状態が Bound になるのを待ってから ping で
-/// 接続性を確認する。
+/// ポートが起動すると DHCP タスクが開始される。
+/// ブートストラップでは Bound を待ってから接続性を確認する。
 fn aggregate_port_runtime_stats() -> (usize, u64, u64, u64, u64) {
     let runtime = crate::net::runtime::default_runtime();
     let port_ids = crate::net::runtime::device::list_port_ids_in(runtime);
