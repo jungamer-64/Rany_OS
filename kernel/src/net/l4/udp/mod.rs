@@ -162,6 +162,11 @@ fn socket_error_to_network(err: EndpointError) -> NetworkError {
         | EndpointError::ProtocolUnreachable => NetworkError::NetworkUnreachable,
         EndpointError::BufferFull => NetworkError::BufferTooSmall,
         EndpointError::ResourceExhausted => NetworkError::ResourceExhausted,
+        EndpointError::PartialTransmit {
+            accepted_payload_bytes,
+        } => NetworkError::PartialTransmit {
+            accepted_payload_bytes,
+        },
         EndpointError::Internal => NetworkError::LockPoisoned,
         EndpointError::InvalidArgument
         | EndpointError::InvalidStateTransition

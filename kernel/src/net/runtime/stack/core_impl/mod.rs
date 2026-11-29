@@ -6,7 +6,62 @@ use super::NetIfId;
 use super::*;
 use crate::net::payload::PacketPayloadView;
 use crate::net::runtime::device::{TxAdmissionError, TxBody, TxFrame};
+use crate::net::types::NetworkError;
 use kernel_api::resource::net::{PacketByteCount, PacketPayload, PacketRef, RetainedPayloadFront};
+
+enum Ipv4Neighbor {
+    Resolved(MacAddress),
+    Resolving(Ipv4Address),
+}
+
+/// Cut the body into retained windows. Progress is measured in payload bytes
+/// accepted by the port, before any device completion.
+fn submit_ip_fragments(
+    body: TxBody,
+    fragment_capacity: usize,
+    mut submit: impl FnMut(TxBody, usize, bool, u16) -> Result<(), NetworkError>,
+) -> Result<(), NetworkError> {
+    let aligned_capacity = fragment_capacity & !7;
+    if aligned_capacity == 0 {
+        return Err(NetworkError::BufferTooSmall);
+    }
+
+    let mut remaining = Some(body.into_retained());
+    let mut accepted_payload_bytes = 0;
+    // LOOP_PROOF: mode=condition; reason=Each iteration submits the remaining body or takes a positive aligned prefix and retains only the shorter remainder.;
+    while let Some(body) = remaining.take() {
+        let body_len = body.total_len();
+        let more = body_len > fragment_capacity;
+        let failure = |error| {
+            if accepted_payload_bytes == 0 {
+                error
+            } else {
+                NetworkError::PartialTransmit {
+                    accepted_payload_bytes,
+                }
+            }
+        };
+        let offset = u16::try_from(accepted_payload_bytes / 8)
+            .map_err(|_| failure(NetworkError::BufferTooSmall))?;
+        let (fragment, length) = if more {
+            let length = PacketByteCount::new(aligned_capacity)
+                .ok_or_else(|| failure(NetworkError::BufferTooSmall))?;
+            match body.try_take_front(length) {
+                Ok(RetainedPayloadFront::Prefix { front, remainder }) => {
+                    remaining = Some(remainder);
+                    (front, aligned_capacity)
+                }
+                Ok(RetainedPayloadFront::Whole(front)) => (front, body_len),
+                Err(_) => return Err(failure(NetworkError::ResourceExhausted)),
+            }
+        } else {
+            (body, body_len)
+        };
+        submit(TxBody::Retained(fragment), length, more, offset).map_err(failure)?;
+        accepted_payload_bytes += length;
+    }
+    Ok(())
+}
 
 fn set_packet_visible_len(
     packet: &mut PacketRef,
@@ -332,7 +387,7 @@ impl NetworkStack {
                 src_ip, dst_ip, protocol, header[8], src_port, dst_port, tcp_flags,
             ))
         })();
-        let (src_ip, dst_ip, protocol, ttl, src_port, dst_port, tcp_flags) = match parsed {
+        let (src_ip, dst_ip, protocol, _, src_port, dst_port, tcp_flags) = match parsed {
             Ok(parsed) => parsed,
             Err(cause) => {
                 return Err(crate::net::types::NetworkPayloadError::new(cause, payload));
@@ -362,38 +417,29 @@ impl NetworkStack {
             }
         };
         let current_time = self.current_time();
-        let mut pending_payload = Some(payload);
-        let dst_mac = if dst_ip.is_loopback() {
-            config.mac
-        } else {
-            match self.resolve_arp_for_send(if_id, dst_ip, current_time, |pending| {
-                pending.enqueue_raw(
-                    src_ip,
-                    dst_ip,
-                    IpProtocol::from(protocol),
-                    ttl,
-                    pending_payload
-                        .take()
-                        .expect("pending raw IPv4 payload must exist"),
-                    current_time,
-                );
-            }) {
-                Some(mac) => mac,
-                None => {
-                    return match pending_payload.take() {
-                        Some(payload) => Err(crate::net::types::NetworkPayloadError::new(
-                            crate::net::types::NetworkError::ArpResolutionPending,
-                            payload,
-                        )),
-                        None => Ok(()),
-                    };
-                }
+        let dst_mac = match self.ipv4_neighbor(if_id, dst_ip, &config, current_time) {
+            Ok(Ipv4Neighbor::Resolved(mac)) => mac,
+            Ok(Ipv4Neighbor::Resolving(next_hop)) => {
+                return match self.defer_ipv4_packet(
+                    if_id,
+                    PendingIpv4Packet {
+                        next_hop,
+                        dst: dst_ip,
+                        src: src_ip,
+                        payload: PendingIpv4Payload::Raw(payload),
+                        queued_at: current_time,
+                    },
+                ) {
+                    Ok(_) => Ok(()),
+                    Err((cause, PendingIpv4Payload::Raw(payload))) => {
+                        Err(crate::net::types::NetworkPayloadError::new(cause, payload))
+                    }
+                    Err(_) => unreachable!("the rejected queue item owns the original raw packet"),
+                };
             }
+            Err(cause) => return Err(crate::net::types::NetworkPayloadError::new(cause, payload)),
         };
-
-        let raw_payload = pending_payload
-            .take()
-            .expect("resolved raw IPv4 payload must exist");
+        let raw_payload = payload;
         let packet = match self.build_ethernet_header_packet(config.mac, dst_mac, EtherType::Ipv4) {
             Ok(packet) => packet,
             Err(cause) => {
@@ -814,54 +860,18 @@ impl NetworkStack {
                 .map_err(|_| crate::net::types::NetworkError::TransmitFailed);
         }
 
-        let non_last_fragment_len = unfragmented_payload_limit & !0x7;
-        if non_last_fragment_len == 0 {
-            return Err(crate::net::types::NetworkError::BufferTooSmall);
-        }
-
-        let mut remaining_body = Some(body.into_retained());
-        let mut offset = 0usize;
-        // LOOP_PROOF: mode=condition; reason=Each iteration consumes the remaining body and keeps only a strictly shorter remainder, ending when the last fragment takes it whole.;
-        while let Some(retained) = remaining_body.take() {
-            let remaining = payload_len - offset;
-            let more_fragments = remaining > unfragmented_payload_limit;
-            let fragment_data_len = if more_fragments {
-                non_last_fragment_len
-            } else {
-                remaining
-            };
-            let fragment_offset_units = u16::try_from(offset / 8)
-                .map_err(|_| crate::net::types::NetworkError::BufferTooSmall)?;
-            let fragment_body = if more_fragments {
-                let fragment_len = PacketByteCount::new(fragment_data_len)
-                    .ok_or(crate::net::types::NetworkError::BufferTooSmall)?;
-                match retained.try_take_front(fragment_len) {
-                    Ok(RetainedPayloadFront::Prefix { front, remainder }) => {
-                        remaining_body = Some(remainder);
-                        front
-                    }
-                    Ok(RetainedPayloadFront::Whole(front)) => front,
-                    Err(_) => return Err(crate::net::types::NetworkError::ResourceExhausted),
-                }
-            } else {
-                retained
-            };
-            let packet = self.build_ipv4_header_packet(
-                &header,
-                fragment_data_len,
-                more_fragments,
-                fragment_offset_units,
-            )?;
-            // A rejected fragment ends the datagram; fragments already admitted
-            // are discarded by the receiver's reassembly timeout.
-            self.transmit_frame_on(
-                if_id,
-                TxFrame::with_header(packet, TxBody::Retained(fragment_body)).in_flow(flow_hash),
-            )
-            .map_err(|_| crate::net::types::NetworkError::TransmitFailed)?;
-            offset += fragment_data_len;
-        }
-        Ok(())
+        submit_ip_fragments(
+            body,
+            unfragmented_payload_limit,
+            |fragment, length, more, offset| {
+                let packet = self.build_ipv4_header_packet(&header, length, more, offset)?;
+                self.transmit_frame_on(
+                    if_id,
+                    TxFrame::with_header(packet, fragment).in_flow(flow_hash),
+                )
+                .map_err(|_| NetworkError::TransmitFailed)
+            },
+        )
     }
 
     fn build_ipv4_header_packet(
@@ -883,98 +893,67 @@ impl NetworkStack {
         Ok(packet)
     }
 
-    fn send_tcp_raw_on_with_ttl_payload(
+    pub(crate) fn send_ipv4_tcp(
         &mut self,
         if_id: NetIfId,
-        src_ip: Ipv4Address,
-        dst_ip: Ipv4Address,
-        tcp_segment: TxBody,
+        src: Ipv4Address,
+        dst: Ipv4Address,
+        segment: TxBody,
         ttl: u8,
-    ) -> bool {
-        let tcp_segment_view = PacketPayloadView::new(tcp_segment.payload());
-        let Some(header) = tcp_segment_view.read_array::<14>(0) else {
-            return false;
-        };
+    ) -> Result<IpSendOutcome, NetworkError> {
+        let segment_view = PacketPayloadView::new(segment.payload());
+        let header = segment_view
+            .read_array::<14>(0)
+            .ok_or(NetworkError::BufferTooSmall)?;
         let src_port = u16::from_be_bytes([header[0], header[1]]);
         let dst_port = u16::from_be_bytes([header[2], header[3]]);
-        let tcp_flags = header[13];
 
         if !crate::net::security::firewall::check_egress_in(
             self.runtime,
-            src_ip.octets(),
-            dst_ip.octets(),
-            6,
+            src.octets(),
+            dst.octets(),
+            IpProtocol::Tcp.into(),
             src_port,
             dst_port,
-            tcp_flags,
+            header[13],
         ) {
             self.record_dropped_on(if_id);
-            return false;
+            return Err(NetworkError::PermissionDenied);
         }
-
-        let Ok((config, resolved_src)) = self.resolve_ipv4_egress_on(if_id, Some(src_ip)) else {
-            self.record_dropped_on(if_id);
-            return false;
-        };
-
-        let current_time = self.current_time();
-        let mut pending_segment = Some(tcp_segment);
-        let dst_mac = if dst_ip.is_loopback() {
-            config.mac
-        } else {
-            match self.resolve_arp_for_send(if_id, dst_ip, current_time, |pending| {
-                pending.enqueue_tcp(
-                    resolved_src,
-                    dst_ip,
-                    ttl,
-                    pending_segment
-                        .take()
-                        .expect("pending TCP segment must exist"),
-                    current_time,
-                );
-            }) {
-                Some(mac) => mac,
-                None => return false,
+        let (config, resolved_src) = self
+            .resolve_ipv4_egress_on(if_id, Some(src))
+            .inspect_err(|_| self.record_dropped_on(if_id))?;
+        let now = self.current_time();
+        let mac = match self.ipv4_neighbor(if_id, dst, &config, now)? {
+            Ipv4Neighbor::Resolved(mac) => mac,
+            Ipv4Neighbor::Resolving(next_hop) => {
+                return self
+                    .defer_ipv4_packet(
+                        if_id,
+                        PendingIpv4Packet {
+                            next_hop,
+                            dst,
+                            src: resolved_src,
+                            payload: PendingIpv4Payload::Tcp { ttl, segment },
+                            queued_at: now,
+                        },
+                    )
+                    .map_err(|(cause, _)| cause);
             }
         };
-
-        let path_mtu = self.effective_ipv4_pmtu(if_id, dst_ip, current_time);
-        let tcp_segment = pending_segment
-            .take()
-            .expect("resolved TCP segment must exist");
+        let path_mtu = self.effective_ipv4_pmtu(if_id, dst, now);
         self.send_ipv4_l4_payload_with_pmtu(
             if_id,
             config.mac,
-            dst_mac,
+            mac,
             resolved_src,
-            dst_ip,
+            dst,
             IpProtocol::Tcp,
             ttl,
-            tcp_segment,
+            segment,
             path_mtu,
         )
-        .is_ok()
-    }
-
-    pub(crate) fn send_tcp_payload_on(
-        &mut self,
-        if_id: NetIfId,
-        src_ip: Ipv4Address,
-        dst_ip: Ipv4Address,
-        tcp_segment: TxBody,
-    ) -> bool {
-        self.send_tcp_raw_on_with_ttl_payload(if_id, src_ip, dst_ip, tcp_segment, 64)
-    }
-
-    pub(crate) fn send_tcp_payload_on_with_ttl(
-        &mut self,
-        if_id: NetIfId,
-        src_ip: Ipv4Address,
-        dst_ip: Ipv4Address,
-        tcp_segment: TxBody,
-        ttl: u8,
-    ) -> bool {
-        self.send_tcp_raw_on_with_ttl_payload(if_id, src_ip, dst_ip, tcp_segment, ttl)
+        .map(|()| IpSendOutcome::PortAccepted)
     }
 
     pub fn join_multicast_group_on(

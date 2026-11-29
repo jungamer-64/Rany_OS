@@ -37,6 +37,10 @@ pub enum NetworkError {
     NetworkUnreachable,
     /// Transmit operation failed
     TransmitFailed,
+    /// Port admission stopped after this many bytes were accepted, without a device outcome.
+    PartialTransmit {
+        accepted_payload_bytes: usize,
+    },
 }
 
 #[derive(Debug)]

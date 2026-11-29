@@ -69,6 +69,10 @@ pub enum EndpointError {
     ResourceExhausted,
     /// ポートがすでに使用中
     PortInUse,
+    /// Earlier fragments were accepted by the port before an error.
+    PartialTransmit {
+        accepted_payload_bytes: usize,
+    },
     /// 内部エラー
     Internal,
 }
@@ -95,6 +99,14 @@ impl core::fmt::Display for EndpointError {
             Self::InvalidStateTransition => write!(f, "Invalid state transition"),
             Self::ResourceExhausted => write!(f, "Resource exhausted"),
             Self::PortInUse => write!(f, "Port already in use"),
+            Self::PartialTransmit {
+                accepted_payload_bytes,
+            } => {
+                write!(
+                    f,
+                    "{accepted_payload_bytes} payload bytes accepted before transmit failure"
+                )
+            }
             Self::Internal => write!(f, "Internal error"),
         }
     }

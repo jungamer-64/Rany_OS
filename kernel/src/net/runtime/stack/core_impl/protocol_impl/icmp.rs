@@ -93,7 +93,7 @@ impl NetworkStack {
         }
 
         // Resolve next-hop and destination MAC before frame build.
-        let dst_mac = match self.resolve_arp_for_send(if_id, dst_ip, current_time, |_| {}) {
+        let dst_mac = match self.probe_ipv4_neighbor(if_id, dst_ip, current_time) {
             Some(mac) => mac,
             None => {
                 return false;
@@ -214,7 +214,7 @@ impl NetworkStack {
         let Some(dst_mac) = (if dst_ip.is_loopback() {
             Some(config.mac)
         } else {
-            self.resolve_arp_for_send(if_id, dst_ip, current_time, |_| {})
+            self.probe_ipv4_neighbor(if_id, dst_ip, current_time)
         }) else {
             return;
         };
@@ -273,7 +273,7 @@ impl NetworkStack {
         }
 
         // Resolve next-hop gateway (considering redirects)
-        let dst_mac = match self.resolve_arp_for_send(if_id, dst_ip, current_time, |_| {}) {
+        let dst_mac = match self.probe_ipv4_neighbor(if_id, dst_ip, current_time) {
             Some(mac) => mac,
             None => {
                 return;
@@ -455,7 +455,7 @@ impl NetworkStack {
         }
 
         // Resolve next-hop gateway (considering redirects)
-        let dst_mac = match self.resolve_arp_for_send(if_id, dst_ip, current_time, |_| {}) {
+        let dst_mac = match self.probe_ipv4_neighbor(if_id, dst_ip, current_time) {
             Some(mac) => mac,
             None => {
                 return false;
@@ -853,7 +853,7 @@ impl NetworkStack {
             return Err(());
         }
         let current_time = self.current_time();
-        let dst_mac = match self.resolve_mac(if_id, target, &config, current_time) {
+        let dst_mac = match self.probe_ipv4_neighbor(if_id, target, current_time) {
             Some(mac) => mac,
             None => {
                 log::info!(

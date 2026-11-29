@@ -32,66 +32,47 @@ impl RuntimeCommandHandler {
             return EventHandleResult::ProtocolError(EndpointError::NotConnected);
         }
 
-        let sent = if let Some(dst_v4) = remote.as_ipv4() {
-            let dst_ip = Ipv4Address::new(dst_v4);
-            let explicit_src = local_addr
+        let result = if let Some(dst_v4) = remote.as_ipv4() {
+            let dst = Ipv4Address::new(dst_v4);
+            let src = local_addr
                 .and_then(|addr| addr.as_ipv4())
                 .map(Ipv4Address::new)
                 .filter(|ip| !ip.is_any());
-            let mut outbound_payload = Some(payload);
-
             let if_id = match crate::net::runtime::manager::resolve_ipv4_interface_in(
-                runtime, scope, dst_ip,
+                runtime, scope, dst,
             ) {
                 Ok(if_id) => if_id,
                 Err(error) => {
                     return EventHandleResult::ProtocolError(endpoint_error_from_network(error));
                 }
             };
-            if let Some(src_ip) = explicit_src {
-                stack.send_udp_raw_payload_on_with_src_ttl(
-                    if_id,
-                    src_ip,
-                    dst_ip,
-                    UdpPorts::new(local_port, remote.port()),
-                    outbound_payload.take().expect("UDP payload must exist"),
-                    64,
-                )
-            } else {
-                stack.send_udp_raw_payload_on_auto_ttl(
-                    if_id,
-                    dst_ip,
-                    UdpPorts::new(local_port, remote.port()),
-                    outbound_payload.take().expect("UDP payload must exist"),
-                    64,
-                )
-            }
-        } else if remote.is_ipv6() && local_addr.map_or(false, |a| a.is_ipv6()) {
-            let src_v6 = local_addr
-                .map(|addr| crate::net::l3::ipv6::Ipv6Address::new(addr.as_ipv6()))
-                .unwrap_or(crate::net::l3::ipv6::Ipv6Address::UNSPECIFIED);
-            let dst_v6 = crate::net::l3::ipv6::Ipv6Address::new(remote.as_ipv6());
-
-            let result = stack.send_udp_v6_payload(
-                scope,
-                src_v6,
-                dst_v6,
+            stack.send_ipv4_udp(
+                if_id,
+                src,
+                dst,
                 UdpPorts::new(local_port, remote.port()),
                 payload,
                 64,
-            );
-            return match result {
-                Ok(()) => EventHandleResult::Success,
-                Err(error) => EventHandleResult::ProtocolError(endpoint_error_from_network(error)),
-            };
+            )
+        } else if remote.is_ipv6() && local_addr.is_some_and(|addr| addr.is_ipv6()) {
+            let src = local_addr
+                .map(|addr| crate::net::l3::ipv6::Ipv6Address::new(addr.as_ipv6()))
+                .unwrap_or(crate::net::l3::ipv6::Ipv6Address::UNSPECIFIED);
+            let dst = crate::net::l3::ipv6::Ipv6Address::new(remote.as_ipv6());
+            stack.send_udp_v6_payload(
+                scope,
+                src,
+                dst,
+                UdpPorts::new(local_port, remote.port()),
+                payload,
+                64,
+            )
         } else {
-            false
+            Err(crate::net::types::NetworkError::NetworkUnreachable)
         };
-
-        if sent {
-            EventHandleResult::Success
-        } else {
-            EventHandleResult::ProtocolError(EndpointError::NetworkUnreachable)
+        match result {
+            Ok(_) => EventHandleResult::Success,
+            Err(error) => EventHandleResult::ProtocolError(endpoint_error_from_network(error)),
         }
     }
 }

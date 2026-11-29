@@ -322,36 +322,20 @@ impl NetworkStack {
                     ttl,
                     data,
                 } => {
-                    if let Some(config) = self.interface_config_or_runtime(if_id) {
-                        let _ = self.send_udp_raw_with_config_and_if_ttl_payload(
-                            if_id, &config, pkt.src, src_port, pkt.dst, dst_port, data, ttl,
-                        );
-                    }
-                }
-                crate::net::runtime::stack::PendingIpv4Payload::Tcp { ttl, segment } => {
-                    let _ =
-                        self.send_tcp_payload_on_with_ttl(if_id, pkt.src, pkt.dst, segment, ttl);
-                }
-                crate::net::runtime::stack::PendingIpv4Payload::Raw {
-                    protocol,
-                    ttl,
-                    payload,
-                } => {
-                    let Some(src_mac) = self.interface_config_or_runtime(if_id).map(|c| c.mac)
-                    else {
-                        continue;
-                    };
-                    let _ = self.send_ipv4_l4_payload_with_pmtu(
+                    let _ = self.send_ipv4_udp(
                         if_id,
-                        src_mac,
-                        MacAddress::ZERO, // Will be resolved by send_ipv4_l4_payload_with_pmtu
-                        pkt.src,
+                        Some(pkt.src),
                         pkt.dst,
-                        protocol,
+                        crate::net::l4::udp::UdpPorts::new(src_port, dst_port),
+                        data,
                         ttl,
-                        TxBody::Owned(payload),
-                        1500, // Default MTU
                     );
+                }
+                PendingIpv4Payload::Tcp { ttl, segment } => {
+                    let _ = self.send_ipv4_tcp(if_id, pkt.src, pkt.dst, segment, ttl);
+                }
+                PendingIpv4Payload::Raw(payload) => {
+                    let _ = self.send_raw_ipv4_payload_on(if_id, payload);
                 }
             }
         }

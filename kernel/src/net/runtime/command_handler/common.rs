@@ -38,6 +38,11 @@ pub(super) fn endpoint_error_from_network(error: crate::net::types::NetworkError
         crate::net::types::NetworkError::NetworkUnreachable => EndpointError::NetworkUnreachable,
         crate::net::types::NetworkError::ResourceExhausted => EndpointError::ResourceExhausted,
         crate::net::types::NetworkError::PermissionDenied => EndpointError::PermissionDenied,
+        crate::net::types::NetworkError::PartialTransmit {
+            accepted_payload_bytes,
+        } => EndpointError::PartialTransmit {
+            accepted_payload_bytes,
+        },
         _ => EndpointError::Internal,
     }
 }

@@ -49,35 +49,30 @@ impl RuntimeCommandHandler {
                             ports,
                             ttl,
                             payload,
-                        } => {
-                            let sent = stack.send_udp_raw_payload_on_with_src_ttl(
+                        } => stack
+                            .send_ipv4_udp(
                                 if_id,
-                                Ipv4Address::new(src),
+                                Some(Ipv4Address::new(src)),
                                 dst,
                                 ports,
                                 payload,
                                 ttl,
-                            );
-                            if sent {
-                                Ok(())
-                            } else {
-                                Err(EndpointError::NetworkUnreachable)
-                            }
-                        }
+                            )
+                            .map(|_| ())
+                            .map_err(super::common::endpoint_error_from_network),
                         RawIpv4Transport::Tcp { src, segment } => {
-                            let src = Ipv4Address::new(src);
-                            match stack
-                                .resolve_ipv4_egress_on(if_id, (!src.is_any()).then_some(src))
-                            {
-                                Err(_) => Err(EndpointError::NetworkUnreachable),
-                                Ok((_, resolved_src)) => {
-                                    if stack.send_tcp_payload_on(if_id, resolved_src, dst, segment)
-                                    {
-                                        Ok(())
-                                    } else {
-                                        Err(EndpointError::NetworkUnreachable)
-                                    }
+                            let requested = Ipv4Address::new(src);
+                            match stack.resolve_ipv4_egress_on(
+                                if_id,
+                                (!requested.is_any()).then_some(requested),
+                            ) {
+                                Err(error) => {
+                                    Err(super::common::endpoint_error_from_network(error))
                                 }
+                                Ok((_, source)) => stack
+                                    .send_ipv4_tcp(if_id, source, dst, segment, 64)
+                                    .map(|_| ())
+                                    .map_err(super::common::endpoint_error_from_network),
                             }
                         }
                     },
@@ -97,9 +92,11 @@ impl RuntimeCommandHandler {
                         payload,
                     } => stack
                         .send_udp_v6_payload(scope, Ipv6Address::new(src), dst, ports, payload, ttl)
+                        .map(|_| ())
                         .map_err(super::common::endpoint_error_from_network),
                     RawIpv6Transport::Tcp { src, segment } => stack
                         .send_tcp_v6_payload(scope, Ipv6Address::new(src), dst, segment)
+                        .map(|_| ())
                         .map_err(super::common::endpoint_error_from_network),
                 }
             }

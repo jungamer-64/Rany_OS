@@ -74,6 +74,11 @@ fn network_error_to_socket(error: NetworkError) -> EndpointError {
         NetworkError::ResourceExhausted
         | NetworkError::ArpResolutionPending
         | NetworkError::TransmitFailed => EndpointError::ResourceExhausted,
+        NetworkError::PartialTransmit {
+            accepted_payload_bytes,
+        } => EndpointError::PartialTransmit {
+            accepted_payload_bytes,
+        },
         NetworkError::InvalidAddress => EndpointError::InvalidArgument,
         NetworkError::LockPoisoned | NetworkError::Unknown => EndpointError::Internal,
     }

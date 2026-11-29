@@ -485,7 +485,7 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
             writer.finish().unwrap(),
             64,
         ),
-        Ok(()),
+        Ok(IpSendOutcome::WaitingForNeighbor),
     );
     assert_eq!(DATAGRAMS.load(Ordering::Relaxed), 0);
     assert_eq!(SOLICITATIONS.load(Ordering::Relaxed), 1);
@@ -626,6 +626,12 @@ fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
 
     let runtime = crate::net::runtime::create_runtime().expect("network runtime");
     manager::init_network_manager_in(runtime);
+    crate::net::security::firewall::set_default_policy_in(
+        runtime,
+        crate::net::security::firewall::FirewallDirection::Ingress,
+        crate::net::security::firewall::FirewallAction::Allow,
+    )
+    .expect("allow fixture ingress");
     let mut config = NetworkConfig::default();
     config.ipv4.address = Ipv4Address::new([10, 12, 0, 1]);
     config.ipv4.subnet_mask = Ipv4Address::new([255, 255, 255, 0]);
@@ -721,7 +727,128 @@ fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
     );
 }
 
+fn ipv4_queue_resolves_the_gateway_and_preserves_the_datagram() {
+    use crate::net::l4::udp::UdpPorts;
+    use crate::net::payload::GeneratedPacketWriter;
+    use crate::net::runtime::manager::{self, PrimaryPreference};
+    use core::sync::atomic::AtomicUsize;
+    use kernel_api::service::netdev::NetTxMeta;
+
+    const GATEWAY: Ipv4Address = Ipv4Address::new([10, 18, 0, 1]);
+    const SOURCE: Ipv4Address = Ipv4Address::new([10, 18, 0, 2]);
+    const DESTINATION: Ipv4Address = Ipv4Address::new([10, 19, 0, 1]);
+    const GATEWAY_MAC: [u8; 6] = [2, 4, 6, 8, 10, 12];
+    static DELIVERED: AtomicUsize = AtomicUsize::new(0);
+
+    fn transmit(
+        _: NetRuntimeHandle,
+        _: NetIfId,
+        frame: TxFrame,
+        _: NetTxMeta,
+    ) -> Result<(), TxAdmissionError> {
+        let (header, body) = frame.into_parts();
+        let bytes = header
+            .as_ref()
+            .map(|packet| packet.data())
+            .unwrap_or_else(|| {
+                body.payload()
+                    .segments()
+                    .first()
+                    .expect("frame header")
+                    .data()
+            });
+        if bytes[12..14] == [0x08, 0x00] {
+            assert_eq!(&bytes[..6], &GATEWAY_MAC);
+            assert_eq!(&bytes[30..34], DESTINATION.as_bytes());
+            DELIVERED.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    let runtime = crate::net::runtime::create_runtime().expect("network runtime");
+    manager::init_network_manager_in(runtime);
+    let mut config = NetworkConfig::default();
+    config.ipv4.address = SOURCE;
+    config.ipv4.subnet_mask = Ipv4Address::new([255, 255, 255, 0]);
+    config.ipv4.gateway = GATEWAY;
+    let if_id =
+        register_operational_interface(runtime, "ipv4-arp", PrimaryPreference::Auto, config);
+    let mut stack = NetworkStack::new_in(runtime);
+    stack.transmit_fn = transmit;
+    let payload = || {
+        let mut writer = GeneratedPacketWriter::new(4, 64).expect("UDP payload");
+        writer.write_generated_bytes(b"data").expect("payload");
+        writer.finish().expect("datagram body")
+    };
+
+    DELIVERED.store(0, Ordering::Relaxed);
+    let now = crate::time::get_uptime_ms();
+    stack.update_time(now);
+    for _ in 0..ARP_PENDING_QUEUE_SIZE {
+        assert_eq!(
+            stack.send_ipv4_udp(
+                if_id,
+                None,
+                DESTINATION,
+                UdpPorts::new(5000, 5001),
+                payload(),
+                64
+            ),
+            Ok(IpSendOutcome::WaitingForNeighbor),
+        );
+    }
+    assert_eq!(
+        stack.send_ipv4_udp(
+            if_id,
+            None,
+            DESTINATION,
+            UdpPorts::new(5000, 5001),
+            payload(),
+            64
+        ),
+        Err(NetworkError::ResourceExhausted),
+    );
+    assert_eq!(DELIVERED.load(Ordering::Relaxed), 0);
+    stack.arp_cache_insert_on(if_id, GATEWAY, MacAddress::new(GATEWAY_MAC), now);
+    stack.drain_arp_pending_on(if_id, &GATEWAY);
+    assert_eq!(DELIVERED.load(Ordering::Relaxed), ARP_PENDING_QUEUE_SIZE);
+}
+
+fn fragment_rejection_preserves_port_admission_progress() {
+    use crate::net::payload::GeneratedPacketWriter;
+    let payload = || {
+        let mut writer = GeneratedPacketWriter::new(24, 64).expect("test fragment body");
+        writer
+            .write_generated_bytes(&[0; 24])
+            .expect("packet bytes");
+        TxBody::Owned(writer.finish().expect("retained packet body"))
+    };
+    let mut attempts = 0;
+    assert_eq!(
+        submit_ip_fragments(payload(), 8, |body, len, more, offset| {
+            attempts += 1;
+            assert_eq!(body.total_len(), len);
+            assert!(more);
+            if offset == 0 {
+                Ok(())
+            } else {
+                Err(NetworkError::TransmitFailed)
+            }
+        }),
+        Err(NetworkError::PartialTransmit {
+            accepted_payload_bytes: 8
+        }),
+    );
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        submit_ip_fragments(payload(), 8, |_, _, _, _| Err(NetworkError::TransmitFailed)),
+        Err(NetworkError::TransmitFailed),
+    );
+}
+
 pub(crate) fn interface_topology() -> bool {
+    ipv4_queue_resolves_the_gateway_and_preserves_the_datagram();
+    fragment_rejection_preserves_port_admission_progress();
     ipv4_udp_preserves_frame_backing_with_and_without_reassembly();
     production_stacks_converge_on_primary_and_remove_stopped_interfaces();
     identical_topology_snapshot_preserves_interface_protocol_state();

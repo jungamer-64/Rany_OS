@@ -485,6 +485,12 @@ impl NdpPendingQueue {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IpSendOutcome {
+    WaitingForNeighbor,
+    PortAccepted,
+}
+
 /// ARP解決待ちパケットキュー
 ///
 /// IPv4パケット送信時にARP解決が未完了の場合、パケットをキューに
@@ -504,15 +510,12 @@ pub(crate) enum PendingIpv4Payload {
         ttl: u8,
         segment: crate::net::runtime::device::TxBody,
     },
-    Raw {
-        protocol: IpProtocol,
-        ttl: u8,
-        payload: PacketPayload,
-    },
+    Raw(PacketPayload),
 }
 
 /// ARP解決待ちパケット
 pub(crate) struct PendingIpv4Packet {
+    next_hop: Ipv4Address,
     /// 送信先IPv4アドレス
     dst: Ipv4Address,
     /// 送信元IPv4アドレス
@@ -524,7 +527,7 @@ pub(crate) struct PendingIpv4Packet {
 }
 
 /// ARP解決待ちキュー
-pub struct ArpPendingQueue {
+struct ArpPendingQueue {
     packets: VecDeque<PendingIpv4Packet>,
 }
 
@@ -535,13 +538,21 @@ impl ArpPendingQueue {
         }
     }
 
+    fn try_enqueue(&mut self, pending: PendingIpv4Packet) -> Result<(), PendingIpv4Packet> {
+        if self.packets.len() >= ARP_PENDING_QUEUE_SIZE || self.packets.try_reserve(1).is_err() {
+            return Err(pending);
+        }
+        self.packets.push_back(pending);
+        Ok(())
+    }
+
     /// 指定アドレス宛のパケットを取り出す
-    pub(crate) fn drain_for(&mut self, dst: &Ipv4Address) -> Vec<PendingIpv4Packet> {
+    pub(crate) fn drain_for(&mut self, next_hop: &Ipv4Address) -> Vec<PendingIpv4Packet> {
         let mut matched = Vec::new();
         let mut i = 0;
         // LOOP_PROOF: mode=bounded; reason=Each iteration removes one matching pending IPv4 packet or advances the index, exhausting the exclusively borrowed finite deque.;
         while i < self.packets.len() {
-            if self.packets[i].dst == *dst {
+            if self.packets[i].next_hop == *next_hop {
                 if let Some(pkt) = self.packets.remove(i) {
                     matched.push(pkt);
                 }

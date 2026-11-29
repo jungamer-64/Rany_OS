@@ -785,14 +785,17 @@ fn verify_unavailable_egress_rejection(
     use crate::net::l4::udp::UdpPorts;
     let unavailable = NetIfId(u16::MAX);
     let payload = PacketPayload::try_single(allocate_frame(runtime, 8)?).ok()?;
-    (!core_stack.send_udp_raw_payload_on_auto_ttl(
-        unavailable,
-        Ipv4Address::LOOPBACK,
-        UdpPorts::new(40_000, 40_001),
-        payload,
-        64,
-    ))
-    .then_some(())?;
+    core_stack
+        .send_ipv4_udp(
+            unavailable,
+            None,
+            Ipv4Address::LOOPBACK,
+            UdpPorts::new(40_000, 40_001),
+            payload,
+            64,
+        )
+        .is_err()
+        .then_some(())?;
     let payload = PacketPayload::try_single(allocate_frame(runtime, 8)?).ok()?;
     (core_stack.send_udp_v6_payload(
         crate::net::types::InterfaceScope::Pinned(unavailable),
@@ -859,15 +862,17 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
             .load(Ordering::Relaxed);
         verify_unavailable_egress_rejection(runtime, core_stack)?;
         let payload = PacketPayload::try_single(allocate_frame(runtime, 8)?).ok()?;
-        (!core_stack.send_udp_raw_payload_on_with_src_ttl(
-            if_b,
-            remote_ip,
-            local_ip,
-            crate::net::l4::udp::UdpPorts::new(40_000, 40_001),
-            payload,
-            64,
-        ))
-        .then_some(())?;
+        core_stack
+            .send_ipv4_udp(
+                if_b,
+                Some(remote_ip),
+                local_ip,
+                crate::net::l4::udp::UdpPorts::new(40_000, 40_001),
+                payload,
+                64,
+            )
+            .is_err()
+            .then_some(())?;
         (core_stack
             .interface_stats(if_a)?
             .rx_dropped

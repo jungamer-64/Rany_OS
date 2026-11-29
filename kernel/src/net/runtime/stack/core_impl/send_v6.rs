@@ -202,59 +202,31 @@ impl NetworkStack {
         let Some(fragment_payload_limit) = path_mtu.checked_sub(IPV6_HEADER_SIZE + 8) else {
             return Err(crate::net::types::NetworkError::BufferTooSmall);
         };
-        let non_last_fragment_len = fragment_payload_limit & !0x7;
-        if non_last_fragment_len == 0 {
-            return Err(crate::net::types::NetworkError::BufferTooSmall);
+        if fragment_payload_limit < 8 {
+            return Err(NetworkError::BufferTooSmall);
         }
-
         let identification = Self::next_ipv6_fragment_identification();
-        let mut remaining_body = Some(body.into_retained());
-        let mut offset = 0usize;
-        // LOOP_PROOF: mode=condition; reason=Each iteration consumes the remaining body and keeps only a strictly shorter remainder, ending when the last fragment takes it whole.;
-        while let Some(retained) = remaining_body.take() {
-            let remaining = total_payload_len - offset;
-            let more_fragments = remaining > fragment_payload_limit;
-            let fragment_data_len = if more_fragments {
-                non_last_fragment_len
-            } else {
-                remaining
-            };
-            let fragment_offset_units = u16::try_from(offset / 8)
-                .map_err(|_| crate::net::types::NetworkError::BufferTooSmall)?;
-            let fragment_body = if more_fragments {
-                let fragment_len = PacketByteCount::new(fragment_data_len)
-                    .ok_or(crate::net::types::NetworkError::BufferTooSmall)?;
-                match retained.try_take_front(fragment_len) {
-                    Ok(RetainedPayloadFront::Prefix { front, remainder }) => {
-                        remaining_body = Some(remainder);
-                        front
-                    }
-                    Ok(RetainedPayloadFront::Whole(front)) => front,
-                    Err(_) => return Err(crate::net::types::NetworkError::ResourceExhausted),
-                }
-            } else {
-                retained
-            };
-            let packet = self.build_ipv6_header_packet(
-                &header,
-                next_header,
-                fragment_data_len,
-                Some(Ipv6FragmentFields {
-                    offset_units: fragment_offset_units,
-                    more_fragments,
-                    identification,
-                }),
-            )?;
-            // A rejected fragment ends the packet; fragments already admitted
-            // are discarded by the receiver's reassembly timeout.
-            self.transmit_frame_on(
-                if_id,
-                TxFrame::with_header(packet, TxBody::Retained(fragment_body)).in_flow(flow_hash),
-            )
-            .map_err(|_| crate::net::types::NetworkError::TransmitFailed)?;
-            offset += fragment_data_len;
-        }
-        Ok(())
+        submit_ip_fragments(
+            body,
+            fragment_payload_limit,
+            |fragment, length, more_fragments, offset_units| {
+                let packet = self.build_ipv6_header_packet(
+                    &header,
+                    next_header,
+                    length,
+                    Some(Ipv6FragmentFields {
+                        offset_units,
+                        more_fragments,
+                        identification,
+                    }),
+                )?;
+                self.transmit_frame_on(
+                    if_id,
+                    TxFrame::with_header(packet, fragment).in_flow(flow_hash),
+                )
+                .map_err(|_| NetworkError::TransmitFailed)
+            },
+        )
     }
 
     fn build_ipv6_header_packet(
@@ -551,7 +523,7 @@ impl NetworkStack {
         src: Ipv6Address,
         dst: Ipv6Address,
         payload: PendingIpv6Payload,
-    ) -> Result<(), NetworkError> {
+    ) -> Result<IpSendOutcome, NetworkError> {
         let now = self.current_time();
         let state = self
             .interfaces
@@ -560,6 +532,7 @@ impl NetworkStack {
         state
             .ndp_pending_queue
             .try_enqueue(path.next_hop, src, dst, payload, now)
+            .map(|()| IpSendOutcome::WaitingForNeighbor)
     }
 
     /// Accept a UDP datagram for transmission on a valid IPv6 path.
@@ -576,7 +549,7 @@ impl NetworkStack {
         ports: crate::net::l4::udp::UdpPorts,
         data: PacketPayload,
         ttl: u8,
-    ) -> Result<(), crate::net::types::NetworkError> {
+    ) -> Result<IpSendOutcome, NetworkError> {
         let data_total_len = data.total_len();
         let (path, config, resolved_src) = self.resolve_ipv6_egress(scope, Some(src_ip), dst)?;
         let if_id = path.if_id;
@@ -629,6 +602,7 @@ impl NetworkStack {
             TxBody::Owned(udp_payload),
             path_mtu,
         )
+        .map(|()| IpSendOutcome::PortAccepted)
     }
 
     pub(crate) fn send_tcp_v6_payload(
@@ -637,7 +611,7 @@ impl NetworkStack {
         src_ip: Ipv6Address,
         dst: Ipv6Address,
         tcp_segment: TxBody,
-    ) -> Result<(), crate::net::types::NetworkError> {
+    ) -> Result<IpSendOutcome, NetworkError> {
         let tcp_segment_view = PacketPayloadView::new(tcp_segment.payload());
         let (path, config, resolved_src) = self.resolve_ipv6_egress(scope, Some(src_ip), dst)?;
         let if_id = path.if_id;
@@ -684,6 +658,7 @@ impl NetworkStack {
             tcp_segment,
             path_mtu,
         )
+        .map(|()| IpSendOutcome::PortAccepted)
     }
 
     /// Drain pending packets for a resolved neighbor

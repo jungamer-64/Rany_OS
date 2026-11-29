@@ -366,14 +366,16 @@ impl DhcpClient {
             let Ok(payload) = dhcpv4_generated_payload(&buf[..len]) else {
                 return false;
             };
-            stack.send_udp_raw_payload_on_with_src_ttl(
-                self.if_id,
-                lease.ip_address,
-                lease.server_ip,
-                UdpPorts::new(DHCP_CLIENT_PORT, DHCP_SERVER_PORT),
-                payload,
-                64,
-            )
+            stack
+                .send_ipv4_udp(
+                    self.if_id,
+                    Some(lease.ip_address),
+                    lease.server_ip,
+                    UdpPorts::new(DHCP_CLIENT_PORT, DHCP_SERVER_PORT),
+                    payload,
+                    64,
+                )
+                .is_ok()
         });
         self.reset_leases(None);
         sent
