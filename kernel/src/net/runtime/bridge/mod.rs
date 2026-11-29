@@ -18,6 +18,9 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_api::resource::net::PacketByteCount;
+use kernel_api::service::netdev::{
+    NET_RX_FLAG_IP_CSUM_VERIFIED, NET_RX_FLAG_L4_CSUM_VERIFIED, ReceivedPacket,
+};
 
 extern crate alloc;
 
@@ -137,32 +140,30 @@ pub(crate) fn transmit_from_stack_in(
 // Receive Bridge
 // ============================================================================
 
-/// Deliver a received frame to the protocol runtime. `packet` exposes exactly
-/// the `header_size + payload_len` bytes the device wrote; `header_size` is a
-/// device-specific prefix that precedes the Ethernet frame.
-pub fn process_received_packet_zero_copy_for_interface_in(
+/// Enqueue a device completion after port and interface admission. Protocol
+/// dispatch checks the interface again because work can wait in this queue.
+pub(super) fn enqueue_received_frame(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
-    mut packet: crate::net::datapath::mempool::PacketRef,
-    header_size: usize,
-    payload_len: usize,
+    received: ReceivedPacket,
 ) {
     let observability = observability_in(runtime);
-    if !crate::net::runtime::manager::is_interface_operational_in(runtime, if_id) {
-        observability.counters().record_drop();
-        return;
-    }
-    if packet.len() != header_size.saturating_add(payload_len) {
-        observability.counters().record_drop();
-        return;
-    }
-    if let Some(header_size) = PacketByteCount::new(header_size)
+    let (mut packet, meta) = received.into_parts();
+    if let Some(header_size) = PacketByteCount::new(meta.layout().header_len())
         && packet.try_advance(header_size).is_err()
     {
         observability.counters().record_drop();
         return;
     }
-    observability.counters().record_rx(payload_len);
+    if meta.flags() & NET_RX_FLAG_IP_CSUM_VERIFIED != 0 {
+        packet.meta_mut().set_ip_csum_verified();
+    }
+    if meta.flags() & NET_RX_FLAG_L4_CSUM_VERIFIED != 0 {
+        packet.meta_mut().set_l4_csum_verified();
+    }
+    observability
+        .counters()
+        .record_rx(meta.layout().payload_len());
     observability
         .trace()
         .push(NetLayer::Driver, NetEventKind::Rx, "rx packet");

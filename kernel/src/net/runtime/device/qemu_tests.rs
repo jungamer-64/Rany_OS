@@ -554,6 +554,123 @@ fn stopped_interface_rejects_rx_at_the_device_boundary(runtime: NetRuntimeHandle
     assert!(unregister_test_port(runtime, if_id));
 }
 
+fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntimeHandle) {
+    use crate::net::runtime::command::{
+        ControlCommand, IngressCommand, NETWORK_EVENT_QUEUE_CAPACITY, RuntimeCommand,
+        command_resources_for_cpu_in,
+    };
+    use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
+    use kernel_api::service::netdev::{
+        NET_RX_FLAG_IP_CSUM_VERIFIED, NET_RX_FLAG_L4_CSUM_VERIFIED, NetRxFrameLayout,
+    };
+
+    const DEVICE_PREFIX: usize = 4;
+    const FRAME_LEN: usize = 14 + 28;
+    let (state, driver) = fake_driver();
+    let if_id = register_test_port(runtime, 99, driver, PrimaryPortPolicy::Never)
+        .expect("register RX fixture");
+    crate::net::services::dhcp::unregister_interface_runtime_in(runtime, if_id);
+    let callback = state
+        .runtime
+        .lock()
+        .ok()
+        .and_then(|entry| *entry)
+        .expect("RX callback");
+    // The Ethernet ARP frame falls in the zero-hash queue.
+    let cpu = crate::cpu::snapshot()
+        .online()
+        .select(0)
+        .expect("online CPU");
+    let resources = command_resources_for_cpu_in(runtime, cpu).expect("RX command queue");
+    let queue = &resources.command_queue;
+    let releases = Arc::new(AtomicUsize::new(0));
+    let completed = |address| {
+        let mut packet = counted_packet_fixture(DEVICE_PREFIX + FRAME_LEN, address, &releases);
+        let bytes = packet.data_mut();
+        bytes[..DEVICE_PREFIX].fill(0xa5);
+        let frame = &mut bytes[DEVICE_PREFIX..];
+        frame[..6].fill(0xff);
+        frame[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+        frame[12..14].copy_from_slice(&[0x08, 0x06]);
+        let len = PacketByteCount::new(packet.len()).expect("non-empty frame");
+        let layout = NetRxFrameLayout::new(len, DEVICE_PREFIX, FRAME_LEN).expect("RX layout");
+        packet
+            .try_resize(0)
+            .expect("hide bytes before publishing completion");
+        let buffer = RxBuffer::try_from_empty_packet(packet).expect("RX buffer");
+        let meta = NetRxMeta::new(
+            0,
+            layout,
+            NET_RX_FLAG_IP_CSUM_VERIFIED | NET_RX_FLAG_L4_CSUM_VERIFIED,
+        );
+        // SAFETY: the fixture initialized all reported bytes and has no device writer.
+        unsafe { buffer.complete(meta) }.expect("fixture RX completion")
+    };
+    let take_frame = || {
+        (0..NETWORK_EVENT_QUEUE_CAPACITY)
+            .find_map(|_| {
+                let command = queue.recv()?;
+                matches!(&command, RuntimeCommand::Ingress(IngressCommand::Packet {
+                if_id: ingress_if, ..
+            }) if *ingress_if == if_id)
+                .then_some(command)
+            })
+            .expect("queued RX frame")
+    };
+    let dispatch = |command| {
+        let mut guard = resources
+            .stack
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let stack = guard.as_mut().expect("initialized RX stack");
+        assert!(matches!(
+            RuntimeCommandHandler::new().dispatch(runtime, command, Some(stack)),
+            EventHandleResult::Success
+        ));
+        stack
+            .interface_stats(if_id)
+            .expect("interface retained")
+            .rx_packets
+            .load(Ordering::Relaxed)
+    };
+
+    assert_eq!(callback.submit_rx(completed(0xd000)), Ok(()));
+    let command = take_frame();
+    let RuntimeCommand::Ingress(IngressCommand::Packet { packet, .. }) = &command else {
+        unreachable!("take_frame returned an Ethernet command");
+    };
+    assert_eq!(packet.phys_addr().as_u64(), 0xd000 + DEVICE_PREFIX as u64);
+    assert_eq!(packet.len(), FRAME_LEN);
+    assert_eq!(&packet.data()[12..14], &[0x08, 0x06]);
+    assert!(packet.meta().ip_csum_verified() && packet.meta().l4_csum_verified());
+    assert_eq!(dispatch(command), 1);
+    assert_eq!(releases.load(Ordering::Relaxed), 1);
+
+    assert_eq!(callback.submit_rx(completed(0xe000)), Ok(()));
+    let queued = take_frame();
+    manager::set_interface_down_in(runtime, if_id).expect("disable RX interface");
+    assert_eq!(dispatch(queued), 1);
+    assert_eq!(releases.load(Ordering::Relaxed), 2);
+    manager::set_interface_up_in(runtime, if_id).expect("enable RX interface");
+
+    let timeout_command = || RuntimeCommand::Control(ControlCommand::ProcessLocalTimeouts);
+    for _ in 0..NETWORK_EVENT_QUEUE_CAPACITY {
+        if !queue.send(timeout_command()) {
+            break;
+        }
+    }
+    assert!(!queue.send(timeout_command()));
+    let drops = &crate::net::obs::observability_in(runtime).counters().drops;
+    let before = drops.load(Ordering::Relaxed);
+    assert_eq!(callback.submit_rx(completed(0xf000)), Ok(()));
+    assert_eq!(drops.load(Ordering::Relaxed), before + 1);
+    assert_eq!(releases.load(Ordering::Relaxed), 3);
+    for _ in 0..NETWORK_EVENT_QUEUE_CAPACITY {
+        assert!(queue.recv().is_some());
+    }
+    assert!(unregister_test_port(runtime, if_id));
+}
+
 fn port_tx(max_segments: usize) -> NetPortTx {
     NetPortTx::new(max_segments, 1).expect("test TX lease storage")
 }
@@ -1126,6 +1243,10 @@ pub(crate) async fn device_ownership() -> bool {
         (
             "stopped_interface_rejects_rx_at_the_device_boundary",
             stopped_interface_rejects_rx_at_the_device_boundary,
+        ),
+        (
+            "rx_completion_preserves_backing_and_rechecks_queued_frames",
+            rx_completion_preserves_backing_and_rechecks_queued_frames,
         ),
         (
             "admitted_frame_regions_follow_header_then_body",

@@ -220,20 +220,7 @@ fn runtime_submit_rx(
     if !manager::is_interface_operational_in(context.handle(), if_id) {
         return Err("network interface is not operational");
     }
-    let (mut packet, meta) = received.into_parts();
-    if meta.flags() & kernel_api::netdev::NET_RX_FLAG_IP_CSUM_VERIFIED != 0 {
-        packet.meta_mut().set_ip_csum_verified();
-    }
-    if meta.flags() & kernel_api::netdev::NET_RX_FLAG_L4_CSUM_VERIFIED != 0 {
-        packet.meta_mut().set_l4_csum_verified();
-    }
-    crate::net::runtime::bridge::process_received_packet_zero_copy_for_interface_in(
-        context.handle(),
-        if_id,
-        packet,
-        meta.layout().header_len(),
-        meta.layout().payload_len(),
-    );
+    super::bridge::enqueue_received_frame(context.handle(), if_id, received);
     Ok(())
 }
 
