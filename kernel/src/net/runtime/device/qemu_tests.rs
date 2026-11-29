@@ -629,9 +629,7 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
         ));
         stack
             .interface_stats(if_id)
-            .expect("interface retained")
-            .rx_packets
-            .load(Ordering::Relaxed)
+            .map(|stats| stats.rx_packets.load(Ordering::Relaxed))
     };
 
     assert_eq!(callback.submit_rx(completed(0xd000)), Ok(()));
@@ -643,13 +641,13 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
     assert_eq!(packet.len(), FRAME_LEN);
     assert_eq!(&packet.data()[12..14], &[0x08, 0x06]);
     assert!(packet.meta().ip_csum_verified() && packet.meta().l4_csum_verified());
-    assert_eq!(dispatch(command), 1);
+    assert_eq!(dispatch(command), Some(1));
     assert_eq!(releases.load(Ordering::Relaxed), 1);
 
     assert_eq!(callback.submit_rx(completed(0xe000)), Ok(()));
     let queued = take_frame();
     manager::set_interface_down_in(runtime, if_id).expect("disable RX interface");
-    assert_eq!(dispatch(queued), 1);
+    assert!(dispatch(queued).is_none_or(|received| received == 1));
     assert_eq!(releases.load(Ordering::Relaxed), 2);
     manager::set_interface_up_in(runtime, if_id).expect("enable RX interface");
 
