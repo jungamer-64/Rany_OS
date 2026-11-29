@@ -7,7 +7,7 @@
 use super::*;
 use crate::net::payload::PacketPayloadView;
 
-mpl NetworkStack {
+impl NetworkStack {
     pub(crate) fn resolve_ipv4_next_hop_on(
         &mut self,
         if_id: super::NetIfId,
