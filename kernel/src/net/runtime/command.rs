@@ -57,10 +57,7 @@ pub(crate) enum TransportCommand {
         payload: PacketPayload,
         remote: EndpointAddr,
     },
-    RawSend {
-        command: RawSendCommand,
-        reply: CommandReplyTicket<Result<(), EndpointError>>,
-    },
+    RawSend(RawSendCommand),
     TcpDial {
         local: EndpointAddr,
         remote: EndpointAddr,
@@ -351,7 +348,6 @@ impl<T> CommandReplyTicket<T> {
 }
 
 pub(crate) enum CommandReplyValue {
-    EndpointUnit(Result<(), EndpointError>),
     TcpConnection(Result<crate::net::l4::tcp::TcpConnection, crate::net::l4::tcp::TcpError>),
     TcpAcceptor(Result<crate::net::l4::tcp::TcpAcceptor, crate::net::l4::tcp::TcpError>),
     Bool(bool),
@@ -382,7 +378,6 @@ pub(crate) enum CommandReplyValue {
 impl CommandReplyValue {
     fn kind(&self) -> &'static str {
         match self {
-            Self::EndpointUnit(_) => "EndpointUnit",
             Self::TcpConnection(_) => "TcpConnection",
             Self::TcpAcceptor(_) => "TcpAcceptor",
             Self::Bool(_) => "Bool",
@@ -438,7 +433,6 @@ macro_rules! command_reply_payload {
     };
 }
 
-command_reply_payload!(Result<(), EndpointError>, EndpointUnit);
 command_reply_payload!(
     Result<crate::net::l4::tcp::TcpConnection, crate::net::l4::tcp::TcpError>,
     TcpConnection
@@ -636,12 +630,6 @@ pub(crate) fn new_command_channel_in<T: CommandReplyPayload>(
     let ticket = runtime.context().command_replies.reserve(runtime);
     let future = CommandFuture { ticket };
     (ticket, future)
-}
-
-pub(crate) fn new_detached_command_channel_in<T: CommandReplyPayload>(
-    runtime: NetRuntimeHandle,
-) -> CommandReplyTicket<T> {
-    runtime.context().command_replies.reserve(runtime)
 }
 
 // ============================================================================
