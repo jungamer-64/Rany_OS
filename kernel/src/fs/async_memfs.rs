@@ -298,39 +298,6 @@ impl AsyncInode for AsyncMemoryInode {
         Box::pin(ImmediateFuture::new(result))
     }
 
-    fn read_zero_copy(
-        &self,
-        offset: u64,
-        len: usize,
-    ) -> Pin<Box<dyn Future<Output = FsResult<Bytes>> + Send + '_>> {
-        use super::page::{PAGE_MASK, PAGE_SHIFT, PAGE_SIZE};
-
-        let page_idx = offset >> PAGE_SHIFT;
-        let offset_in_page = (offset as usize) & PAGE_MASK;
-
-        // 単一ページ内の読み取りならゼロコピー可能
-        if offset_in_page + len <= PAGE_SIZE {
-            if let Some(page) = self.inner.get_page(page_idx) {
-                // Arc<Page>からスライスを取得してBytesを作成
-                let slice = &page[offset_in_page..offset_in_page + len];
-                let bytes = Bytes::new(slice.to_vec());
-                return Box::pin(ImmediateFuture::new(Ok(bytes)));
-            } else {
-                // スパース領域: ゼロで埋める
-                let bytes = Bytes::new(vec![0u8; len]);
-                return Box::pin(ImmediateFuture::new(Ok(bytes)));
-            }
-        }
-
-        // ページ境界をまたぐ場合は従来のコピー
-        let mut buf = vec![0u8; len];
-        let result = self.inner.read(offset, &mut buf).map(|n| {
-            buf.truncate(n);
-            Bytes::new(buf)
-        });
-        Box::pin(ImmediateFuture::new(result))
-    }
-
     fn create_async(
         &self,
         name: &str,
