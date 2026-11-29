@@ -19,7 +19,7 @@
 //! content.write(0, b"World");  // ページ0を複製して書き込み
 //! ```
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, TryReserveError};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -63,6 +63,51 @@ pub struct PagedContent {
     /// ページインデックス → ページデータ
     /// 存在しないインデックスはスパース（ゼロ）として扱う
     pages: BTreeMap<u64, Arc<Page>>,
+}
+
+static SPARSE_PAGE: Page = [0; PAGE_SIZE];
+
+/// An immutable snapshot of a byte range. Writes to shared pages use CoW;
+/// unallocated portions read from a shared zero page.
+#[derive(Clone)]
+pub struct FileBytes {
+    offset: u64,
+    len: usize,
+    first: Option<(u64, Arc<Page>)>,
+    remaining: Vec<(u64, Arc<Page>)>,
+}
+
+impl FileBytes {
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Visit the contiguous windows of this range in file order.
+    pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
+        let mut pages = self.first.iter().chain(&self.remaining).peekable();
+        let mut page_index = self.offset >> PAGE_SHIFT;
+        let mut start = (self.offset as usize) & PAGE_MASK;
+        let mut remaining = self.len;
+        core::iter::from_fn(move || {
+            if remaining == 0 {
+                return None;
+            }
+            let page = match pages.next_if(|(index, _)| *index == page_index) {
+                Some((_, page)) => page.as_ref(),
+                None => &SPARSE_PAGE,
+            };
+            let count = remaining.min(PAGE_SIZE - start);
+            let chunk = &page[start..start + count];
+            remaining -= count;
+            page_index += 1;
+            start = 0;
+            Some(chunk)
+        })
+    }
 }
 
 impl PagedContent {
@@ -148,6 +193,32 @@ impl PagedContent {
     /// 指定ページを取得（ゼロコピー読み取り用）
     pub fn get_page(&self, page_idx: u64) -> Option<Arc<Page>> {
         self.pages.get(&page_idx).cloned()
+    }
+
+    /// Capture the allocated pages of a range already bounded by the inode's
+    /// file length. Storage for additional page references is fallible.
+    pub(super) fn snapshot(&self, offset: u64, len: usize) -> Result<FileBytes, TryReserveError> {
+        let mut snapshot = FileBytes {
+            offset,
+            len,
+            first: None,
+            remaining: Vec::new(),
+        };
+        if len == 0 {
+            return Ok(snapshot);
+        }
+
+        let first_page = offset >> PAGE_SHIFT;
+        let last_page = (offset + (len - 1) as u64) >> PAGE_SHIFT;
+        let mut allocated = self.pages.range(first_page..=last_page);
+        snapshot.first = allocated
+            .next()
+            .map(|(&index, page)| (index, Arc::clone(page)));
+        for (&index, page) in allocated {
+            snapshot.remaining.try_reserve(1)?;
+            snapshot.remaining.push((index, Arc::clone(page)));
+        }
+        Ok(snapshot)
     }
 
     /// ファイルを指定サイズに切り詰め

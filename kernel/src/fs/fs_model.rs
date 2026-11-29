@@ -41,6 +41,8 @@ pub enum FsError {
     InvalidArgument,
     /// No space left on device
     NoSpace,
+    /// In-memory metadata allocation failed.
+    OutOfMemory,
     /// Read-only filesystem
     ReadOnly,
     /// I/O error

@@ -64,6 +64,7 @@ pub(super) fn mutation_error(cause: crate::fs::FsError) -> FsMutationError {
             FsError::PermissionDenied | FsError::ReadOnly => KapiError::PermissionDenied,
             FsError::AlreadyExists => KapiError::AlreadyExists,
             FsError::NoSpace | FsError::TooManyOpenFiles => KapiError::ResourceExhausted,
+            FsError::OutOfMemory => KapiError::OutOfMemory,
             FsError::NotSupported => KapiError::NotSupported,
             _ => KapiError::IoError,
         }),

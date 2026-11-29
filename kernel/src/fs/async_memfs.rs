@@ -11,7 +11,7 @@
 //! ## 設計原則
 //! - インターフェースは非同期（Future）だが、内部実装は同期
 //! - メモリ操作は高速なため、poll時に即座にPoll::Readyを返す
-//! - ゼロコピー対応の`Bytes`型を提供
+//! - ファイル内容のページ参照を共有するスナップショットを提供
 //!
 //! ## 使用例
 //! ```ignore
@@ -31,15 +31,13 @@ use core::task::{Context, Poll};
 
 use super::fs_model::{DirEntry, FileAttr, FileMode, FsError, FsResult, Inode, OpenFlags};
 use super::memfs::{MemoryFs, MemoryInode};
+use super::page::FileBytes;
 
 // ============================================================================
 // Bytes - Zero-Copy Buffer Type
 // ============================================================================
 
-/// ゼロコピー対応の共有バッファ型
-///
-/// `Arc<Vec<u8>>` をラップし、複数のコンシューマ間でデータをコピーせずに共有可能。
-/// 将来的にはスライス参照も保持できるように拡張予定。
+/// アプリケーションが所有する連続バイト列の共有ハンドル。
 #[derive(Clone)]
 pub struct Bytes {
     inner: Arc<Vec<u8>>,
@@ -155,12 +153,12 @@ pub trait AsyncInode: Send + Sync {
         buf: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = FsResult<usize>> + Send + 'a>>;
 
-    /// ゼロコピー読み取り（データの共有参照を返す）
+    /// ファイル末尾までの範囲を、共有ページのスナップショットとして読む。
     fn read_zero_copy(
         &self,
         offset: u64,
         len: usize,
-    ) -> Pin<Box<dyn Future<Output = FsResult<Bytes>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = FsResult<FileBytes>> + Send + '_>>;
 
     /// ファイル/ディレクトリを非同期に作成
     fn create_async(
@@ -298,6 +296,16 @@ impl AsyncInode for AsyncMemoryInode {
         Box::pin(ImmediateFuture::new(result))
     }
 
+    fn read_zero_copy(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Pin<Box<dyn Future<Output = FsResult<FileBytes>> + Send + '_>> {
+        Box::pin(ImmediateFuture::new(
+            self.inner.read_file_bytes(offset, len),
+        ))
+    }
+
     fn create_async(
         &self,
         name: &str,
@@ -426,17 +434,11 @@ pub async fn read_file_content_async(path: &str, cwd: &str) -> FsResult<Vec<u8>>
 }
 
 /// ファイルの内容をゼロコピーで非同期に読み取り
-pub async fn read_file_zero_copy_async(path: &str, cwd: &str) -> FsResult<Bytes> {
-    use super::fs_model::FileType;
-
-    let inode = resolve_path_async(path, cwd).await?;
-    let attr = inode.getattr_async().await?;
-
-    if attr.file_type == FileType::Directory {
-        return Err(FsError::IsDirectory);
-    }
-
-    inode.read_zero_copy(0, attr.size as usize).await
+pub async fn read_file_zero_copy_async(path: &str, cwd: &str) -> FsResult<FileBytes> {
+    resolve_path_async(path, cwd)
+        .await?
+        .read_zero_copy(0, usize::MAX)
+        .await
 }
 
 /// ディレクトリを非同期に作成

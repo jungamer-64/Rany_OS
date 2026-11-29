@@ -206,6 +206,30 @@ impl MemoryInode {
         }
     }
 
+    /// Capture the file size and its pages under the same inode read guard.
+    pub(super) fn read_file_bytes(
+        &self,
+        offset: u64,
+        max_len: usize,
+    ) -> FsResult<super::page::FileBytes> {
+        let guard = self.kind.read();
+        match &*guard {
+            InodeKind::File(content) => {
+                let size = self.size.load(Ordering::Relaxed);
+                let available = usize::try_from(size.saturating_sub(offset)).unwrap_or(usize::MAX);
+                let bytes = content
+                    .snapshot(offset, max_len.min(available))
+                    .map_err(|_| FsError::OutOfMemory)?;
+                if !bytes.is_empty() {
+                    self.atime.store(wall_clock_now_ns(), Ordering::Relaxed);
+                }
+                Ok(bytes)
+            }
+            InodeKind::Directory(_) => Err(FsError::IsDirectory),
+            _ => Err(FsError::InvalidArgument),
+        }
+    }
+
     /// ページを直接取得（ゼロコピー読み取り用）
     pub fn get_page(&self, page_idx: u64) -> Option<Arc<super::page::Page>> {
         let guard = self.kind.read();
