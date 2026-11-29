@@ -3,9 +3,12 @@
 // ============================================================================
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use arrayvec::ArrayVec;
 use core::future::poll_fn;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Poll, Waker};
 use kernel_api::resource::net::{PacketByteCount, PacketPayload};
@@ -26,46 +29,85 @@ use crate::net::types::InterfaceScope;
 use crate::sync::PoisonLock;
 
 const NETWORK_PATH_ITERATIONS: usize = 128;
-const NETWORK_PATH_PAYLOAD_LEN: usize = 256;
+const NETWORK_PATH_REPETITIONS: usize = 5;
+const NETWORK_PATH_MAX_BURST: usize = 32;
 const TX_COMPLETION_TIMEOUT_MS: u64 = 5_000;
 const ETHERNET_HEADER_LEN: usize = 14;
 const IPV4_HEADER_LEN: usize = 20;
 const UDP_HEADER_LEN: usize = 8;
 
-struct NetworkPathBenchmark {
-    name: &'static str,
-    iterations: usize,
-    payload_bytes: usize,
-    total_cycles: u64,
-    backing_identity_preserved: bool,
-    pool_capacity_delta: usize,
-    packet_pool_lease_delta: u64,
-    kernel_heap_allocation_delta: u64,
+#[derive(Clone, Copy)]
+struct NetworkPathCounters {
+    pool: crate::net::datapath::mempool::MempoolStats,
+    heap_allocations: u64,
+    drops: u64,
 }
 
-impl NetworkPathBenchmark {
-    fn report(&self) {
-        let average_cycles = self
-            .total_cycles
-            .checked_div(self.iterations as u64)
+impl NetworkPathCounters {
+    fn snapshot(
+        runtime: NetRuntimeHandle,
+        pool: crate::net::datapath::mempool::MempoolStats,
+    ) -> Self {
+        Self {
+            pool,
+            heap_allocations: crate::profiler::profiler()
+                .memory
+                .stats()
+                .kernel_heap_allocations,
+            drops: crate::net::obs::observability_in(runtime)
+                .counters()
+                .drops
+                .load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NetworkWorkload {
+    payload_len: usize,
+    burst: usize,
+}
+
+impl NetworkWorkload {
+    fn report(
+        self,
+        path: &'static str,
+        repetition: usize,
+        mut cycles: ArrayVec<u64, NETWORK_PATH_ITERATIONS>,
+        before: NetworkPathCounters,
+        after: NetworkPathCounters,
+        verified: bool,
+    ) {
+        let iterations = cycles.len() * self.burst;
+        let total_cycles: u64 = cycles.iter().sum();
+        let payload_bytes = self.payload_len * iterations;
+        let bytes_per_million_cycles = (payload_bytes as u64 * 1_000_000)
+            .checked_div(total_cycles)
             .unwrap_or(0);
-        let bytes_per_million_cycles = self
-            .payload_bytes
-            .saturating_mul(1_000_000)
-            .checked_div(usize::try_from(self.total_cycles).unwrap_or(usize::MAX))
-            .unwrap_or(0);
+        cycles.sort_unstable();
+        let percentile = |p: usize| {
+            let rank = (cycles.len() * p).div_ceil(100);
+            rank.checked_sub(1).map_or(0, |index| cycles[index])
+        };
         log::info!(
-            "  Zero-copy path record: path={} iterations={} backing_identity_preserved={} pool_capacity_delta={} packet_pool_lease_delta={} kernel_heap_allocation_delta={} bytes={} cycles={} average_cycles={} bytes_per_1000000_cycles={}\n",
-            self.name,
-            self.iterations,
-            self.backing_identity_preserved,
-            self.pool_capacity_delta,
-            self.packet_pool_lease_delta,
-            self.kernel_heap_allocation_delta,
-            self.payload_bytes,
-            self.total_cycles,
-            average_cycles,
-            bytes_per_million_cycles,
+            "  Zero-copy path record: path={path} payload={} burst={} repetition={repetition} iterations={iterations} backing_identity_preserved={verified} pool_capacity_delta={} packet_pool_lease_delta={} kernel_heap_allocation_delta={} drops={} bytes={payload_bytes} cycles={total_cycles} average_cycles={} p50_batch_cycles={} p99_batch_cycles={} bytes_per_1000000_cycles={bytes_per_million_cycles}",
+            self.payload_len,
+            self.burst,
+            after
+                .pool
+                .total_buffers
+                .saturating_sub(before.pool.total_buffers),
+            after
+                .pool
+                .alloc_count
+                .saturating_sub(before.pool.alloc_count),
+            after
+                .heap_allocations
+                .saturating_sub(before.heap_allocations),
+            after.drops.saturating_sub(before.drops),
+            total_cycles.checked_div(iterations as u64).unwrap_or(0),
+            percentile(50),
+            percentile(99),
         );
     }
 }
@@ -74,19 +116,19 @@ struct BenchmarkPortState {
     runtime: PoisonLock<Option<NetPortRuntimeHandle>>,
     tx_packets: AtomicU64,
     tx_bytes: AtomicU64,
-    expected_tx_payload: PoisonLock<Option<core::ops::Range<u64>>>,
+    expected_tx_payloads: PoisonLock<VecDeque<Range<u64>>>,
     tx_identity_mismatches: AtomicU64,
     tx_invalid_frames: AtomicU64,
-    tx_completion: PoisonLock<Option<Waker>>,
+    tx_completion: PoisonLock<Option<(u64, Waker)>>,
 }
 
 impl BenchmarkPortState {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             runtime: PoisonLock::new(None),
             tx_packets: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
-            expected_tx_payload: PoisonLock::new(None),
+            expected_tx_payloads: PoisonLock::new(VecDeque::with_capacity(NETWORK_PATH_MAX_BURST)),
             tx_identity_mismatches: AtomicU64::new(0),
             tx_invalid_frames: AtomicU64::new(0),
             tx_completion: PoisonLock::new(None),
@@ -155,12 +197,13 @@ unsafe impl NetDevicePort for BenchmarkPort {
     ) -> Result<(), &'static str> {
         let expected_payload = self
             .state
-            .expected_tx_payload
+            .expected_tx_payloads
             .lock()
             .map_err(|_| "benchmark TX expectation lock poisoned")?
-            .clone();
+            .pop_front();
         if let Some(expected) = expected_payload {
-            if !valid_benchmark_tcp_frame(&submission) {
+            let payload_len = (expected.end - expected.start) as usize;
+            if !valid_benchmark_tcp_frame(&submission, payload_len) {
                 self.state.tx_invalid_frames.fetch_add(1, Ordering::Relaxed);
             }
             let preserved = submission.regions().iter().any(|segment| {
@@ -187,14 +230,23 @@ unsafe impl NetDevicePort for BenchmarkPort {
         self.state
             .tx_bytes
             .fetch_add(frame_bytes, Ordering::Relaxed);
-        self.state.tx_packets.fetch_add(1, Ordering::Release);
-        let waiter = self
-            .state
-            .tx_completion
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        if let Some(waiter) = waiter {
+        let packets = self.state.tx_packets.fetch_add(1, Ordering::Release) + 1;
+        let waiter = {
+            let mut waiting = self
+                .state
+                .tx_completion
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if waiting
+                .as_ref()
+                .is_some_and(|(target, _)| packets >= *target)
+            {
+                waiting.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, waiter)) = waiter {
             waiter.wake();
         }
         Ok(())
@@ -262,7 +314,7 @@ fn internet_checksum(mut bytes: impl Iterator<Item = u8>) -> u16 {
 
 /// Observe the complete descriptor stream before returning the DMA lease.
 /// Wire checks deliberately do not use the stack's parsers or checksum code.
-fn valid_benchmark_tcp_frame(submission: &TxPacketSubmission<'_>) -> bool {
+fn valid_benchmark_tcp_frame(submission: &TxPacketSubmission<'_>, payload_len: usize) -> bool {
     let frame_len: usize = submission.regions().iter().map(|s| s.len().get()).sum();
     let bytes = || {
         submission.regions().iter().flat_map(|segment| {
@@ -275,7 +327,7 @@ fn valid_benchmark_tcp_frame(submission: &TxPacketSubmission<'_>) -> bool {
         })
     };
     let mut header = [0u8; ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + 20];
-    if frame_len != header.len() + NETWORK_PATH_PAYLOAD_LEN {
+    if frame_len != header.len() + payload_len {
         return false;
     }
     for (slot, byte) in header.iter_mut().zip(bytes()) {
@@ -520,6 +572,122 @@ fn payload_matches(payload: &PacketPayload, expected: &[u8]) -> bool {
     matches && offset == expected.len()
 }
 
+fn measure_rx_burst(
+    state: &BenchmarkPortState,
+    endpoint: &UdpEndpoint,
+    frame: &[u8],
+    payload: &[u8],
+    burst: usize,
+    drain: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(u64, bool), &'static str> {
+    let mut expected = ArrayVec::<_, NETWORK_PATH_MAX_BURST>::new();
+    let mut received = ArrayVec::<_, NETWORK_PATH_MAX_BURST>::new();
+    let payload_offset = (ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN) as u64;
+    let start = rdtsc();
+    for _ in 0..burst {
+        expected.push(
+            state
+                .submit_rx_frame(frame)?
+                .checked_add(payload_offset)
+                .ok_or("network benchmark RX address overflow")?,
+        );
+    }
+    drain()?;
+    for _ in 0..burst {
+        if let Some((_, _, _, packet)) = endpoint.try_recv() {
+            received.push(packet);
+        }
+    }
+    let elapsed = rdtsc().saturating_sub(start);
+    let verified = received.len() == expected.len()
+        && received.iter().zip(expected).all(|(packet, address)| {
+            packet.segments().len() == 1
+                && packet.segments()[0].phys_addr().as_u64() == address
+                && payload_matches(packet, payload)
+        });
+    Ok((elapsed, verified))
+}
+
+async fn send_benchmark_tcp_burst(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+    state: &BenchmarkPortState,
+    local: EndpointAddr,
+    remote: EndpointAddr,
+    workload: NetworkWorkload,
+    sequence: u32,
+    drain: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let expected_packets = state.tx_packets.load(Ordering::Acquire) + workload.burst as u64;
+    let mut segments = ArrayVec::<_, NETWORK_PATH_MAX_BURST>::new();
+    {
+        let mut expected = state
+            .expected_tx_payloads
+            .lock()
+            .map_err(|_| "benchmark TX expectation lock poisoned")?;
+        for offset in 0..workload.burst {
+            let mut packet = crate::net::datapath::mempool::alloc_packet_in(runtime)
+                .ok_or("network benchmark TCP payload allocation failed")?;
+            packet
+                .try_resize(workload.payload_len)
+                .map_err(|_| "network benchmark TCP payload resize failed")?;
+            packet.data_mut().fill(0xa5);
+            let start = packet.phys_addr().as_u64();
+            let end = start
+                .checked_add(workload.payload_len as u64)
+                .ok_or("network benchmark TX address overflow")?;
+            let payload = PacketPayload::try_single(packet)
+                .map_err(|_| "network benchmark TCP payload construction failed")?;
+            let segment = TcpSegmentBuilder::new(local.port(), remote.port())
+                .seq(sequence + offset as u32)
+                .ack(1)
+                .ack_flag()
+                .psh()
+                .payload_packet(payload)
+                .build_checked_packet(local, remote)
+                .map_err(|_| "network benchmark TCP segment construction failed")?;
+            expected.push_back(start..end);
+            segments.push(segment);
+        }
+    }
+    for segment in segments {
+        send_tcp_segment_payload_in(
+            runtime,
+            if_id,
+            local,
+            remote,
+            crate::net::runtime::device::TxBody::Owned(segment),
+        )
+        .map_err(|_| "network benchmark TCP send was not admitted")?;
+    }
+    drain()?;
+    wait_for_tx_completion(state, expected_packets).await;
+    if state.tx_invalid_frames.load(Ordering::Acquire) != 0
+        || state.tx_identity_mismatches.load(Ordering::Acquire) != 0
+    {
+        return Err("network benchmark TX wire length, checksum, contents or backing mismatch");
+    }
+    Ok(())
+}
+
+async fn run_tx_measurement(
+    state: &BenchmarkPortState,
+    measurement: impl Future<Output = Result<(), &'static str>>,
+) -> Result<(), &'static str> {
+    let result = crate::task::with_timeout(measurement, TX_COMPLETION_TIMEOUT_MS).await;
+    clear_tx_completion_waiter(state);
+    match result {
+        crate::task::TimeoutResult::Completed(result) => result,
+        crate::task::TimeoutResult::TimerFailed(cause) => {
+            log::error!("network benchmark deadline unavailable: {cause}");
+            Err("network benchmark timer admission failed")
+        }
+        crate::task::TimeoutResult::TimedOut => {
+            Err("network benchmark TX did not complete all leases")
+        }
+    }
+}
+
 async fn wait_for_tx_completion(state: &BenchmarkPortState, expected_packets: u64) {
     poll_fn(|cx| {
         let mut waiter = state
@@ -529,7 +697,7 @@ async fn wait_for_tx_completion(state: &BenchmarkPortState, expected_packets: u6
         if state.tx_packets.load(Ordering::Acquire) >= expected_packets {
             Poll::Ready(())
         } else {
-            *waiter = Some(cx.waker().clone());
+            *waiter = Some((expected_packets, cx.waker().clone()));
             Poll::Pending
         }
     })
@@ -656,215 +824,81 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
             None,
         )
         .map_err(|_| "network benchmark UDP endpoint bind failed")?;
-        let payload_bytes = [0x5au8; NETWORK_PATH_PAYLOAD_LEN];
-        let frame = build_udp_ipv4_frame(
-            local_mac,
-            remote_mac,
-            remote_ip,
-            local_ip,
-            40_176,
-            destination_port,
-            &payload_bytes,
-        )?;
-
-        let warmup_dma_addr = state.submit_rx_frame(&frame)?;
-        drain_runtime_commands(runtime, &handler, &online)?;
-        let (_, _, _, warmup_payload) = endpoint
-            .try_recv()
-            .ok_or("network benchmark RX warmup was not delivered")?;
-        let warmup_expected = warmup_dma_addr
-            .checked_add((ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN) as u64)
-            .ok_or("network benchmark RX address overflow")?;
-        if warmup_payload.segments().len() != 1
-            || warmup_payload.segments()[0].phys_addr().as_u64() != warmup_expected
-            || !payload_matches(&warmup_payload, &payload_bytes)
-        {
-            return Err("network benchmark RX warmup changed packet backing");
-        }
-        drop(warmup_payload);
-
-        let rx_pool_before = port_rx_pool_stats(runtime, if_id)?;
-        let rx_heap_before = crate::profiler::profiler()
-            .memory
-            .stats()
-            .kernel_heap_allocations;
-        let mut rx_cycles = 0u64;
-        let mut rx_identity_preserved = true;
-        for _ in 0..NETWORK_PATH_ITERATIONS {
-            let start = rdtsc();
-            let dma_addr = state.submit_rx_frame(&frame)?;
-            drain_runtime_commands(runtime, &handler, &online)?;
-            let (_, _, _, received) = endpoint
-                .try_recv()
-                .ok_or("network benchmark RX packet was not delivered")?;
-            let end = rdtsc();
-            let expected_payload_addr = dma_addr
-                .checked_add((ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN) as u64)
-                .ok_or("network benchmark RX address overflow")?;
-            rx_identity_preserved &= received.segments().len() == 1
-                && received.segments()[0].phys_addr().as_u64() == expected_payload_addr
-                && payload_matches(&received, &payload_bytes);
-            rx_cycles = rx_cycles.saturating_add(end.saturating_sub(start));
-        }
-        let rx_pool_after = port_rx_pool_stats(runtime, if_id)?;
-        let rx_heap_after = crate::profiler::profiler()
-            .memory
-            .stats()
-            .kernel_heap_allocations;
-        NetworkPathBenchmark {
-            name: "rx_to_udp_endpoint",
-            iterations: NETWORK_PATH_ITERATIONS,
-            payload_bytes: NETWORK_PATH_PAYLOAD_LEN.saturating_mul(NETWORK_PATH_ITERATIONS),
-            total_cycles: rx_cycles,
-            backing_identity_preserved: rx_identity_preserved,
-            pool_capacity_delta: rx_pool_after
-                .total_buffers
-                .saturating_sub(rx_pool_before.total_buffers),
-            packet_pool_lease_delta: rx_pool_after
-                .alloc_count
-                .saturating_sub(rx_pool_before.alloc_count),
-            kernel_heap_allocation_delta: rx_heap_after.saturating_sub(rx_heap_before),
-        }
-        .report();
-        if !rx_identity_preserved {
-            return Err("network benchmark RX path changed packet backing");
-        }
-
         let local = EndpointAddr::new(local_ip.octets(), 40_177);
         let remote = EndpointAddr::new(remote_ip.octets(), 443);
-        let tx_once = async |sequence: u32| -> Result<(), &'static str> {
-            let mut packet = crate::net::datapath::mempool::alloc_packet_in(runtime)
-                .ok_or("network benchmark TCP payload allocation failed")?;
-            packet
-                .try_resize(NETWORK_PATH_PAYLOAD_LEN)
-                .map_err(|_| "network benchmark TCP payload resize failed")?;
-            packet.data_mut().fill(0xa5);
-            let owner_addr = packet.phys_addr().as_u64();
-            let payload_end = owner_addr
-                .checked_add(NETWORK_PATH_PAYLOAD_LEN as u64)
-                .ok_or("network benchmark TX address overflow")?;
-            let payload = PacketPayload::try_single(packet)
-                .map_err(|_| "network benchmark TCP payload construction failed")?;
-            let segment = TcpSegmentBuilder::new(local.port(), remote.port())
-                .seq(sequence)
-                .ack(1)
-                .ack_flag()
-                .psh()
-                .payload_packet(payload)
-                .build_checked_packet(local, remote)
-                .map_err(|_| "network benchmark TCP segment construction failed")?;
-            if !segment.segments().iter().any(|packet| {
-                let address = packet.phys_addr().as_u64();
-                address
-                    .checked_add(packet.len() as u64)
-                    .is_some_and(|end| address <= owner_addr && payload_end <= end)
-            }) {
-                return Err("network benchmark TCP builder changed payload backing");
-            }
-            *state
-                .expected_tx_payload
-                .lock()
-                .map_err(|_| "benchmark TX expectation lock poisoned")? =
-                Some(owner_addr..payload_end);
-            let expected_packets = state.tx_packets.load(Ordering::Acquire).saturating_add(1);
-            if send_tcp_segment_payload_in(
-                runtime,
-                if_id,
-                local,
-                remote,
-                crate::net::runtime::device::TxBody::Owned(segment),
-            )
-            .is_err()
-            {
-                return Err("network benchmark TCP send was not admitted");
-            }
-            drain_runtime_commands(runtime, &handler, &online)?;
-            wait_for_tx_completion(&state, expected_packets).await;
-            if state.tx_invalid_frames.load(Ordering::Acquire) != 0 {
-                return Err("network benchmark TX wire length, checksum or payload mismatch");
-            }
-            Ok(())
-        };
+        let drain = || drain_runtime_commands(runtime, &handler, &online).map(|_| ());
+        for payload_len in [32, 256] {
+            let payload_bytes = [0x5au8; 256];
+            let payload = &payload_bytes[..payload_len];
+            let frame = build_udp_ipv4_frame(
+                local_mac,
+                remote_mac,
+                remote_ip,
+                local_ip,
+                40_176,
+                destination_port,
+                payload,
+            )?;
+            for burst in [1, NETWORK_PATH_MAX_BURST] {
+                let workload = NetworkWorkload { payload_len, burst };
+                let rx_burst = || measure_rx_burst(&state, &endpoint, &frame, payload, burst, drain);
+                let tx_burst = async |sequence| {
+                    send_benchmark_tcp_burst(
+                        runtime, if_id, &state, local, remote, workload, sequence, drain,
+                    )
+                    .await
+                };
 
-        let warmup_result = crate::task::with_timeout(tx_once(0), TX_COMPLETION_TIMEOUT_MS).await;
-        clear_tx_completion_waiter(&state);
-        match warmup_result {
-            crate::task::TimeoutResult::Completed(result) => result?,
-            crate::task::TimeoutResult::TimerFailed(cause) => {
-                log::error!("network benchmark deadline unavailable: {cause}");
-                return Err("network benchmark timer admission failed");
+                if !rx_burst()?.1 {
+                    return Err("network benchmark RX warmup failed");
+                }
+                run_tx_measurement(&state, tx_burst(0)).await?;
+
+                for repetition in 1..=NETWORK_PATH_REPETITIONS {
+                    let rx_before = NetworkPathCounters::snapshot(runtime, port_rx_pool_stats(runtime, if_id)?);
+                    let mut rx_cycles = ArrayVec::new();
+                    let mut rx_identity_preserved = true;
+                    for _ in 0..NETWORK_PATH_ITERATIONS / burst {
+                        let (cycles, verified) = rx_burst()?;
+                        rx_cycles.push(cycles);
+                        rx_identity_preserved &= verified;
+                    }
+                    let rx_after = NetworkPathCounters::snapshot(runtime, port_rx_pool_stats(runtime, if_id)?);
+                    workload.report(
+                        "rx_to_udp_endpoint", repetition, rx_cycles, rx_before, rx_after, rx_identity_preserved,
+                    );
+                    if !rx_identity_preserved || rx_after.drops != rx_before.drops {
+                        return Err("network benchmark RX lost a packet or changed its backing");
+                    }
+
+                    let tx_before = NetworkPathCounters::snapshot(runtime, runtime_pool_stats(runtime)?);
+                    let tx_packets_before = state.tx_packets.load(Ordering::Acquire);
+                    let tx_bytes_before = state.tx_bytes.load(Ordering::Acquire);
+                    let mut tx_cycles = ArrayVec::new();
+                    let tx_result = run_tx_measurement(&state, async {
+                        for first in (0..NETWORK_PATH_ITERATIONS).step_by(burst) {
+                            let start = rdtsc();
+                            tx_burst((first + 1) as u32).await?;
+                            tx_cycles.push(rdtsc().saturating_sub(start));
+                        }
+                        Ok(())
+                    }).await;
+                    let tx_after = NetworkPathCounters::snapshot(runtime, runtime_pool_stats(runtime)?);
+                    let wire_len = ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + 20 + payload_len;
+                    let tx_verified = tx_result.is_ok()
+                        && state.tx_identity_mismatches.load(Ordering::Acquire) == 0
+                        && state.tx_invalid_frames.load(Ordering::Acquire) == 0
+                        && state.tx_packets.load(Ordering::Acquire) - tx_packets_before == NETWORK_PATH_ITERATIONS as u64
+                        && state.tx_bytes.load(Ordering::Acquire) - tx_bytes_before == (wire_len * NETWORK_PATH_ITERATIONS) as u64;
+                    workload.report(
+                        "tcp_payload_to_driver_completion", repetition, tx_cycles, tx_before, tx_after, tx_verified,
+                    );
+                    tx_result?;
+                    if !tx_verified || tx_after.drops != tx_before.drops {
+                        return Err("network benchmark TX lost a frame or changed its backing or wire bytes");
+                    }
+                }
             }
-            crate::task::TimeoutResult::TimedOut => {
-                return Err("network benchmark TX warmup did not complete the lease");
-            }
-        }
-        *state
-            .expected_tx_payload
-            .lock()
-            .map_err(|_| "benchmark TX expectation lock poisoned")? = None;
-        let tx_pool_before = runtime_pool_stats(runtime)?;
-        let tx_packets_before = state.tx_packets.load(Ordering::Acquire);
-        let tx_bytes_before = state.tx_bytes.load(Ordering::Acquire);
-        let tx_mismatches_before = state.tx_identity_mismatches.load(Ordering::Acquire);
-        let tx_heap_before = crate::profiler::profiler()
-            .memory
-            .stats()
-            .kernel_heap_allocations;
-        let mut tx_cycles = 0u64;
-        let measured_tx = async {
-            for iteration in 0..NETWORK_PATH_ITERATIONS {
-                let start = rdtsc();
-                tx_once(iteration as u32 + 1).await?;
-                let end = rdtsc();
-                tx_cycles = tx_cycles.saturating_add(end.saturating_sub(start));
-            }
-            Ok::<(), &'static str>(())
-        };
-        let measured_result =
-            crate::task::with_timeout(measured_tx, TX_COMPLETION_TIMEOUT_MS).await;
-        clear_tx_completion_waiter(&state);
-        match measured_result {
-            crate::task::TimeoutResult::Completed(result) => result?,
-            crate::task::TimeoutResult::TimerFailed(cause) => {
-                log::error!("network benchmark deadline unavailable: {cause}");
-                return Err("network benchmark timer admission failed");
-            }
-            crate::task::TimeoutResult::TimedOut => {
-                return Err("network benchmark TX measurement did not complete all leases");
-            }
-        }
-        *state
-            .expected_tx_payload
-            .lock()
-            .map_err(|_| "benchmark TX expectation lock poisoned")? = None;
-        let tx_pool_after = runtime_pool_stats(runtime)?;
-        let tx_packets_after = state.tx_packets.load(Ordering::Acquire);
-        let tx_bytes_after = state.tx_bytes.load(Ordering::Acquire);
-        let tx_mismatches_after = state.tx_identity_mismatches.load(Ordering::Acquire);
-        let tx_heap_after = crate::profiler::profiler()
-            .memory
-            .stats()
-            .kernel_heap_allocations;
-        let tx_identity_preserved = tx_mismatches_after == tx_mismatches_before
-            && tx_packets_after.saturating_sub(tx_packets_before) == NETWORK_PATH_ITERATIONS as u64
-            && tx_bytes_after > tx_bytes_before;
-        NetworkPathBenchmark {
-            name: "tcp_payload_to_driver_completion",
-            iterations: NETWORK_PATH_ITERATIONS,
-            payload_bytes: NETWORK_PATH_PAYLOAD_LEN.saturating_mul(NETWORK_PATH_ITERATIONS),
-            total_cycles: tx_cycles,
-            backing_identity_preserved: tx_identity_preserved,
-            pool_capacity_delta: tx_pool_after
-                .total_buffers
-                .saturating_sub(tx_pool_before.total_buffers),
-            packet_pool_lease_delta: tx_pool_after
-                .alloc_count
-                .saturating_sub(tx_pool_before.alloc_count),
-            kernel_heap_allocation_delta: tx_heap_after.saturating_sub(tx_heap_before),
-        }
-        .report();
-        if !tx_identity_preserved {
-            return Err("network benchmark TCP path changed packet backing");
         }
         Ok(())
     }
