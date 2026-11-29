@@ -652,9 +652,15 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
     let mut cx = Context::from_waker(&waker);
     let mut wait = queue.wait_for_events();
     assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
+    // Registration can deliver a pending notification from the initial queue
+    // activity. Poll again to park on the empty queue after that notification.
+    assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
     let before = wakes.0.load(Ordering::Relaxed);
     assert_eq!(callback.submit_rx(completed(0xd000)), Ok(()));
-    assert_eq!(wakes.0.load(Ordering::Relaxed), before + 1);
+    assert!(
+        wakes.0.load(Ordering::Relaxed) == before + 1,
+        "task RX must wake the parked consumer directly"
+    );
     let Poll::Ready(Some(command)) = Pin::new(&mut wait).poll(&mut cx) else {
         panic!("task completion must be ready after the direct wake");
     };
@@ -676,11 +682,17 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
             let current = crate::cpu::CurrentCpu::acquire().expect("interrupt injection CPU");
             let _interrupt = current.enter_interrupt();
             assert_eq!(callback.submit_rx(received), Ok(()));
-            assert_eq!(wakes.0.load(Ordering::Relaxed), before);
+            assert!(
+                wakes.0.load(Ordering::Relaxed) == before,
+                "interrupt RX must defer the consumer wake"
+            );
         }
         crate::sync::atomic_waker::process_deferred_wakes();
     });
-    assert_eq!(wakes.0.load(Ordering::Relaxed), before + 1);
+    assert!(
+        wakes.0.load(Ordering::Relaxed) == before + 1,
+        "deferred notification must wake the parked consumer"
+    );
     let queued = take_frame();
     manager::set_interface_down_in(runtime, if_id).expect("disable RX interface");
     assert!(dispatch(queued).is_none_or(|received| received == 1));
