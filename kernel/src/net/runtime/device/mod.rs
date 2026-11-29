@@ -30,7 +30,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::{Context, Poll};
 use kernel_api::service::netdev::{
     MacAddress, NETDEV_FLAG_ADMIN_UP, NETDEV_FLAG_BOUND_PORT, NETDEV_FLAG_HEALTHY,
@@ -173,31 +173,28 @@ fn runtime_handle_for_port(
     )
 }
 
-fn current_if_for_port(
+fn port_handle_for_callback(
     context: &'static NetRuntimeContext,
     port_id: NetPortId,
-) -> Result<NetIfId, &'static str> {
+) -> Option<Arc<NetDeviceHandle>> {
     context
         .device_manager
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .port_map
-        .get(&port_id)
-        .copied()
-        .ok_or("device port not registered")
+        .bound_port(port_id)
+        .cloned()
 }
 
 fn runtime_lease_rx_buffer(cookie: NetPortRuntimeCookie, port_id: NetPortId) -> Option<RxBuffer> {
     let context = runtime_context_from_cookie(cookie).ok()?;
-    let if_id = current_if_for_port(context, port_id).ok()?;
-    // Each port receives only into its own pool, so a device mapping for RX
-    // never covers buffers that another port has received into.
-    let packet = with_port_handle_in(context.handle(), if_id, |handle| {
-        handle
-            .rx_pool
-            .alloc(kernel_api::resource::net::DEFAULT_PACKET_HEADROOM)
-            .ok()
-    })??;
+    let handle = port_handle_for_callback(context, port_id)?;
+    if !handle.lifecycle().accepts_events() {
+        return None;
+    }
+    let packet = handle
+        .rx_pool
+        .alloc(kernel_api::resource::net::DEFAULT_PACKET_HEADROOM)
+        .ok()?;
     RxBuffer::try_from_empty_packet(packet).ok()
 }
 
@@ -207,7 +204,19 @@ fn runtime_submit_rx(
     received: ReceivedPacket,
 ) -> Result<(), &'static str> {
     let context = runtime_context_from_cookie(cookie)?;
-    let if_id = current_if_for_port(context, port_id)?;
+    let if_id = {
+        let registry = context
+            .device_manager
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let handle = registry
+            .bound_port(port_id)
+            .ok_or("device port not registered")?;
+        if handle.lifecycle() != PortLifecycle::Running {
+            return Err("device port is not running");
+        }
+        handle.binding.if_id
+    };
     if !manager::is_interface_operational_in(context.handle(), if_id) {
         return Err("network interface is not operational");
     }
@@ -235,15 +244,12 @@ fn runtime_complete_tx_lease(
     outcome: TxDeviceOutcome,
 ) -> Result<(), &'static str> {
     let context = runtime_context_from_cookie(cookie)?;
-    let if_id = current_if_for_port(context, port_id)?;
-    // Only the completing port's own leases are reachable from here.
-    with_port_handle_in(context.handle(), if_id, |handle| {
-        handle
-            .tx
-            .complete(lease_id, outcome)
-            .map_err(TxCompletionError::as_str)
-    })
-    .unwrap_or(Err("device port not registered"))
+    let handle = port_handle_for_callback(context, port_id).ok_or("device port not registered")?;
+    // A stopping port retains its submitted leases for terminal callbacks.
+    handle
+        .tx
+        .complete(lease_id, outcome)
+        .map_err(TxCompletionError::as_str)
 }
 
 fn runtime_schedule_event(
@@ -251,12 +257,11 @@ fn runtime_schedule_event(
     port_id: NetPortId,
     event: NetDriverEvent,
 ) -> Result<(), &'static str> {
-    let runtime = runtime_context_from_cookie(cookie)?.handle();
+    let context = runtime_context_from_cookie(cookie)?;
+    let handle = port_handle_for_callback(context, port_id).ok_or("device port not registered")?;
     let queued = match crate::cpu::CurrentCpu::acquire() {
-        Some(current_cpu) if current_cpu.in_interrupt() => {
-            enqueue_event_from_isr_in(runtime, port_id, event)
-        }
-        Some(_) => enqueue_event_in(runtime, port_id, event),
+        Some(current_cpu) if current_cpu.in_interrupt() => handle.enqueue_event_from_isr(event),
+        Some(_) => handle.enqueue_event(event),
         None => return Err("CPU-local execution context unavailable"),
     };
     if queued {
@@ -271,14 +276,28 @@ fn runtime_update_link(
     port_id: NetPortId,
     up: bool,
 ) -> Result<(), &'static str> {
-    let runtime = runtime_context_from_cookie(cookie)?.handle();
-    let if_id = current_if_for_port(runtime_context_for(runtime), port_id)?;
-    let previous_primary = manager::primary_interface_in(runtime);
+    let context = runtime_context_from_cookie(cookie)?;
+    let runtime = context.handle();
+    let handle = port_handle_for_callback(context, port_id).ok_or("device port not registered")?;
+    let if_id = handle.binding.if_id;
+    let mut startup_link = handle
+        .link_transition
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let link_state = if up {
         manager::LinkState::Up
     } else {
         manager::LinkState::Down
     };
+    match handle.lifecycle() {
+        PortLifecycle::Starting => {
+            *startup_link = link_state;
+            return Ok(());
+        }
+        PortLifecycle::Running => {}
+        _ => return Err("device port is stopping"),
+    }
+    let previous_primary = manager::primary_interface_in(runtime);
     manager::set_interface_link_state_in(runtime, if_id, link_state)
         .map_err(|_| "failed to update interface link state")?;
 
@@ -352,9 +371,25 @@ static NET_PORT_RUNTIME_OPS: NetPortRuntimeOps = NetPortRuntimeOps::new(
     runtime_log,
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum PortLifecycle {
+    Starting,
+    Running,
+    Stopping,
+    StopFailed,
+    Stopped,
+}
+
+impl PortLifecycle {
+    fn accepts_events(self) -> bool {
+        matches!(self, Self::Starting | Self::Running)
+    }
+}
+
 pub struct NetDeviceHandle {
     driver: Box<dyn NetDevicePort>,
-    binding: PoisonLock<NetDeviceBinding>,
+    binding: NetDeviceBinding,
     runtime: NetPortRuntimeHandle,
     tx: NetPortTx,
     rx_pool: crate::net::datapath::mempool::PacketPool,
@@ -362,8 +397,8 @@ pub struct NetDeviceHandle {
     /// Driver calls hold it shared; stop holds it exclusively, so stop runs
     /// only after every submission and event call has returned.
     driver_gate: PoisonRwLock<()>,
-    tx_worker_started: AtomicBool,
-    event_worker_started: AtomicBool,
+    lifecycle: AtomicU8,
+    link_transition: PoisonLock<manager::LinkState>,
 }
 
 impl NetDeviceHandle {
@@ -371,6 +406,7 @@ impl NetDeviceHandle {
         driver: Box<dyn NetDevicePort>,
         binding: NetDeviceBinding,
         context: &'static NetRuntimeContext,
+        startup_link: manager::LinkState,
     ) -> Result<Self, (Box<dyn NetDevicePort>, &'static str)> {
         let info = driver.info();
         let tx = match NetPortTx::new(
@@ -396,14 +432,37 @@ impl NetDeviceHandle {
         Ok(Self {
             driver,
             runtime: runtime_handle_for_port(context, binding.port_id),
-            binding: PoisonLock::new(binding),
+            binding,
             tx,
             rx_pool,
             event_sink: Box::new(NetEventSink::new()),
             driver_gate: PoisonRwLock::new(()),
-            tx_worker_started: AtomicBool::new(false),
-            event_worker_started: AtomicBool::new(false),
+            lifecycle: AtomicU8::new(PortLifecycle::Starting as u8),
+            link_transition: PoisonLock::new(startup_link),
         })
+    }
+
+    fn lifecycle(&self) -> PortLifecycle {
+        match self.lifecycle.load(Ordering::Acquire) {
+            x if x == PortLifecycle::Starting as u8 => PortLifecycle::Starting,
+            x if x == PortLifecycle::Running as u8 => PortLifecycle::Running,
+            x if x == PortLifecycle::Stopping as u8 => PortLifecycle::Stopping,
+            x if x == PortLifecycle::StopFailed as u8 => PortLifecycle::StopFailed,
+            _ => PortLifecycle::Stopped,
+        }
+    }
+
+    fn publish_running(&self, runtime: NetRuntimeHandle) -> Result<(), &'static str> {
+        let link = self
+            .link_transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        manager::set_interface_link_state_in(runtime, self.binding.if_id, *link)
+            .map_err(|_| "failed to publish initial network link state")?;
+        self.lifecycle
+            .store(PortLifecycle::Running as u8, Ordering::Release);
+        self.event_sink.wake();
+        Ok(())
     }
 
     /// Admit `frame` to this port's TX leases.
@@ -411,7 +470,7 @@ impl NetDeviceHandle {
     /// # Errors
     /// Returns the unchanged frame with the reason it was not admitted.
     pub(crate) fn transmit(&self, frame: TxFrame, meta: NetTxMeta) -> Result<(), TxAdmissionError> {
-        if !self.active.load(Ordering::Acquire) {
+        if self.lifecycle() != PortLifecycle::Running {
             return Err(TxAdmissionError::new(TxAdmissionCause::PortStopped, frame));
         }
         self.tx.admit(frame, meta)
@@ -425,11 +484,8 @@ impl NetDeviceHandle {
         self.tx.max_segments()
     }
 
-    pub fn binding(&self) -> NetDeviceBinding {
-        match self.binding.lock() {
-            Ok(guard) => *guard,
-            Err(poisoned) => *poisoned.into_inner(),
-        }
+    pub const fn binding(&self) -> NetDeviceBinding {
+        self.binding
     }
 
     pub fn driver(&self) -> &dyn NetDevicePort {
@@ -443,7 +499,7 @@ impl NetDeviceHandle {
         info.port_id = binding.port_id;
         info.if_id = Some(binding.if_id.0);
         info.flags |= NETDEV_FLAG_BOUND_PORT;
-        if stats.initialized {
+        if self.lifecycle() == PortLifecycle::Running && stats.initialized {
             info.flags |= NETDEV_FLAG_LINK_UP;
         }
         if stats.initialized || stats.rx_packets > 0 || stats.tx_packets > 0 {
@@ -466,27 +522,52 @@ impl NetDeviceHandle {
     }
 
     pub fn enqueue_event(&self, event: NetDriverEvent) -> bool {
-        self.event_sink.push(event, EventWakeContext::Task)
+        self.lifecycle().accepts_events() && self.event_sink.push(event, EventWakeContext::Task)
     }
 
     pub fn enqueue_event_from_isr(&self, event: NetDriverEvent) -> bool {
-        self.event_sink.push(event, EventWakeContext::Interrupt)
+        self.lifecycle().accepts_events()
+            && self.event_sink.push(event, EventWakeContext::Interrupt)
     }
 
-    /// Close admission, release leases the driver never saw, then stop the
-    /// driver. Accepted leases are released only after the driver proves
-    /// device access ended; a failed stop keeps them for the retry.
-    fn stop(&self) -> kernel_api::error::KapiResult<()> {
-        self.active.store(false, Ordering::Release);
+    fn begin_shutdown(
+        &self,
+        previous: PortLifecycle,
+    ) -> kernel_api::error::KapiResult<PortShutdown<'_>> {
+        self.lifecycle
+            .compare_exchange(
+                previous as u8,
+                PortLifecycle::Stopping as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| kernel_api::error::KapiError::Busy)?;
         self.tx.close_and_release_queued();
         self.event_sink.wake();
-        let _driver_guard = self
+        Ok(PortShutdown(self))
+    }
+}
+
+/// Owns one attempt to stop the device. The framework retains DMA regions
+/// and driver code when the device cannot confirm quiescence.
+struct PortShutdown<'a>(&'a NetDeviceHandle);
+
+impl PortShutdown<'_> {
+    fn finish(self) -> kernel_api::error::KapiResult<()> {
+        let handle = self.0;
+        let _driver_guard = handle
             .driver_gate
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        self.driver.stop()?;
-        self.tx.release_after_stop();
-        Ok(())
+        let result = handle.driver.stop();
+        let state = if result.is_ok() {
+            handle.tx.release_after_stop();
+            PortLifecycle::Stopped
+        } else {
+            PortLifecycle::StopFailed
+        };
+        handle.lifecycle.store(state as u8, Ordering::Release);
+        result
     }
 }
 
@@ -506,30 +587,19 @@ fn with_port_handle_in<R>(
 
 /// Start the port's TX and event workers. Each worker owns a handle to its
 /// port until the port's stop closes admission and wakes it.
-fn start_workers_for_port_in(
-    runtime: NetRuntimeHandle,
-    if_id: NetIfId,
-) -> Result<(), &'static str> {
-    let handle = device_manager_in(runtime)
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .handles
-        .get(&if_id)
-        .cloned()
-        .ok_or("device handle missing before worker startup")?;
-    if !handle.tx_worker_started.swap(true, Ordering::AcqRel) {
-        for queue in 0..handle.tx.queue_count() {
-            crate::task::spawn(
-                tx_worker(Arc::clone(&handle), queue),
-                crate::task::TaskOptions::any(),
-            )
-            .map_err(|_| "failed to spawn network TX worker")?;
-        }
+fn start_port_workers(handle: &Arc<NetDeviceHandle>) -> Result<(), &'static str> {
+    for queue in 0..handle.tx.queue_count() {
+        crate::task::spawn(
+            tx_worker(Arc::clone(handle), queue),
+            crate::task::TaskOptions::any(),
+        )
+        .map_err(|_| "failed to spawn network TX worker")?;
     }
-    if !handle.event_worker_started.swap(true, Ordering::AcqRel) {
-        crate::task::spawn(event_worker(handle), crate::task::TaskOptions::any())
-            .map_err(|_| "failed to spawn network event worker")?;
-    }
+    crate::task::spawn(
+        event_worker(Arc::clone(handle)),
+        crate::task::TaskOptions::any(),
+    )
+    .map_err(|_| "failed to spawn network event worker")?;
     Ok(())
 }
 
@@ -537,6 +607,7 @@ fn start_workers_for_port_in(
 enum DeviceQueueKind {
     Tx(usize),
     Event,
+    PortStart,
 }
 
 /// Wait until the port has work of `kind` or stops admitting it.
@@ -547,12 +618,14 @@ struct DeviceQueueWaitFuture<'a> {
 
 impl DeviceQueueWaitFuture<'_> {
     fn ready(&self) -> bool {
-        if !self.handle.active.load(Ordering::Acquire) {
-            return true;
-        }
-        match self.kind {
-            DeviceQueueKind::Tx(queue) => self.handle.tx.has_queued(queue),
-            DeviceQueueKind::Event => !self.handle.event_sink.is_empty(),
+        match self.handle.lifecycle() {
+            PortLifecycle::Starting => false,
+            PortLifecycle::Running => match self.kind {
+                DeviceQueueKind::Tx(queue) => self.handle.tx.has_queued(queue),
+                DeviceQueueKind::Event => !self.handle.event_sink.is_empty(),
+                DeviceQueueKind::PortStart => true,
+            },
+            _ => true,
         }
     }
 }
@@ -566,7 +639,9 @@ impl Future for DeviceQueueWaitFuture<'_> {
         }
         match self.kind {
             DeviceQueueKind::Tx(queue) => self.handle.tx.register_waker(queue, cx.waker()),
-            DeviceQueueKind::Event => self.handle.event_sink.waker.register(cx.waker()),
+            DeviceQueueKind::Event | DeviceQueueKind::PortStart => {
+                self.handle.event_sink.waker.register(cx.waker())
+            }
         }
         if self.ready() {
             Poll::Ready(())
@@ -582,7 +657,7 @@ async fn tx_worker(handle: Arc<NetDeviceHandle>, queue: usize) {
     let mut scratch = Vec::new();
     // LOOP_PROOF: mode=event; reason=The worker awaits its port's lease queue when empty and returns once the port's stop closes admission.;
     loop {
-        if !handle.active.load(Ordering::Acquire) {
+        if !handle.lifecycle().accepts_events() {
             return;
         }
         let Some((lease_id, meta)) = handle.tx.begin_submission(queue, &mut scratch) else {
@@ -597,7 +672,7 @@ async fn tx_worker(handle: Arc<NetDeviceHandle>, queue: usize) {
             .driver_gate
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        let result = if handle.active.load(Ordering::Acquire) {
+        let result = if handle.lifecycle() == PortLifecycle::Running {
             // SAFETY: the regions come from consumed owners or frozen
             // payloads, so no CPU handle can write them. The lease stays
             // `Submitting` and `scratch` keeps the regions through any
@@ -627,10 +702,19 @@ async fn tx_worker(handle: Arc<NetDeviceHandle>, queue: usize) {
 async fn event_worker(handle: Arc<NetDeviceHandle>) {
     // LOOP_PROOF: mode=event; reason=The worker awaits its port's event queue when empty and returns once the port's stop closes admission.;
     loop {
-        if !handle.active.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(event) = handle.event_sink.pop() else {
+        let event = match handle.lifecycle() {
+            PortLifecycle::Starting => {
+                DeviceQueueWaitFuture {
+                    handle: &handle,
+                    kind: DeviceQueueKind::PortStart,
+                }
+                .await;
+                continue;
+            }
+            PortLifecycle::Running => handle.event_sink.pop(),
+            _ => return,
+        };
+        let Some(event) = event else {
             DeviceQueueWaitFuture {
                 handle: &handle,
                 kind: DeviceQueueKind::Event,
@@ -642,7 +726,7 @@ async fn event_worker(handle: Arc<NetDeviceHandle>) {
             .driver_gate
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        if !handle.active.load(Ordering::Acquire) {
+        if handle.lifecycle() != PortLifecycle::Running {
             return;
         }
         let binding = handle.binding();
@@ -662,10 +746,15 @@ async fn event_worker(handle: Arc<NetDeviceHandle>) {
     }
 }
 
+enum PortRegistrationSlot {
+    Reserved,
+    Bound(Arc<NetDeviceHandle>),
+}
+
 #[derive(Default)]
 pub struct NetDeviceManager {
     handles: BTreeMap<NetIfId, Arc<NetDeviceHandle>>,
-    port_map: BTreeMap<NetPortId, NetIfId>,
+    port_map: BTreeMap<NetPortId, PortRegistrationSlot>,
 }
 
 impl NetDeviceManager {
@@ -673,6 +762,13 @@ impl NetDeviceManager {
         Self {
             handles: BTreeMap::new(),
             port_map: BTreeMap::new(),
+        }
+    }
+
+    fn bound_port(&self, port_id: NetPortId) -> Option<&Arc<NetDeviceHandle>> {
+        match self.port_map.get(&port_id)? {
+            PortRegistrationSlot::Reserved => None,
+            PortRegistrationSlot::Bound(handle) => Some(handle),
         }
     }
 }
@@ -772,32 +868,6 @@ pub fn is_initialized_in(runtime: NetRuntimeHandle) -> bool {
         .load(Ordering::Acquire)
 }
 
-fn interface_for_port(
-    runtime: NetRuntimeHandle,
-    port_id: NetPortId,
-    config: NetworkConfig,
-    port_name: &'static str,
-    primary_preference: manager::PrimaryPreference,
-) -> Result<NetIfId, &'static str> {
-    let if_id = if let Some(existing) = lookup_if_by_port_id_in(runtime, port_id) {
-        manager::set_primary_preference_in(runtime, existing, primary_preference)
-            .map_err(|_| "failed to update network interface preference")?;
-        manager::set_interface_config_in(runtime, existing, config)
-            .map_err(|_| "failed to configure existing network interface")?;
-        existing
-    } else {
-        let if_id = manager::register_interface_in(runtime, port_name, primary_preference)
-            .map_err(|_| "failed to register network interface")?;
-        if manager::set_interface_config_in(runtime, if_id, config).is_err() {
-            let _ = manager::unregister_interface_in(runtime, if_id);
-            return Err("failed to configure new network interface");
-        }
-        if_id
-    };
-
-    Ok(if_id)
-}
-
 fn rollback_interface_registration_in(runtime: NetRuntimeHandle, if_id: NetIfId) {
     crate::net::services::dhcp::unregister_interface_runtime_in(runtime, if_id);
     let _ = manager::unregister_interface_in(runtime, if_id);
@@ -833,10 +903,11 @@ impl core::fmt::Display for NetPortRegistrationError {
 
 fn finish_failed_registration(
     runtime: NetRuntimeHandle,
-    if_id: NetIfId,
+    handle: &Arc<NetDeviceHandle>,
     cause: &'static str,
 ) -> NetPortRegistrationError {
-    match unregister_port_in(runtime, if_id) {
+    let if_id = handle.binding.if_id;
+    match unregister_port_handle(runtime, handle, PortLifecycle::Starting) {
         Ok(true) => NetPortRegistrationError::Released(cause),
         outcome => NetPortRegistrationError::Retained {
             if_id,
@@ -880,153 +951,178 @@ pub fn register_port_in(
     runtime: NetRuntimeHandle,
     registration: NetPortRegistration,
 ) -> Result<NetIfId, NetPortRegistrationError> {
-    let driver = registration.driver;
-    let info = registration.info;
-    let config = default_config_for_port(info);
+    use alloc::collections::btree_map::Entry;
+    let NetPortRegistration {
+        driver,
+        info,
+        primary_policy,
+    } = registration;
     ensure_stack_initialized_in(runtime).map_err(NetPortRegistrationError::NotPublished)?;
-
-    let primary_preference = manager_primary_preference(registration.primary_policy);
-    if let Some(existing) = lookup_if_by_port_id_in(runtime, info.port_id) {
-        manager::set_primary_preference_in(runtime, existing, primary_preference).map_err(
-            |_| {
-                NetPortRegistrationError::NotPublished(
-                    "failed to update network interface preference",
-                )
-            },
-        )?;
-        return Ok(existing);
-    }
-
-    let base = driver.info();
-    let if_id = interface_for_port(
-        runtime,
-        info.port_id,
-        config,
-        base.driver_name,
-        primary_preference,
-    )
-    .map_err(NetPortRegistrationError::NotPublished)?;
-    let binding = NetDeviceBinding {
-        port_id: info.port_id,
-        if_id,
-    };
-    let handle = match NetDeviceHandle::new(driver, binding, runtime_context_for(runtime)) {
-        Ok(handle) => Arc::new(handle),
-        Err((_driver, cause)) => {
-            rollback_interface_registration_in(runtime, if_id);
-            return Err(NetPortRegistrationError::NotPublished(cause));
-        }
-    };
-    if let Err(err) = handle.driver.bind(if_id.0) {
-        rollback_interface_registration_in(runtime, if_id);
-        return Err(NetPortRegistrationError::NotPublished(err));
-    }
-    let runtime_handle = handle.runtime;
-
-    crate::net::runtime::bridge::register_stack_glue_interface_in(runtime, if_id);
-    {
-        let mut guard = device_manager_in(runtime)
+    let preference = manager_primary_preference(primary_policy);
+    let existing = {
+        let mut registry = device_manager_in(runtime)
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        guard.port_map.insert(info.port_id, if_id);
-        guard.handles.insert(if_id, handle);
+        match registry.port_map.entry(info.port_id) {
+            Entry::Vacant(slot) => {
+                slot.insert(PortRegistrationSlot::Reserved);
+                None
+            }
+            Entry::Occupied(slot) => match slot.get() {
+                PortRegistrationSlot::Bound(handle)
+                    if handle.lifecycle() == PortLifecycle::Running =>
+                {
+                    Some(handle.binding.if_id)
+                }
+                _ => {
+                    return Err(NetPortRegistrationError::NotPublished(
+                        "network port is starting or stopping",
+                    ));
+                }
+            },
+        }
+    };
+    if let Some(if_id) = existing {
+        manager::set_primary_preference_in(runtime, if_id, preference).map_err(|_| {
+            NetPortRegistrationError::NotPublished("failed to update network interface preference")
+        })?;
+        return Ok(if_id);
     }
 
-    if let Err(error) = start_workers_for_port_in(runtime, if_id) {
-        return Err(finish_failed_registration(runtime, if_id, error));
-    }
-
-    // Seed link state before start can report a fresher hardware observation.
-    // Start callbacks own subsequent updates, including synchronous link-up.
-    let initial_link_state = if info.flags & NETDEV_FLAG_LINK_UP != 0 {
+    let config = default_config_for_port(info);
+    let initial_link = if info.flags & NETDEV_FLAG_LINK_UP != 0 {
         manager::LinkState::Up
     } else {
         manager::LinkState::Down
     };
-    if manager::set_interface_link_state_in(runtime, if_id, initial_link_state).is_err() {
-        return Err(finish_failed_registration(
-            runtime,
-            if_id,
-            "failed to publish initial network link state",
-        ));
+    let handle = match prepare_port_registration(
+        runtime,
+        info.port_id,
+        driver,
+        preference,
+        config,
+        initial_link,
+    ) {
+        Ok(handle) => Arc::new(handle),
+        Err(cause) => {
+            device_manager_in(runtime)
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .port_map
+                .remove(&info.port_id);
+            return Err(NetPortRegistrationError::NotPublished(cause));
+        }
+    };
+    let if_id = handle.binding.if_id;
+    crate::net::runtime::bridge::register_stack_glue_interface_in(runtime, if_id);
+    {
+        let mut registry = device_manager_in(runtime)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.port_map.insert(
+            info.port_id,
+            PortRegistrationSlot::Bound(Arc::clone(&handle)),
+        );
+        registry.handles.insert(if_id, Arc::clone(&handle));
     }
 
-    if let Some(start_result) =
-        with_port_handle_in(runtime, if_id, |handle| handle.driver.start(runtime_handle))
-    {
-        if let Err(err) = start_result {
-            return Err(finish_failed_registration(runtime, if_id, err));
-        }
-    } else {
-        return Err(finish_failed_registration(
-            runtime,
-            if_id,
-            "device handle missing after registration",
-        ));
+    let startup = start_port_workers(&handle)
+        .and_then(|()| handle.driver.start(handle.runtime))
+        .and_then(|()| handle.publish_running(runtime));
+    if let Err(cause) = startup {
+        return Err(finish_failed_registration(runtime, &handle, cause));
     }
 
     if let Err(err) =
         crate::net::services::dhcp::ensure_interface_runtime_in(runtime, if_id, config)
     {
-        log::warn!(
-            target: "net::device",
-            "DHCP interface runtime init failed for if{}: {}",
-            if_id.0,
-            err
-        );
+        log::warn!(target: "net::device", "DHCP interface runtime init failed for if{}: {}", if_id.0, err);
     }
-
     Ok(if_id)
+}
+
+fn prepare_port_registration(
+    runtime: NetRuntimeHandle,
+    port_id: NetPortId,
+    driver: Box<dyn NetDevicePort>,
+    preference: manager::PrimaryPreference,
+    config: NetworkConfig,
+    initial_link: manager::LinkState,
+) -> Result<NetDeviceHandle, &'static str> {
+    let if_id = manager::register_interface_in(runtime, driver.info().driver_name, preference)
+        .map_err(|_| "failed to register network interface")?;
+    let prepared = (|| {
+        manager::set_interface_config_in(runtime, if_id, config)
+            .map_err(|_| "failed to configure new network interface")?;
+        let binding = NetDeviceBinding { port_id, if_id };
+        let handle =
+            NetDeviceHandle::new(driver, binding, runtime_context_for(runtime), initial_link)
+                .map_err(|(_, cause)| cause)?;
+        handle.driver.bind(if_id.0)?;
+        Ok(handle)
+    })();
+    if prepared.is_err() {
+        rollback_interface_registration_in(runtime, if_id);
+    }
+    prepared
 }
 
 pub fn unregister_port_in(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
 ) -> kernel_api::error::KapiResult<bool> {
-    let previous_primary = manager::primary_interface_in(runtime);
     let handle = device_manager_in(runtime)
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .handles
         .get(&if_id)
         .cloned();
+    let Some(handle) = handle else {
+        return Ok(false);
+    };
+    match handle.lifecycle() {
+        previous @ (PortLifecycle::Running | PortLifecycle::StopFailed) => {
+            unregister_port_handle(runtime, &handle, previous)
+        }
+        _ => Err(kernel_api::error::KapiError::Busy),
+    }
+}
 
-    if let Some(handle) = handle {
-        let stop_result = handle.stop();
+fn unregister_port_handle(
+    runtime: NetRuntimeHandle,
+    handle: &Arc<NetDeviceHandle>,
+    previous: PortLifecycle,
+) -> kernel_api::error::KapiResult<bool> {
+    let shutdown = handle.begin_shutdown(previous)?;
+    let if_id = handle.binding.if_id;
+    {
+        let _link = handle
+            .link_transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous_primary = manager::primary_interface_in(runtime);
         let _ = manager::set_interface_link_state_in(runtime, if_id, manager::LinkState::Down);
         handle_interface_departure_in(runtime, if_id, FailoverReason::Unregister, previous_primary);
-        stop_result?;
-        {
-            let mut guard = device_manager_in(runtime)
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if guard
-                .handles
-                .get(&if_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &handle))
-            {
-                guard.handles.remove(&if_id);
-                guard.port_map.remove(&handle.binding().port_id);
-            } else {
-                return Ok(false);
-            }
-        }
-        crate::net::services::dhcp::unregister_interface_runtime_in(runtime, if_id);
-        let _ = manager::unregister_interface_in(runtime, if_id);
-        crate::net::runtime::bridge::remove_stack_glue_interface_in(runtime, if_id);
-        Ok(true)
-    } else {
-        Ok(false)
     }
+    shutdown.finish()?;
+    {
+        let mut registry = device_manager_in(runtime)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.handles.remove(&if_id);
+        registry.port_map.remove(&handle.binding.port_id);
+    }
+    rollback_interface_registration_in(runtime, if_id);
+    Ok(true)
 }
 
 pub fn lookup_if_by_port_id_in(runtime: NetRuntimeHandle, port_id: NetPortId) -> Option<NetIfId> {
     device_manager_in(runtime)
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .port_map
-        .get(&port_id)
-        .copied()
+        .bound_port(port_id)
+        .filter(|handle| handle.lifecycle() != PortLifecycle::Starting)
+        .map(|handle| handle.binding.if_id)
 }
 
 pub fn list_port_infos_in(runtime: NetRuntimeHandle) -> Vec<NetDeviceInfo> {
@@ -1035,6 +1131,7 @@ pub fn list_port_infos_in(runtime: NetRuntimeHandle) -> Vec<NetDeviceInfo> {
         .unwrap_or_else(|e| e.into_inner())
         .handles
         .values()
+        .filter(|handle| handle.lifecycle() != PortLifecycle::Starting)
         .map(|handle| handle.info_in(runtime))
         .collect()
 }
@@ -1055,9 +1152,10 @@ pub fn list_port_ids_in(runtime: NetRuntimeHandle) -> Vec<NetPortId> {
     device_manager_in(runtime)
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .port_map
-        .keys()
-        .copied()
+        .handles
+        .values()
+        .filter(|handle| handle.lifecycle() != PortLifecycle::Starting)
+        .map(|handle| handle.binding.port_id)
         .collect()
 }
 

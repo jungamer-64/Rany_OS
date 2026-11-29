@@ -347,10 +347,15 @@ fn unpublished_handle(
     driver: Box<dyn NetDevicePort>,
     binding: NetDeviceBinding,
 ) -> NetDeviceHandle {
-    match NetDeviceHandle::new(driver, binding, runtime.context()) {
-        Ok(handle) => handle,
-        Err((_, cause)) => panic!("test device handle allocation failed: {cause}"),
-    }
+    let handle =
+        match NetDeviceHandle::new(driver, binding, runtime.context(), manager::LinkState::Down) {
+            Ok(handle) => handle,
+            Err((_, cause)) => panic!("test device handle allocation failed: {cause}"),
+        };
+    handle
+        .lifecycle
+        .store(PortLifecycle::Running as u8, Ordering::Release);
+    handle
 }
 
 fn port_info_for_test(runtime: NetRuntimeHandle, port_id: NetPortId) -> Option<NetDeviceInfo> {
@@ -815,7 +820,11 @@ fn successful_stop_releases_queued_and_device_owned_leases_after_quiesce(
 
     assert_eq!(queued_releases.load(Ordering::SeqCst), 0);
     assert_eq!(owned_releases.load(Ordering::SeqCst), 0);
-    handle.stop().expect("fake driver quiesces");
+    handle
+        .begin_shutdown(PortLifecycle::Running)
+        .unwrap()
+        .finish()
+        .expect("fake driver quiesces");
     assert_eq!(state.stop_calls.load(Ordering::Relaxed), 1);
     assert_eq!(queued_releases.load(Ordering::SeqCst), 1);
     assert_eq!(owned_releases.load(Ordering::SeqCst), 1);
@@ -849,14 +858,24 @@ fn failed_stop_keeps_device_owned_lease_until_completion(runtime: NetRuntimeHand
         .expect("frame admitted");
     let lease_id = accept_next(&handle.tx, &mut Vec::new());
 
-    assert_eq!(handle.stop(), Err(kernel_api::error::KapiError::Busy));
+    assert_eq!(
+        handle
+            .begin_shutdown(PortLifecycle::Running)
+            .unwrap()
+            .finish(),
+        Err(kernel_api::error::KapiError::Busy)
+    );
     assert_eq!(releases.load(Ordering::SeqCst), 0);
     handle
         .tx
         .complete(lease_id, TxDeviceOutcome::OutcomeUnknown)
         .expect("late completion of a retained lease");
     assert_eq!(releases.load(Ordering::SeqCst), 1);
-    handle.stop().expect("retried stop quiesces");
+    handle
+        .begin_shutdown(PortLifecycle::StopFailed)
+        .unwrap()
+        .finish()
+        .expect("retried stop quiesces");
     assert_eq!(state.stop_calls.load(Ordering::Relaxed), 2);
 }
 
