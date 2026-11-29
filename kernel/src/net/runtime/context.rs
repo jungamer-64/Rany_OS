@@ -134,7 +134,6 @@ pub struct NetRuntimeContext {
     pub(crate) packet_pools: crate::sync::InitOnce<RuntimePacketPools>,
     pub(crate) device_manager: PoisonRwLock<NetDeviceManager>,
     pub(crate) stack_initialized: AtomicBool,
-    pub(crate) network_background_tasks_started: AtomicBool,
     pub(crate) bridge: NetBridgeRuntimeState,
     pub(crate) dhcp: DhcpRuntimeState,
     pub(crate) dns: DnsRuntimeState,
@@ -181,7 +180,6 @@ impl NetRuntimeContext {
             packet_pools: crate::sync::InitOnce::new(),
             device_manager: PoisonRwLock::new(NetDeviceManager::new()),
             stack_initialized: AtomicBool::new(false),
-            network_background_tasks_started: AtomicBool::new(false),
             bridge: NetBridgeRuntimeState::new(),
             dhcp: DhcpRuntimeState::new(),
             dns: DnsRuntimeState::new(),
@@ -571,39 +569,6 @@ pub(crate) mod tests {
         )));
         assert!(resources_a.command_queue.recv().is_some());
         assert!(resources_b.command_queue.recv().is_none());
-    }
-
-    #[test]
-    fn background_service_task_claims_are_runtime_local() {
-        let cpu_snapshot = cpu_snapshot();
-        let mut registry = RuntimeRegistry::new();
-        let runtime_a = registry
-            .allocate_runtime(&cpu_snapshot)
-            .expect("first runtime allocation")
-            .handle();
-        let runtime_b = registry
-            .allocate_runtime(&cpu_snapshot)
-            .expect("second runtime allocation")
-            .handle();
-
-        assert!(
-            !runtime_a
-                .context()
-                .network_background_tasks_started
-                .swap(true, Ordering::AcqRel)
-        );
-        assert!(
-            !runtime_b
-                .context()
-                .network_background_tasks_started
-                .load(Ordering::Acquire)
-        );
-        assert!(
-            runtime_a
-                .context()
-                .network_background_tasks_started
-                .load(Ordering::Acquire)
-        );
     }
 
     #[test]
