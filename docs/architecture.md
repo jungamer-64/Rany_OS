@@ -83,8 +83,8 @@ CPU キャッシュは固定された CPU-local storage に属し、通常のロ
 
 - ドメイン間で移動するデータは Exchange Heap に置く。
 - `RRef<T>` により所有者を追跡し、送信元は move 後にアクセス権を失う。
-- `RRef` は追加 alignment を含む確保時の layout を保持する。型消去でも所有値を複製せず、payload の参照を作らずに metadata を保存する。型の再構築に失敗した場合は、元の所有値を返す。DMA から CPU へ戻す、または解放する前には必要な translation 完了を保証する。
-- IPC は Send な RRef を型消去し、Exchange Heap の所有値としてキューに移す。受信側は消去前の Rust 型 ID が一致する値を受け取る。拒否・型不一致・受信端の終了は、それぞれ保持している所有値を一度だけ破棄する。
+- DMA 回収の `RRef` は追加 alignment を含む確保時の layout を保持する。型消去でも所有値を複製せず、payload の参照を作らずに metadata を保存する。型の再構築に失敗した場合は、元の所有値を返す。DMA から CPU へ戻す、または解放する前には必要な translation 完了を保証する。
+- IPC は `Send` な `RRef` を型消去し、Exchange Heap の所有値としてキューに移す。受信側は消去前の Rust 型 ID が一致する値を受け取る。拒否・型不一致・受信端の終了は、それぞれ保持している所有値を一度だけ破棄する。
 - ドメインクラッシュ時は owner tracking を用いて回収する。
 
 ### 3.3 DMA と IOMMU
