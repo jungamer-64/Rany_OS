@@ -314,8 +314,16 @@ impl DhcpV6Client {
                 ..
             } => {
                 // The topology owner stages the address synchronously; DAD gates its later use.
-                manager::stage_dhcp_ipv6_in(self.runtime, self.if_id, lease.addr, lifetimes, now)
-                    .map_err(ResponseError::ApplyLease)?;
+                manager::stage_dhcp_ipv6_in(
+                    self.runtime,
+                    self.if_id,
+                    lease.addr,
+                    lifetimes,
+                    now,
+                    &dns_servers,
+                    &domain_search,
+                )
+                .map_err(ResponseError::ApplyLease)?;
                 *phase = Phase::Bound(Binding {
                     server: Server {
                         id: server,
@@ -323,17 +331,6 @@ impl DhcpV6Client {
                     },
                     lease,
                 });
-                if manager::primary_interface_in(self.runtime) == Some(self.if_id) {
-                    if !dns_servers.is_empty() {
-                        crate::net::services::dns::set_ipv6_servers_in(self.runtime, &dns_servers);
-                    }
-                    if !domain_search.is_empty() {
-                        crate::net::services::dns::set_search_domains_in(
-                            self.runtime,
-                            &domain_search,
-                        );
-                    }
-                }
             }
         }
         Ok(())

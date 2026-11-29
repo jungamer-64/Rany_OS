@@ -2,7 +2,7 @@
 // kernel/src/net/runtime/manager/mod.rs - ランタイム / manager モジュール
 // ============================================================================
 
-use crate::net::l3::ipv4::Ipv4Address;
+use crate::net::l3::ipv4::{Ipv4Address, Ipv4Config};
 use crate::net::l3::ipv6::Ipv6Address;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::stack::NetworkConfig;
@@ -909,6 +909,52 @@ pub(crate) fn update_interface_config_in<R>(
         let result = update(&mut config);
         let change = manager.set_interface_config(if_id, config)?;
         Ok((result, change))
+    })
+}
+
+pub(crate) fn apply_dhcp_ipv4_in(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+    ipv4: Ipv4Config,
+    dns_servers: &[Ipv4Address],
+    domain: Option<crate::net::services::dns::DnsNormalizedName>,
+) -> Result<(), NetworkError> {
+    mutate_topology_in(runtime, |manager| {
+        let mut config = manager
+            .get_interface(if_id)
+            .filter(|interface| interface.is_operational())
+            .and_then(|interface| interface.config)
+            .ok_or(NetworkError::NetworkUnreachable)?;
+        config.ipv4 = ipv4;
+        let change = manager.set_interface_config(if_id, config)?;
+        Ok(((), change))
+    })?;
+    if primary_interface_in(runtime) == Some(if_id) {
+        if !dns_servers.is_empty() {
+            crate::net::services::dns::set_ipv4_servers_in(runtime, dns_servers);
+        }
+        if let Some(domain) = domain {
+            crate::net::services::dns::set_search_domains_in(runtime, &[domain]);
+        }
+        crate::net::services::mdns::set_local_ip_in(runtime, ipv4.address);
+    }
+    Ok(())
+}
+
+pub(crate) fn withdraw_dhcp_ipv4_in(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+    leased_address: Ipv4Address,
+) -> Result<(), NetworkError> {
+    update_interface_config_in(runtime, if_id, |config| {
+        if config.ipv4.address == leased_address {
+            config.ipv4 = Ipv4Config {
+                address: Ipv4Address::ANY,
+                subnet_mask: Ipv4Config::default().subnet_mask,
+                gateway: Ipv4Address::ANY,
+                dns: None,
+            };
+        }
     })
 }
 

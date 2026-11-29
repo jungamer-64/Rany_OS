@@ -442,6 +442,8 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
         SOURCE,
         AddressLifetimes::new(started, 60, 60).unwrap(),
         started,
+        &[],
+        &[],
     )
     .expect("stage address");
     let mut stack = NetworkStack::new_in(runtime);

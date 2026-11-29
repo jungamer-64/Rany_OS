@@ -10,8 +10,8 @@ mod v4;
 mod v6;
 
 pub(crate) use self::runtime::{
-    DhcpRuntimeState, ensure_interface_runtime_in, interface_v4_client_in, primary_v4_client_in,
-    primary_v6_client_in, restart_interface_runtime_in, suspend_interface_in,
+    DhcpRuntimeState, ensure_interface_runtime_in, interface_v4_client_in, interface_v6_client_in,
+    primary_v4_client_in, primary_v6_client_in, restart_interface_runtime_in, suspend_interface_in,
     unregister_interface_runtime_in,
 };
 pub use self::v4::DhcpState;

@@ -508,6 +508,8 @@ pub(crate) fn stage_dhcp_ipv6_in(
     address: Ipv6Address,
     lifetimes: AddressLifetimes,
     now: u64,
+    dns_servers: &[Ipv6Address],
+    domain_search: &[crate::net::services::dns::DnsNormalizedName],
 ) -> Result<(), NetworkError> {
     if address.is_unspecified()
         || address.is_link_local()
@@ -524,7 +526,16 @@ pub(crate) fn stage_dhcp_ipv6_in(
         }
         state.stage_address(address, Ipv6AddressOrigin::Dhcp, lifetimes)?;
         Ok(((), manager.publish_discovery(if_id, config, state)?))
-    })
+    })?;
+    if super::primary_interface_in(runtime) == Some(if_id) {
+        if !dns_servers.is_empty() {
+            crate::net::services::dns::set_ipv6_servers_in(runtime, dns_servers);
+        }
+        if !domain_search.is_empty() {
+            crate::net::services::dns::set_search_domains_in(runtime, domain_search);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn update_ipv6_dad_in(

@@ -22,10 +22,10 @@ impl RuntimeCommandHandler {
         use crate::net::services::dhcp;
         let v4 = dhcp::primary_v4_client_in(runtime);
         let v6 = dhcp::primary_v6_client_in(runtime);
-        if let Some(client) = v4 {
+        if let Some(client) = v4.as_deref() {
             client.release(stack);
         }
-        if let Some(client) = v6 {
+        if let Some(client) = v6.as_deref() {
             client.release();
         }
         finish_command(reply, v4.is_some() || v6.is_some())

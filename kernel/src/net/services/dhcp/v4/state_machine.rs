@@ -100,32 +100,23 @@ impl DhcpClient {
             dns_servers,
             domain_name,
         } = ack;
-        let updated = crate::net::runtime::manager::update_interface_config_in(
+        let config = crate::net::l3::ipv4::Ipv4Config {
+            address: lease.ip_address,
+            subnet_mask: lease.subnet_mask,
+            gateway: lease.gateway.unwrap_or(Ipv4Address::ANY),
+            dns: dns_servers.first().copied(),
+        };
+        if let Err(error) = crate::net::runtime::manager::apply_dhcp_ipv4_in(
             self.runtime,
             self.if_id,
-            |config| {
-                config.ipv4.address = lease.ip_address;
-                config.ipv4.subnet_mask = lease.subnet_mask;
-                config.ipv4.gateway = lease.gateway.unwrap_or(Ipv4Address::ANY);
-                config.ipv4.dns = dns_servers.first().copied();
-            },
-        );
-        if let Err(error) = updated {
+            config,
+            &dns_servers,
+            domain_name,
+        ) {
             log::warn!(
-                "[NET] DHCPv4: if{} config publication failed: {:?}",
-                self.if_id.0,
-                error
+                "[NET] DHCPv4: if{} config publication failed: {error:?}",
+                self.if_id.0
             );
-            return;
-        }
-        if crate::net::runtime::manager::primary_interface_in(self.runtime) == Some(self.if_id) {
-            if !dns_servers.is_empty() {
-                crate::net::services::dns::set_ipv4_servers_in(self.runtime, &dns_servers);
-            }
-            if let Some(domain) = domain_name {
-                crate::net::services::dns::set_search_domains_in(self.runtime, &[domain]);
-            }
-            crate::net::services::mdns::set_local_ip_in(self.runtime, lease.ip_address);
         }
     }
 
@@ -593,18 +584,10 @@ impl DhcpClient {
             return false;
         }
         if let Some(lease) = *active {
-            let updated = crate::net::runtime::manager::update_interface_config_in(
+            let updated = crate::net::runtime::manager::withdraw_dhcp_ipv4_in(
                 self.runtime,
                 self.if_id,
-                |config| {
-                    if config.ipv4.address == lease.ip_address {
-                        config.ipv4.address = Ipv4Address::ANY;
-                        config.ipv4.subnet_mask =
-                            crate::net::l3::ipv4::Ipv4Config::default().subnet_mask;
-                        config.ipv4.gateway = Ipv4Address::ANY;
-                        config.ipv4.dns = None;
-                    }
-                },
+                lease.ip_address,
             );
             // An absent interface already has no active address or route.
             if let Err(error) = updated {

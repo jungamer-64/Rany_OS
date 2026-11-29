@@ -149,17 +149,7 @@ pub fn init_dhcp_runtime_in(runtime: NetRuntimeHandle) -> Result<(), String> {
 fn snapshot_for_interface_in(runtime: NetRuntimeHandle, if_id: NetIfId) -> DhcpRuntimeState {
     let now = tcp_table_in(runtime).get_current_tick();
     let tick_rate = 1000u64;
-    let mut out = DhcpRuntimeState {
-        v4_state: String::from("Init"),
-        v4_assigned_ip: None,
-        v4_lease_remaining: None,
-        v4_last_declined: None,
-        v4_last_released: None,
-        v6_state: String::from("Init"),
-        v6_assigned_ip: None,
-        v6_preferred_remaining: None,
-        v6_valid_remaining: None,
-    };
+    let mut out = unconfigured_snapshot();
 
     if let Some(client) = dhcp::interface_v4_client_in(runtime, if_id) {
         out.v4_state = String::from(dhcp_v4_state_name(client.state()));
@@ -176,9 +166,7 @@ fn snapshot_for_interface_in(runtime: NetRuntimeHandle, if_id: NetIfId) -> DhcpR
         out.v4_last_released = client.last_released_ip().map(|ip| *ip.as_bytes());
     }
 
-    if manager::primary_interface_in(runtime) == Some(if_id)
-        && let Some(client6) = dhcp::primary_v6_client_in(runtime)
-    {
+    if let Some(client6) = dhcp::interface_v6_client_in(runtime, if_id) {
         let (state, lease) = client6.snapshot();
         out.v6_state = String::from(dhcp_v6_state_name(state));
         if let Some(lease6) = lease {
@@ -222,10 +210,13 @@ pub(crate) fn list_dhcp_states_snapshot_in(
 }
 
 pub(crate) fn dhcp_state_snapshot_in(runtime: NetRuntimeHandle) -> DhcpRuntimeState {
-    let now = tcp_table_in(runtime).get_current_tick();
-    let tick_rate = 1000u64;
+    manager::primary_interface_in(runtime).map_or_else(unconfigured_snapshot, |if_id| {
+        snapshot_for_interface_in(runtime, if_id)
+    })
+}
 
-    let mut out = DhcpRuntimeState {
+fn unconfigured_snapshot() -> DhcpRuntimeState {
+    DhcpRuntimeState {
         v4_state: String::from("Init"),
         v4_assigned_ip: None,
         v4_lease_remaining: None,
@@ -235,44 +226,7 @@ pub(crate) fn dhcp_state_snapshot_in(runtime: NetRuntimeHandle) -> DhcpRuntimeSt
         v6_assigned_ip: None,
         v6_preferred_remaining: None,
         v6_valid_remaining: None,
-    };
-
-    if let Some(client) = dhcp::primary_v4_client_in(runtime) {
-        out.v4_state = String::from(dhcp_v4_state_name(client.state()));
-        if let Some(lease) = client.lease() {
-            out.v4_assigned_ip = Some(*lease.ip_address.as_bytes());
-            out.v4_lease_remaining = Some(lease_remaining_secs(
-                lease.lease_time,
-                lease.obtained_at,
-                now,
-                tick_rate,
-            ));
-        }
-        out.v4_last_declined = client.last_declined_ip().map(|ip| *ip.as_bytes());
-        out.v4_last_released = client.last_released_ip().map(|ip| *ip.as_bytes());
     }
-
-    if let Some(client6) = dhcp::primary_v6_client_in(runtime) {
-        let (state, lease) = client6.snapshot();
-        out.v6_state = String::from(dhcp_v6_state_name(state));
-        if let Some(lease6) = lease {
-            out.v6_assigned_ip = Some(*lease6.addr.as_bytes());
-            out.v6_preferred_remaining = Some(lease_remaining_secs(
-                lease6.preferred_lifetime,
-                lease6.obtained_at,
-                now,
-                tick_rate,
-            ));
-            out.v6_valid_remaining = Some(lease_remaining_secs(
-                lease6.valid_lifetime,
-                lease6.obtained_at,
-                now,
-                tick_rate,
-            ));
-        }
-    }
-
-    out
 }
 
 pub async fn get_dhcp_state_in(runtime: NetRuntimeHandle, if_id: NetIfId) -> DhcpRuntimeState {
