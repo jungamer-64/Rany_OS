@@ -117,23 +117,15 @@ pub async fn api_queries_complete_through_service_consumers_smoke() -> bool {
             .len()
             <= 1
     );
-    assert_eq!(
-        complete(firewall::firewall_status_in(runtime)).await,
-        "Stack unavailable"
-    );
-    assert_eq!(
-        complete(firewall::firewall_enable_in(runtime)).await,
-        Err("Stack unavailable")
-    );
-    crate::net::runtime::stack::init_in(runtime).expect("runtime stack admission");
     complete(firewall::firewall_enable_in(runtime))
         .await
-        .expect("enable firewall");
+        .expect("enable the runtime firewall before a CPU stack exists");
     assert!(
         complete(firewall::firewall_status_in(runtime))
             .await
             .starts_with("Firewall: ENABLED\n")
     );
+    crate::net::runtime::stack::init_in(runtime).expect("runtime stack admission");
     complete(firewall::firewall_disable_in(runtime))
         .await
         .expect("disable firewall");

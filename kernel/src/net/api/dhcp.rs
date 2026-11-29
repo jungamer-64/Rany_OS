@@ -7,7 +7,6 @@ use alloc::string::String;
 use alloc::vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
 
 use crate::net::runtime::NetRuntimeHandle;
@@ -46,8 +45,6 @@ pub struct InterfaceDhcpState {
     pub if_id: u16,
     pub state: DhcpRuntimeState,
 }
-
-/// DHCPディスカバー（イベントキュー経由）
 
 pub fn dhcp_v4_state_name(state: dhcp::DhcpState) -> &'static str {
     match state {

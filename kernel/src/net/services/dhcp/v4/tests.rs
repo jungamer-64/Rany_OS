@@ -459,6 +459,8 @@ pub fn test_release_clears_lease_and_sets_last_released() {
         crate::net::runtime::stack::NetworkConfig::default(),
     )
     .expect("configured interface");
+    manager::set_interface_link_state_in(runtime, if_id, manager::LinkState::Up)
+        .expect("operational DHCP interface");
     let client = DhcpClient::new(runtime, if_id, MacAddress::new([5, 5, 5, 5, 5, 5]));
     let lease = DhcpLease {
         ip_address: Ipv4Address::new([192, 168, 10, 10]),
