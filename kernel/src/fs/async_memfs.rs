@@ -433,7 +433,11 @@ pub async fn read_file_content_async(path: &str, cwd: &str) -> FsResult<Vec<u8>>
     Ok(buf)
 }
 
-/// ファイルの内容をゼロコピーで非同期に読み取り
+/// ファイルの内容を共有ページのスナップショットとして取得する。
+///
+/// # Errors
+/// パスを解決できない場合、対象が通常ファイルでない場合、またはページ参照の
+/// 保持に必要なメモリを確保できない場合にエラーを返す。
 pub async fn read_file_zero_copy_async(path: &str, cwd: &str) -> FsResult<FileBytes> {
     resolve_path_async(path, cwd)
         .await?
