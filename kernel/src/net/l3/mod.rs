@@ -5,6 +5,7 @@
 //!
 //! IPv4/IPv6プロトコル処理、ICMP/ICMPv6、IGMP、NDP。
 
+pub(crate) mod delivery;
 pub mod icmp;
 pub mod icmpv6;
 pub mod igmp;

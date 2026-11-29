@@ -3,7 +3,7 @@
 // ============================================================================
 
 use super::*;
-use crate::net::payload::OwnedPayloadWindow;
+use crate::net::l3::delivery::IpDelivery;
 use kernel_api::resource::net::PacketPayload;
 
 /// IPv4 packet processor
@@ -36,21 +36,14 @@ pub struct Ipv4Stats {
 }
 
 /// Result of IPv4 packet processing
-pub enum Ipv4ProcessResult {
-    /// ICMP packet with source address, destination address, TTL, and original packet data
-    Icmp(OwnedPayloadWindow, Ipv4Address, Ipv4Address, u8),
-    /// IGMP packet with source address, TTL, and original packet data
-    Igmp(OwnedPayloadWindow, Ipv4Address, u8),
-    /// TCP packet with source address, destination address, and original packet data
-    Tcp(OwnedPayloadWindow, Ipv4Address, Ipv4Address),
-    /// UDP packet with source address, destination address, and original packet data
-    Udp(OwnedPayloadWindow, Ipv4Address, Ipv4Address, u8),
+pub(crate) enum Ipv4ProcessResult {
+    Deliver(IpDelivery<Ipv4Address>),
     /// Reassembled packet backed by the fragment ownership chain
     Reassembled(PacketPayload),
     /// Fragment received, reassembly in progress
     FragmentPending,
     /// Unknown protocol (RFC 792 Protocol Unreachable).
-    UnknownProtocol(u8, Ipv4Address, Ipv4Address, PacketPayload),
+    UnknownProtocol(u8, Ipv4Address, PacketPayload),
     /// Dropped
     Dropped,
     /// Error

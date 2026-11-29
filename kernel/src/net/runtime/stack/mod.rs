@@ -368,12 +368,12 @@ impl InterfaceStackState {
         self.ethernet.process_packet(packet)
     }
 
-    pub(crate) fn process_ipv4_owned_packet(
+    pub(crate) fn process_ipv4_ingress(
         &mut self,
-        packet: kernel_api::resource::net::PacketRef,
+        packet: crate::net::l3::ipv4::Ipv4IngressPacket,
         current_time: u64,
     ) -> Ipv4ProcessResult {
-        self.ipv4.process_owned_packet(packet, current_time)
+        self.ipv4.process_ingress(packet, current_time)
     }
 
     /// Run this interface's IPv4 and IPv6 reassembly timers.

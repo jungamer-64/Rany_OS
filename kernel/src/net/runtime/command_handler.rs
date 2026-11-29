@@ -9,8 +9,6 @@
 
 use alloc::vec::Vec;
 
-use crate::net::datapath::mempool::PacketRef;
-use crate::net::l2::ethernet::MacAddress;
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId};
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::RuntimeCommand;
@@ -283,10 +281,16 @@ impl RuntimeCommandHandler {
             RuntimeCommand::Ingress(crate::net::runtime::command::IngressCommand::Packet {
                 if_id,
                 packet,
-            }) => self.handle_ingress_packet_with_stack(runtime, if_id, packet, stack),
+            }) => {
+                self.receive_frame(runtime, if_id, packet, stack);
+                EventHandleResult::Success
+            }
             RuntimeCommand::Ingress(
-                crate::net::runtime::command::IngressCommand::Reassembled { if_id, payload },
-            ) => self.handle_reassembled_packet_with_stack(runtime, if_id, payload, stack),
+                crate::net::runtime::command::IngressCommand::ReassembledIpv6 { if_id, payload },
+            ) => {
+                self.receive_reassembled_ipv6(runtime, if_id, payload, stack);
+                EventHandleResult::Success
+            }
             RuntimeCommand::Transport(
                 crate::net::runtime::command::TransportCommand::TcpDataReady { socket_id },
             ) => self.handle_tcp_data_ready_with_stack(runtime, socket_id, stack),
@@ -464,7 +468,7 @@ impl RuntimeCommandHandler {
     }
 
     // IPv6パケットの処理は handle_event_with_stack 内で
-    // stack.process_ipv6_data() 経由で処理されるため、
+    // stack.process_ipv6_ingress() 経由で処理されるため、
     // 個別のメソッドは不要。
     //
     // ARP/ICMPパケットの処理も同様にNetworkStack側で処理される。

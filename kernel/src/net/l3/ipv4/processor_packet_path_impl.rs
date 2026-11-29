@@ -8,57 +8,15 @@ use crate::net::payload::GeneratedPacketWriter;
 use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};
 
 impl Ipv4Processor {
-    pub(crate) fn process_fragment_owned_packet(
+    pub(super) fn process_fragment(
         &mut self,
         packet_ref: PacketRef,
+        header: Ipv4Header,
         current_time: u64,
     ) -> Ipv4ProcessResult {
-        let (total_len, header_len, header_copy, header, protocol) = {
-            let data = packet_ref.data();
-            let packet = match Ipv4Packet::parse(data) {
-                Some(packet) => packet,
-                None => {
-                    self.stats.rx_errors += 1;
-                    return Ipv4ProcessResult::Error;
-                }
-            };
-            let total_len = packet.header().total_length() as usize;
-            let header_len = packet.header().header_len();
-            let header_bytes = &data[..header_len];
-
-            if !packet.verify_checksum() {
-                self.stats.checksum_errors += 1;
-                return Ipv4ProcessResult::Error;
-            }
-
-            let dst = packet.destination();
-            if !self.is_for_us(&dst) {
-                self.stats.rx_dropped += 1;
-                return Ipv4ProcessResult::Dropped;
-            }
-
-            self.stats.rx_packets += 1;
-
-            let src = packet.source();
-            if self.should_drop_src_dst_pair(src, dst) || self.should_drop_martian_source(src) {
-                return Ipv4ProcessResult::Dropped;
-            }
-
-            if self.should_drop_forbidden_options(header_bytes, header_len) {
-                return Ipv4ProcessResult::Dropped;
-            }
-
-            let mut header_copy = [0u8; 60];
-            header_copy[..header_len].copy_from_slice(header_bytes);
-
-            (
-                total_len,
-                header_len,
-                header_copy,
-                *packet.header(),
-                packet.protocol(),
-            )
-        };
+        let total_len = usize::from(header.total_length());
+        let header_len = header.header_len();
+        let protocol = header.protocol();
         let Ok(original) = PacketPayload::try_single(packet_ref) else {
             self.stats.rx_errors += 1;
             return Ipv4ProcessResult::Error;
@@ -91,8 +49,14 @@ impl Ipv4Processor {
             self.stats.rx_errors += 1;
             return Ipv4ProcessResult::Error;
         };
+        let Some(header_bytes) = crate::net::payload::PayloadSpanRef::from_payload(&original)
+            .read_fixed_bytes::<60>(header_len)
+        else {
+            self.stats.rx_errors += 1;
+            return Ipv4ProcessResult::Error;
+        };
         if header_writer
-            .write_generated_bytes(&header_copy[..header_len])
+            .write_generated_bytes(header_bytes.as_slice())
             .is_none()
         {
             self.stats.rx_errors += 1;

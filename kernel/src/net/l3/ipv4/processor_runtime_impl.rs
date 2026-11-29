@@ -4,111 +4,98 @@
 
 use super::*;
 use crate::net::datapath::mempool::PacketRef;
-use crate::net::payload::OwnedPayloadBounds;
+use crate::net::l3::delivery::IpDelivery;
 use kernel_api::resource::net::PacketPayload;
 
-struct Ipv4NonFragmentIngress {
-    src: Ipv4Address,
-    dst: Ipv4Address,
-    protocol: IpProtocol,
-    ttl: u8,
-    payload_offset: usize,
-    payload_len: usize,
+pub(crate) struct Ipv4IngressPacket {
+    packet: PacketRef,
+    header: Ipv4Header,
+}
+
+impl Ipv4IngressPacket {
+    pub(crate) fn parse(packet: PacketRef) -> Option<Self> {
+        let header = *Ipv4Packet::parse(packet.data())?.header();
+        Some(Self { packet, header })
+    }
+
+    pub(crate) fn header(&self) -> &Ipv4Header {
+        &self.header
+    }
+
+    pub(crate) fn is_fragment(&self) -> bool {
+        self.header.more_fragments() || self.header.fragment_offset() != 0
+    }
+
+    pub(crate) fn transport_bytes(&self) -> &[u8] {
+        &self.packet.data()[self.header.header_len()..usize::from(self.header.total_length())]
+    }
+
+    pub(crate) fn into_packet(self) -> PacketRef {
+        self.packet
+    }
 }
 
 impl Ipv4Processor {
-    pub fn process_owned_packet(
+    pub(crate) fn process_ingress(
         &mut self,
-        packet_ref: PacketRef,
+        ingress: Ipv4IngressPacket,
         current_time: u64,
     ) -> Ipv4ProcessResult {
-        let current_time = Self::normalize_time(current_time);
+        let header = ingress.header;
+        let header_len = header.header_len();
+        let header_bytes = &ingress.packet.data()[..header_len];
 
-        let ingress = {
-            let data = packet_ref.data();
-            let packet = match Ipv4Packet::parse(data) {
-                Some(p) => p,
-                None => {
-                    self.stats.rx_errors += 1;
-                    return Ipv4ProcessResult::Error;
-                }
-            };
-
-            // Verify checksum
-            if !packet.verify_checksum() {
-                self.stats.checksum_errors += 1;
-                return Ipv4ProcessResult::Error;
-            }
-
-            // Check destination
-            let dst = packet.destination();
-            if !self.is_for_us(&dst) {
-                self.stats.rx_dropped += 1;
-                return Ipv4ProcessResult::Dropped;
-            }
-
-            self.stats.rx_packets += 1;
-
-            let src = packet.source();
-
-            if self.should_drop_src_dst_pair(src, dst) {
-                return Ipv4ProcessResult::Dropped;
-            }
-
-            if self.should_drop_martian_source(src) {
-                return Ipv4ProcessResult::Dropped;
-            }
-
-            let header_len = packet.header().header_len();
-            if self.should_drop_forbidden_options(data, header_len) {
-                return Ipv4ProcessResult::Dropped;
-            }
-
-            if packet.header().more_fragments() || packet.header().fragment_offset() != 0 {
-                return self.process_fragment_owned_packet(packet_ref, current_time);
-            }
-
-            Ipv4NonFragmentIngress {
-                src,
-                dst,
-                protocol: packet.protocol(),
-                ttl: packet.ttl(),
-                payload_offset: header_len,
-                payload_len: packet.payload().len(),
-            }
-        };
-
-        let Ok(original) = PacketPayload::try_single(packet_ref) else {
-            self.stats.rx_errors += 1;
+        if !Ipv4Header::header_checksum_is_valid(header_bytes) {
+            self.stats.checksum_errors += 1;
             return Ipv4ProcessResult::Error;
-        };
-        let Some(bounds) =
-            OwnedPayloadBounds::checked(&original, ingress.payload_offset, ingress.payload_len)
-        else {
-            self.stats.rx_errors += 1;
-            return Ipv4ProcessResult::Error;
-        };
-        let Some(packet) = bounds.take_from(original) else {
-            self.stats.rx_errors += 1;
-            return Ipv4ProcessResult::Error;
-        };
-
-        match ingress.protocol {
-            IpProtocol::Icmp => {
-                Ipv4ProcessResult::Icmp(packet, ingress.src, ingress.dst, ingress.ttl)
-            }
-            IpProtocol::Igmp => Ipv4ProcessResult::Igmp(packet, ingress.src, ingress.ttl),
-            IpProtocol::Tcp => Ipv4ProcessResult::Tcp(packet, ingress.src, ingress.dst),
-            IpProtocol::Udp => {
-                Ipv4ProcessResult::Udp(packet, ingress.src, ingress.dst, ingress.ttl)
-            }
-            p => Ipv4ProcessResult::UnknownProtocol(
-                p.into(),
-                ingress.src,
-                ingress.dst,
-                packet.into_original_payload(),
-            ),
         }
+
+        let dst = header.destination();
+        if !self.is_for_us(&dst) {
+            self.stats.rx_dropped += 1;
+            return Ipv4ProcessResult::Dropped;
+        }
+
+        self.stats.rx_packets += 1;
+        let src = header.source();
+        if self.should_drop_src_dst_pair(src, dst)
+            || self.should_drop_martian_source(src)
+            || self.should_drop_forbidden_options(header_bytes, header_len)
+        {
+            return Ipv4ProcessResult::Dropped;
+        }
+
+        if ingress.is_fragment() {
+            return self.process_fragment(
+                ingress.packet,
+                header,
+                Self::normalize_time(current_time),
+            );
+        }
+
+        let Ok(original) = PacketPayload::try_single(ingress.packet) else {
+            self.stats.rx_errors += 1;
+            return Ipv4ProcessResult::Error;
+        };
+        let protocol = header.protocol();
+        if !matches!(
+            protocol,
+            IpProtocol::Icmp | IpProtocol::Igmp | IpProtocol::Tcp | IpProtocol::Udp
+        ) {
+            return Ipv4ProcessResult::UnknownProtocol(protocol.into(), src, original);
+        }
+        let Some(delivery) = IpDelivery::new(
+            (src, dst),
+            header.ttl(),
+            protocol,
+            original,
+            header_len,
+            usize::from(header.total_length()) - header_len,
+        ) else {
+            self.stats.rx_errors += 1;
+            return Ipv4ProcessResult::Error;
+        };
+        Ipv4ProcessResult::Deliver(delivery)
     }
 
     #[inline]

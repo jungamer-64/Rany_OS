@@ -740,28 +740,8 @@ pub enum Ipv6ReassemblyError {
 }
 
 /// Result of IPv6 packet processing
-pub enum Ipv6ProcessResult {
-    /// ICMPv6 payload with addresses and hop limit
-    Icmpv6(
-        crate::net::payload::OwnedPayloadWindow,
-        Ipv6Address,
-        Ipv6Address,
-        u8,
-    ),
-    /// TCP payload with addresses and hop limit
-    Tcp(
-        crate::net::payload::OwnedPayloadWindow,
-        Ipv6Address,
-        Ipv6Address,
-        u8,
-    ),
-    /// UDP payload with addresses and hop limit
-    Udp(
-        crate::net::payload::OwnedPayloadWindow,
-        Ipv6Address,
-        Ipv6Address,
-        u8,
-    ),
+pub(crate) enum Ipv6ProcessResult {
+    Deliver(super::delivery::IpDelivery<Ipv6Address>),
     /// Reassembled packet backed by the fragment ownership chain
     Reassembled(kernel_api::resource::net::PacketPayload),
     /// Fragment received, reassembly in progress

@@ -4,17 +4,43 @@
 
 use super::*;
 use crate::net::datapath::mempool::PacketRef;
+use crate::net::l3::delivery::IpDelivery;
 use crate::net::payload::{GeneratedPacketWriter, OwnedPayloadBounds};
 use kernel_api::resource::net::PacketPayload;
 
-struct Ipv6UpperLayerIngress {
-    src: Ipv6Address,
-    dst: Ipv6Address,
-    protocol: IpProtocol,
-    hop_limit: u8,
-    next_header_ptr: u32,
-    payload_offset: usize,
-    payload_len: usize,
+pub(crate) struct Ipv6IngressPacket {
+    packet: PacketRef,
+    header: Ipv6Header,
+    headers: Ipv6HeaderChain,
+}
+
+impl Ipv6IngressPacket {
+    pub(crate) fn parse(packet: PacketRef) -> Option<Self> {
+        let data = packet.data();
+        let header = *Ipv6Packet::parse(data)?.header();
+        let headers = Ipv6HeaderChain::parse(Ipv6PacketBytes::Contiguous(data));
+        Some(Self {
+            packet,
+            header,
+            headers,
+        })
+    }
+
+    pub(crate) fn header(&self) -> &Ipv6Header {
+        &self.header
+    }
+
+    pub(crate) fn headers(&self) -> &Ipv6HeaderChain {
+        &self.headers
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.packet.data()
+    }
+
+    pub(crate) fn into_packet(self) -> PacketRef {
+        self.packet
+    }
 }
 
 fn generated_ipv6_header_payload(header: &[u8]) -> Option<PacketPayload> {
@@ -46,27 +72,22 @@ impl Ipv6Processor {
         self.config = config;
     }
 
-    /// Process an incoming IPv6 packet by consuming the packet owner.
-    pub fn process_owned_packet(
+    pub(crate) fn process_ingress(
         &mut self,
-        packet_ref: PacketRef,
-        headers: Ipv6HeaderChain,
+        ingress: Ipv6IngressPacket,
         current_time: u64,
     ) -> Ipv6ProcessResult {
-        let ingress = {
-            let data = packet_ref.data();
-            // Parse the packet
-            let packet = match Ipv6Packet::parse(data) {
-                Some(p) => p,
-                None => {
-                    self.stats.record_header_error();
-                    return Ipv6ProcessResult::Error;
-                }
-            };
+        let Ipv6IngressPacket {
+            packet: packet_ref,
+            header: packet,
+            headers,
+        } = ingress;
+        let src = packet.source();
+        let dst = packet.destination();
+        let hop_limit = packet.hop_limit();
 
+        let (protocol, offset, len, next_header_pointer) = {
             self.stats.record_rx();
-
-            let src = packet.source();
 
             // SECURITY: Martian packet を破棄する。
             // 1. Source IP cannot be multicast (RFC 4291 Section 2.7)
@@ -84,8 +105,6 @@ impl Ipv6Processor {
                 return Ipv6ProcessResult::Dropped;
             }
 
-            let dst = packet.destination();
-
             // Check if the packet is for us
             if !self.is_for_us(&dst) {
                 self.stats.record_dropped();
@@ -93,7 +112,7 @@ impl Ipv6Processor {
             }
 
             // Check hop limit
-            if packet.hop_limit() == 0 {
+            if hop_limit == 0 {
                 self.stats.record_hop_limit_exceeded();
                 let Ok(payload) = PacketPayload::try_single(packet_ref) else {
                     self.stats.record_header_error();
@@ -108,15 +127,7 @@ impl Ipv6Processor {
                     offset,
                     len,
                     next_header_pointer,
-                } => Ipv6UpperLayerIngress {
-                    src,
-                    dst,
-                    protocol,
-                    hop_limit: packet.hop_limit(),
-                    next_header_ptr: next_header_pointer,
-                    payload_offset: offset,
-                    payload_len: len,
-                },
+                } => (protocol, offset, len, next_header_pointer),
                 Ipv6HeaderChain::Fragment {
                     header,
                     header_offset,
@@ -157,38 +168,25 @@ impl Ipv6Processor {
             self.stats.record_header_error();
             return Ipv6ProcessResult::Error;
         };
-        let Some(bounds) =
-            OwnedPayloadBounds::checked(&original, ingress.payload_offset, ingress.payload_len)
+        if !matches!(
+            protocol,
+            IpProtocol::Icmpv6 | IpProtocol::Tcp | IpProtocol::Udp
+        ) {
+            return Ipv6ProcessResult::UnknownNextHeader(
+                protocol.into(),
+                next_header_pointer,
+                src,
+                dst,
+                original,
+            );
+        }
+        let Some(delivery) =
+            IpDelivery::new((src, dst), hop_limit, protocol, original, offset, len)
         else {
             self.stats.record_header_error();
             return Ipv6ProcessResult::Error;
         };
-        let Some(packet) = bounds.take_from(original) else {
-            self.stats.record_header_error();
-            return Ipv6ProcessResult::Error;
-        };
-
-        match ingress.protocol {
-            IpProtocol::Icmpv6 => {
-                Ipv6ProcessResult::Icmpv6(packet, ingress.src, ingress.dst, ingress.hop_limit)
-            }
-            IpProtocol::Tcp => {
-                Ipv6ProcessResult::Tcp(packet, ingress.src, ingress.dst, ingress.hop_limit)
-            }
-            IpProtocol::Udp => {
-                Ipv6ProcessResult::Udp(packet, ingress.src, ingress.dst, ingress.hop_limit)
-            }
-            p => {
-                // RFC 4443 Section 3.4: Parameter Problem Code 1 for unrecognized Next Header.
-                Ipv6ProcessResult::UnknownNextHeader(
-                    p.into(),
-                    ingress.next_header_ptr,
-                    ingress.src,
-                    ingress.dst,
-                    packet.into_original_payload(),
-                )
-            }
-        }
+        Ipv6ProcessResult::Deliver(delivery)
     }
 
     fn process_fragment_owned_packet(

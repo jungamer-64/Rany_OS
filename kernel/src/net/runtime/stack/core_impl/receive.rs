@@ -5,12 +5,11 @@
 // =============================================================================
 // Receive Path — IPv4/IPv6 incoming packet processing
 //
-// Split from core_impl/mod.rs for clarity. Contains all methods that process
-// incoming packets: process_ipv4, process_ipv6_data, process_icmpv6_data,
-// process_ndp_message, process_igmp_payload, etc.
 // =============================================================================
 
 use super::*;
+use crate::net::l3::delivery::IpDelivery;
+use crate::net::l3::ipv6::Ipv6IngressPacket;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::transport::tcp_table_in;
 
@@ -139,68 +138,126 @@ impl NetworkStack {
         }
     }
 
-    /// Process IPv6 packet data
-    pub fn process_ipv6_data(
+    pub(crate) fn deliver_ipv4(
         &mut self,
-        runtime: NetRuntimeHandle,
-        if_id: super::NetIfId,
+        if_id: NetIfId,
+        delivery: IpDelivery<Ipv4Address>,
+        now: u64,
+    ) {
+        let IpDelivery {
+            source,
+            destination,
+            hop_limit,
+            protocol,
+            transport,
+        } = delivery;
+        match protocol {
+            IpProtocol::Udp => {
+                self.process_udp_payload(if_id, transport, source, destination, hop_limit, now);
+            }
+            IpProtocol::Tcp => {
+                if let Ok(payload) = transport.into_payload() {
+                    crate::net::l4::tcp::tcp_rx::process_tcp_segment_payload_on(
+                        self.runtime,
+                        if_id,
+                        source.octets(),
+                        destination.octets(),
+                        payload,
+                    );
+                }
+            }
+            IpProtocol::Icmp => {
+                if let Ok(payload) = transport.into_payload() {
+                    self.process_icmp_payload(
+                        self.runtime,
+                        if_id,
+                        payload,
+                        source,
+                        destination,
+                        hop_limit,
+                        now,
+                    );
+                }
+            }
+            IpProtocol::Igmp => {
+                if let Ok(payload) = transport.into_payload() {
+                    self.process_igmp_payload(if_id, &payload, source, hop_limit);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn deliver_ipv6(
+        &mut self,
+        if_id: NetIfId,
+        delivery: IpDelivery<Ipv6Address>,
+        source_mac: MacAddress,
+        now: u64,
+    ) {
+        let IpDelivery {
+            source,
+            destination,
+            hop_limit,
+            protocol,
+            transport,
+        } = delivery;
+        match protocol {
+            IpProtocol::Udp => {
+                self.process_udp_payload_v6(if_id, transport, source, destination, hop_limit);
+            }
+            IpProtocol::Tcp => match transport.into_payload() {
+                Ok(payload) => crate::net::l4::tcp::tcp_rx::process_tcp_segment_v6_payload_on(
+                    self.runtime,
+                    if_id,
+                    source,
+                    destination,
+                    payload,
+                ),
+                Err(_) => self.record_rx_error_on(if_id),
+            },
+            IpProtocol::Icmpv6 => match transport.into_payload() {
+                Ok(payload) => self.process_icmpv6_data(
+                    self.runtime,
+                    if_id,
+                    payload,
+                    source,
+                    destination,
+                    source_mac,
+                    hop_limit,
+                    now,
+                ),
+                Err(_) => self.record_rx_error_on(if_id),
+            },
+            _ => {}
+        }
+    }
+
+    pub(crate) fn process_ipv6_ingress(
+        &mut self,
+        ingress_if_id: NetIfId,
         current_time: u64,
         src_mac: MacAddress,
-        packet_ref: PacketRef,
-        headers: crate::net::l3::ipv6::Ipv6HeaderChain,
+        packet: Ipv6IngressPacket,
     ) {
-        let ingress_if_id = if_id;
-        let result = {
-            if let Some(state) = self.interfaces.get_mut(&ingress_if_id) {
-                if let Some(ref mut ipv6) = state.ipv6 {
-                    ipv6.process_owned_packet(packet_ref, headers, current_time)
-                } else {
-                    return;
-                }
-            } else {
-                return;
-            }
+        let Some(ipv6) = self
+            .interfaces
+            .get_mut(&ingress_if_id)
+            .and_then(|state| state.ipv6.as_mut())
+        else {
+            return;
         };
 
-        match result {
-            Ipv6ProcessResult::Icmpv6(packet, src, dst, hop_limit) => {
-                let Ok(icmpv6_payload) = packet.into_payload() else {
-                    self.record_rx_error_on(ingress_if_id);
-                    return;
-                };
-                self.process_icmpv6_data(
-                    runtime,
-                    ingress_if_id,
-                    icmpv6_payload,
-                    src,
-                    dst,
-                    src_mac,
-                    hop_limit,
-                    current_time,
-                );
-            }
-            Ipv6ProcessResult::Tcp(packet, src, dst, _hop_limit) => {
-                let Ok(tcp_segment_payload) = packet.into_payload() else {
-                    self.record_rx_error_on(ingress_if_id);
-                    return;
-                };
-                crate::net::l4::tcp::tcp_rx::process_tcp_segment_v6_payload_on(
-                    runtime,
-                    ingress_if_id,
-                    src,
-                    dst,
-                    tcp_segment_payload,
-                );
-            }
-            Ipv6ProcessResult::Udp(packet, src, dst, hop_limit) => {
-                self.process_udp_payload_v6(ingress_if_id, packet, src, dst, hop_limit);
+        match ipv6.process_ingress(packet, current_time) {
+            Ipv6ProcessResult::Deliver(delivery) => {
+                self.deliver_ipv6(ingress_if_id, delivery, src_mac, current_time);
             }
             Ipv6ProcessResult::Reassembled(payload) => {
                 // Reassembled IPv6 payload is offloaded to endpoint async path.
                 let _ = crate::net::runtime::command::try_enqueue_command_in(
                     self.runtime,
                     crate::net::runtime::command::RuntimeCommand::Ingress(
-                        crate::net::runtime::command::IngressCommand::Reassembled {
+                        crate::net::runtime::command::IngressCommand::ReassembledIpv6 {
                             if_id: ingress_if_id,
                             payload,
                         },
@@ -735,6 +792,8 @@ fn matches_ipv6_pmtu_quote(
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 mod tests {
     use super::*;
+    use crate::net::l3::delivery::IpDelivery;
+    use crate::net::l3::ipv6::Ipv6IngressPacket;
     use crate::net::l4::test_support::packet_fixture_with_data;
     use crate::net::l4::udp::UdpEndpoint;
     use crate::net::types::InterfaceScope;

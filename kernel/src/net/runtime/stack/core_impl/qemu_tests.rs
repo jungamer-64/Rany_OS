@@ -221,9 +221,9 @@ fn ipv4_pmtu_remains_available_with_echo_disabled() {
     crate::net::runtime::manager::init_network_manager_in(runtime);
     let mut config = NetworkConfig::default();
     config.icmp_echo_enabled = false;
-    let local = Ipv4Address::new([192, 0, 2, 2]);
+    let local = Ipv4Address::new([10, 12, 0, 2]);
     let remote = Ipv4Address::new([198, 51, 100, 2]);
-    let router = Ipv4Address::new([192, 0, 2, 1]);
+    let router = Ipv4Address::new([10, 12, 0, 1]);
     config.ipv4.address = local;
     let if_id = register_operational_interface(
         runtime,
@@ -606,7 +606,7 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
     let handler = crate::net::runtime::command_handler::RuntimeCommandHandler::new();
     let _ = handler.handle_event_with_stack_in(
         runtime,
-        RuntimeCommand::Ingress(IngressCommand::Reassembled { if_id, payload }),
+        RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 { if_id, payload }),
         &mut stack,
     );
     let (received_if, _, _, payload) = socket.try_recv_udp_payload().expect("allowed UDP delivery");
@@ -617,7 +617,112 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
     );
 }
 
+fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
+    use crate::net::l4::socket::{Socket, bind_udp_dual_stack_in};
+    use crate::net::runtime::command::{IngressCommand, RuntimeCommand};
+    use crate::net::runtime::command_handler::RuntimeCommandHandler;
+    use crate::net::runtime::manager::{self, PrimaryPreference};
+    use crate::net::types::InterfaceScope;
+
+    let runtime = crate::net::runtime::create_runtime().expect("network runtime");
+    manager::init_network_manager_in(runtime);
+    let mut config = NetworkConfig::default();
+    config.ipv4.address = Ipv4Address::new([10, 12, 0, 1]);
+    config.ipv4.subnet_mask = Ipv4Address::new([255, 255, 255, 0]);
+    let if_id =
+        register_operational_interface(runtime, "ipv4-ingress", PrimaryPreference::Auto, config);
+    let mut stack = NetworkStack::new_in(runtime);
+    let endpoint = Socket::new_udp_in(runtime);
+    let port = 30_002u16;
+    bind_udp_dual_stack_in(
+        runtime,
+        port,
+        InterfaceScope::Pinned(if_id),
+        endpoint.socket_id(),
+    )
+    .expect("bind UDP endpoint");
+
+    let handler = RuntimeCommandHandler::new();
+    let mut ingress = |offset: u16, more: bool, datagram: &[u8], data_offset: usize| {
+        const ETHERNET: usize = 14;
+        const IPV4: usize = 20;
+        let length = ETHERNET + IPV4 + datagram.len();
+        let mut frame = crate::net::payload::alloc_packet_with_headroom_in(runtime, length, 0)
+            .expect("frame buffer");
+        set_packet_visible_len(&mut frame, length).expect("frame length");
+        let bytes = frame.data_mut();
+        bytes[..6].copy_from_slice(config.mac.as_bytes());
+        bytes[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 2]);
+        bytes[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let packet = &mut bytes[ETHERNET..];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&((IPV4 + datagram.len()) as u16).to_be_bytes());
+        packet[4..6].copy_from_slice(&1u16.to_be_bytes());
+        packet[6..8].copy_from_slice(&(offset | if more { 0x2000 } else { 0 }).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = IpProtocol::Udp.into();
+        packet[12..16].copy_from_slice(&[10, 12, 0, 2]);
+        packet[16..20].copy_from_slice(config.ipv4.address.as_bytes());
+        let checksum = crate::net::l3::ipv4::Ipv4Header::compute_checksum_static(&packet[..IPV4]);
+        packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+        packet[IPV4..].copy_from_slice(datagram);
+        let backing = packet.as_ptr().wrapping_add(IPV4 + data_offset);
+        let _ = handler.handle_event_with_stack_in(
+            runtime,
+            RuntimeCommand::Ingress(IngressCommand::Packet {
+                if_id,
+                packet: frame,
+            }),
+            &mut stack,
+        );
+        backing
+    };
+
+    let mut datagram = [0; 16];
+    datagram[..2].copy_from_slice(&30_001u16.to_be_bytes());
+    datagram[2..4].copy_from_slice(&port.to_be_bytes());
+    datagram[4..6].copy_from_slice(&16u16.to_be_bytes());
+    datagram[8..].copy_from_slice(b"fragment");
+    let backing = ingress(0, false, &datagram, 8);
+    let (received_if, _, _, payload) = endpoint.try_recv_udp_payload().expect("unfragmented UDP");
+    assert_eq!(received_if, if_id);
+    assert_eq!(
+        payload
+            .segments()
+            .first()
+            .expect("UDP payload")
+            .data()
+            .as_ptr(),
+        backing
+    );
+    assert_eq!(
+        PacketPayloadView::new(&payload).read_array::<8>(0),
+        Some(*b"fragment")
+    );
+    drop(payload);
+
+    let _ = ingress(0, true, &datagram[..8], 0);
+    assert!(endpoint.try_recv_udp_payload().is_err());
+    let backing = ingress(1, false, &datagram[8..], 0);
+    let (received_if, _, _, payload) = endpoint.try_recv_udp_payload().expect("reassembled UDP");
+    assert_eq!(received_if, if_id);
+    assert_eq!(
+        payload
+            .segments()
+            .first()
+            .expect("UDP payload")
+            .data()
+            .as_ptr(),
+        backing
+    );
+    assert_eq!(
+        PacketPayloadView::new(&payload).read_array::<8>(0),
+        Some(*b"fragment")
+    );
+}
+
 pub(crate) fn interface_topology() -> bool {
+    ipv4_udp_preserves_frame_backing_with_and_without_reassembly();
     production_stacks_converge_on_primary_and_remove_stopped_interfaces();
     identical_topology_snapshot_preserves_interface_protocol_state();
     timeout_retries_after_queue_loss_and_manager_contention();
