@@ -518,18 +518,19 @@ fn process_parsed_tcp_segment(
         let mut data_payload = data_payload;
         let payload_len = data_payload.as_ref().map_or(0, PacketPayload::total_len);
 
+        let Some(timestamp) = check_segment_timestamp(runtime, &tcb, header.flags, options) else {
+            SLOW_PATH_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         // The fast path admits only in-order data on ESTABLISHED that passes
         // the same timestamp admission as the slow path; every other segment
-        // goes through the full RFC 9293 pipeline in process_tcp_with_tcb.
+        // goes through the full RFC 9293 pipeline in process_admitted_segment.
         let base_flags = header.flags & !(tcp_flags::CWR | tcp_flags::ECE);
         let can_try_fast_path = tcb.state == TcpConnectionState::Established
             && header.seq_num == tcb.rcv_nxt
             && payload_len > 0
             && (base_flags == tcp_flags::ACK || base_flags == (tcp_flags::ACK | tcp_flags::PSH));
-        if can_try_fast_path
-            && let TimestampAdmission::Admit(peer_timestamp) =
-                admit_timestamp(&tcb, header.flags, options)
-        {
+        if can_try_fast_path {
             let payload = data_payload
                 .take()
                 .expect("fast path requires a non-empty TCP payload");
@@ -539,7 +540,7 @@ fn process_parsed_tcp_segment(
                 window: header.window,
                 occupies_sequence_space: true,
             };
-            match try_fast_path(runtime, &tcb, segment, peer_timestamp, payload) {
+            match try_fast_path(runtime, &tcb, segment, &timestamp, payload) {
                 Ok(()) => {
                     FAST_PATH_HITS.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -551,17 +552,7 @@ fn process_parsed_tcp_segment(
         }
 
         SLOW_PATH_HITS.fetch_add(1, Ordering::Relaxed);
-        process_tcp_with_tcb(
-            runtime,
-            tcb,
-            header.flags,
-            header.seq_num,
-            header.ack_num,
-            header.window,
-            header.urgent_ptr,
-            options,
-            data_payload,
-        );
+        process_admitted_segment(runtime, tcb, header, options, data_payload, timestamp);
         return;
     }
 
@@ -632,17 +623,18 @@ fn process_parsed_tcp_segment(
                             TcpControlBlockSnapshot::from(entry)
                         })
                 {
-                    process_tcp_with_tcb(
-                        runtime,
-                        snapshot,
-                        header.flags,
-                        header.seq_num,
-                        header.ack_num,
-                        header.window,
-                        header.urgent_ptr,
-                        options,
-                        data_payload,
-                    );
+                    if let Some(timestamp) =
+                        check_segment_timestamp(runtime, &snapshot, header.flags, options)
+                    {
+                        process_admitted_segment(
+                            runtime,
+                            snapshot,
+                            header,
+                            options,
+                            data_payload,
+                            timestamp,
+                        );
+                    }
                 }
                 return;
             }
@@ -684,7 +676,7 @@ fn try_fast_path(
     runtime: NetRuntimeHandle,
     tcb: &TcpControlBlockSnapshot,
     segment: AckSegment,
-    peer_timestamp: Option<u32>,
+    timestamp: &AcceptedTimestamp,
     data_payload: PacketPayload,
 ) -> Result<(), PacketPayload> {
     let payload_len = data_payload.total_len();
@@ -709,23 +701,10 @@ fn try_fast_path(
 
     apply_acceptable_ack(runtime, tcb, segment);
 
-    let timestamp_echo =
-        peer_timestamp.map(|peer_ts_val| (peer_ts_val, generate_tcp_timestamp_in(runtime)));
-    let should_ack_now = tcp_table_in(runtime)
-        .record_receive_progress_with_delayed_ack(
-            tcb.if_id,
-            tcb.local,
-            tcb.remote,
-            new_rcv_nxt,
-            tcp_table_in(runtime).get_current_tick(),
-            timestamp_echo,
-        )
-        .map(|pending| pending >= DELAYED_ACK_SEGMENTS)
-        .unwrap_or(true);
-
-    if should_ack_now && send_ack_for_fast_path(runtime, tcb, new_rcv_nxt) {
-        tcp_table_in(runtime).clear_delayed_ack(tcb.if_id, tcb.local, tcb.remote);
-    }
+    let timestamp_echo = timestamp
+        .0
+        .map(|peer| (peer, generate_tcp_timestamp_in(runtime)));
+    complete_receive_progress(runtime, tcb, new_rcv_nxt, timestamp_echo);
 
     Ok(())
 }
@@ -1252,6 +1231,15 @@ fn handle_data_received_with_delayed_ack(
         }
     }
 
+    complete_receive_progress(runtime, &tcb, new_rcv_nxt, None);
+}
+
+fn complete_receive_progress(
+    runtime: NetRuntimeHandle,
+    tcb: &TcpControlBlockSnapshot,
+    new_rcv_nxt: u32,
+    timestamp_echo: Option<(u32, u32)>,
+) {
     // Delayed ACK 判定 (RFC 1122 / 5681)
     // TIME_WAIT 状態では常に即座にACKを返す (RFC 793)
     let should_ack_now = if tcb.state == TcpConnectionState::TimeWait {
@@ -1270,51 +1258,64 @@ fn handle_data_received_with_delayed_ack(
                 tcb.remote,
                 new_rcv_nxt,
                 tcp_table_in(runtime).get_current_tick(),
-                None,
+                timestamp_echo,
             )
             .map(|pending| pending >= DELAYED_ACK_SEGMENTS)
             .unwrap_or(true)
     };
 
-    if should_ack_now && send_ack_for_fast_path(runtime, &tcb, new_rcv_nxt) {
+    if should_ack_now && send_ack_for_fast_path(runtime, tcb, new_rcv_nxt) {
         tcp_table_in(runtime).clear_delayed_ack(tcb.if_id, tcb.local, tcb.remote);
     }
 }
 
-/// 既存TCBに対するTCPセグメント処理
-fn process_tcp_with_tcb(
-    runtime: NetRuntimeHandle,
-    tcb: TcpControlBlockSnapshot,
-    flags: u8,
-    seq_num: u32,
-    ack_num: u32,
-    window: u16,
-    urgent_ptr: u16,
-    options: &[u8],
-    data_payload: Option<PacketPayload>,
-) {
-    let payload_len = data_payload.as_ref().map_or(0, PacketPayload::total_len);
+struct AcceptedTimestamp(Option<u32>);
 
-    // RFC 7323 Section 3.2 & Section 5.3: Timestamps and PAWS
-    let peer_timestamp = match admit_timestamp(&tcb, flags, options) {
-        TimestampAdmission::Admit(peer_timestamp) => peer_timestamp,
+fn check_segment_timestamp(
+    runtime: NetRuntimeHandle,
+    tcb: &TcpControlBlockSnapshot,
+    flags: u8,
+    options: &[u8],
+) -> Option<AcceptedTimestamp> {
+    match admit_timestamp(tcb, flags, options) {
+        TimestampAdmission::Admit(peer_timestamp) => Some(AcceptedTimestamp(peer_timestamp)),
         TimestampAdmission::PawsRejected => {
             log::warn!(
                 "[TCP] PAWS check failed (TSrecent {}) for {} - dropping segment (RFC 7323)",
                 tcb.ts_ecr,
                 tcb.remote
             );
-            send_challenge_ack(runtime, &tcb);
-            return;
+            send_challenge_ack(runtime, tcb);
+            None
         }
         TimestampAdmission::MissingTimestamp => {
             log::warn!(
                 "[TCP] Missing required Timestamp option on timestamp-enabled connection to {} - silently dropping (RFC 7323)",
                 tcb.remote
             );
-            return;
+            None
         }
-    };
+    }
+}
+
+fn process_admitted_segment(
+    runtime: NetRuntimeHandle,
+    tcb: TcpControlBlockSnapshot,
+    header: ParsedTcpHeader,
+    options: &[u8],
+    data_payload: Option<PacketPayload>,
+    timestamp: AcceptedTimestamp,
+) {
+    let ParsedTcpHeader {
+        flags,
+        seq_num,
+        ack_num,
+        window,
+        urgent_ptr,
+        ..
+    } = header;
+    let peer_timestamp = timestamp.0;
+    let payload_len = data_payload.as_ref().map_or(0, PacketPayload::total_len);
 
     // RFC 793 / 9293 Section 3.10.7.1: 受信セグメントのシーケンス番号妥当性を検証
     let mut seg_len = payload_len;
@@ -2075,14 +2076,20 @@ fn active_and_simultaneous_open_publish_the_connecting_socket() {
                 .unwrap()
         };
         if simultaneous {
-            process_tcp_with_tcb(
+            process_parsed_tcp_segment(
                 runtime,
-                snapshot(),
-                tcp_flags::SYN,
-                2000,
-                0,
-                512,
-                0,
+                local,
+                remote,
+                if_id,
+                ParsedTcpHeader {
+                    src_port: remote.port(),
+                    dst_port: local.port(),
+                    flags: tcp_flags::SYN,
+                    seq_num: 2000,
+                    ack_num: 0,
+                    window: 512,
+                    urgent_ptr: 0,
+                },
                 &[],
                 None,
             );
@@ -2091,14 +2098,20 @@ fn active_and_simultaneous_open_publish_the_connecting_socket() {
                 Some(SynReceivedOrigin::Simultaneous)
             );
         }
-        process_tcp_with_tcb(
+        process_parsed_tcp_segment(
             runtime,
-            snapshot(),
-            tcp_flags::SYN | tcp_flags::ACK,
-            2000,
-            1001,
-            512,
-            0,
+            local,
+            remote,
+            if_id,
+            ParsedTcpHeader {
+                src_port: remote.port(),
+                dst_port: local.port(),
+                flags: tcp_flags::SYN | tcp_flags::ACK,
+                seq_num: 2000,
+                ack_num: 1001,
+                window: 512,
+                urgent_ptr: 0,
+            },
             &[],
             None,
         );
@@ -2135,14 +2148,20 @@ fn passive_open_reset_releases_only_the_handshake() {
             TcpControlBlockSnapshot::from(entry)
         })
     };
-    process_tcp_with_tcb(
+    process_parsed_tcp_segment(
         runtime,
-        read().unwrap(),
-        tcp_flags::RST,
-        2001,
-        0,
-        0,
-        0,
+        local,
+        remote,
+        if_id,
+        ParsedTcpHeader {
+            src_port: remote.port(),
+            dst_port: local.port(),
+            flags: tcp_flags::RST,
+            seq_num: 2001,
+            ack_num: 0,
+            window: 0,
+            urgent_ptr: 0,
+        },
         &[],
         None,
     );
