@@ -562,63 +562,6 @@ impl NetPortTx {
         Ok(())
     }
 
-    /// Move the oldest lease queued on `queue` to `Submitting`, handing its
-    /// regions to `scratch` for the descriptor visit. `scratch` must be empty.
-    pub(crate) fn begin_submission(
-        &self,
-        queue: usize,
-        scratch: &mut Vec<PacketDmaRegion>,
-    ) -> Option<(TxLeaseId, NetTxMeta)> {
-        let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
-        let index = slab.queued.get_mut(queue)?.pop_front()?;
-        let lease_id = slab.lease_id(index);
-        let slot = &mut slab.slots[index as usize];
-        core::mem::swap(scratch, &mut slot.regions);
-        slot.state = TxSlotState::Submitting { completed: None };
-        Some((lease_id, slot.meta))
-    }
-
-    /// Apply the driver's answer to a submission begun by `begin_submission`.
-    /// Acceptance keeps the regions until completion; rejection releases them.
-    pub(crate) fn finish_submission(
-        &self,
-        lease_id: TxLeaseId,
-        accepted: bool,
-        scratch: &mut Vec<PacketDmaRegion>,
-    ) {
-        let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(index) = slab.slot_index(lease_id) else {
-            scratch.clear();
-            return;
-        };
-        let TxSlotState::Submitting { completed } = slab.slots[index as usize].state else {
-            scratch.clear();
-            return;
-        };
-        match (accepted, completed) {
-            (true, None) => {
-                let slot = &mut slab.slots[index as usize];
-                core::mem::swap(scratch, &mut slot.regions);
-                slot.state = TxSlotState::DeviceOwned;
-            }
-            (true, Some(outcome)) => {
-                self.counters.record_outcome(outcome);
-                if let Some(completion) = slab.slots[index as usize].completion.take() {
-                    completion.finish(outcome, crate::task::current_tick());
-                }
-                scratch.clear();
-                slab.free_slot(index);
-            }
-            (false, _) => {
-                self.counters
-                    .driver_rejected
-                    .fetch_add(1, Ordering::Relaxed);
-                scratch.clear();
-                slab.free_slot(index);
-            }
-        }
-    }
-
     /// Record the driver's exactly-once completion of an accepted lease.
     ///
     /// # Errors
