@@ -5,7 +5,7 @@
 mod packet;
 pub use packet::{
     PacketAcquireError, PacketBackingLease, PacketBufferMemory, PacketDmaRegion, PacketFront,
-    PacketPayloadFront, PacketRef,
+    PacketPayloadFront, PacketRef, ReceiveRetentionBudget,
 };
 
 use crate::service::kernel;

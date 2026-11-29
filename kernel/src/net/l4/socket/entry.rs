@@ -73,28 +73,23 @@ impl Socket {
             return (0, Some(payload));
         }
 
-        let queued = payload;
-        let remainder = None;
-
-        let pushed = queued.total_len();
-        if pushed > 0 {
-            let Some(retention) = super::retention_budget_in(self.runtime).try_charge(&queued)
-            else {
-                return (0, Some(queued));
-            };
-            let Some(tcp) = inner.tcp_mut() else {
-                return (0, Some(queued));
-            };
-            tcp.recv_payload_bytes = tcp.recv_payload_bytes.saturating_add(pushed);
-            tcp.recv_payload_queue
-                .push_back(QueuedPayload::received(queued, retention));
-            // LOOP_PROOF: mode=condition; reason=Each iteration removes one empty front segment from the exclusively borrowed receive deque until a nonempty segment or end.;
-            while matches!(tcp.recv_payload_queue.front(), Some(segment) if segment.is_empty()) {
-                tcp.recv_payload_queue.pop_front();
-            }
+        let Some(tcp) = inner.tcp_mut() else {
+            return (0, Some(payload));
+        };
+        if tcp.recv_payload_queue.try_reserve(1).is_err()
+            || !self
+                .runtime
+                .context()
+                .sockets
+                .retention()
+                .try_charge(&payload)
+        {
+            return (0, Some(payload));
         }
-
-        (pushed, remainder)
+        tcp.recv_payload_bytes += payload_len;
+        tcp.recv_payload_queue
+            .push_back(QueuedPayload::new(payload));
+        (payload_len, None)
     }
 
     pub fn new_tcp_in(runtime: NetRuntimeHandle, state: TcpSocketState) -> Self {
@@ -228,26 +223,7 @@ impl Socket {
 
     #[cfg(feature = "qemu-test-export")]
     pub fn push_payload(&self, payload: PacketPayload) -> usize {
-        let Some(retention) = super::retention_budget_in(self.runtime).try_charge(&payload) else {
-            return 0;
-        };
-        let Some(pushed) = self.with_inner_mut(|inner| {
-            let pushed = inner.push_recv_payload(payload, retention);
-            if pushed > 0
-                && let Some(tcp) = inner.tcp_mut()
-            {
-                tcp.stats.record_rx_segment(pushed);
-            }
-            if pushed > 0 {
-                Self::notify_tcb_data_received(self.runtime, self.socket_id, pushed);
-                inner.recv_waker.wake();
-            }
-            pushed
-        }) else {
-            return 0;
-        };
-
-        pushed
+        self.try_push_payload(payload).unwrap_or(0)
     }
 
     pub fn try_push_payload(&self, payload: PacketPayload) -> Result<usize, PacketPayload> {
@@ -280,11 +256,7 @@ impl Socket {
         ttl: u8,
         payload: PacketPayload,
     ) -> Result<(), (EndpointError, PacketPayload)> {
-        let Some(retention) = super::retention_budget_in(self.runtime).try_charge(&payload) else {
-            return Err((EndpointError::BufferFull, payload));
-        };
         let mut owner = Some(payload);
-        let mut charge = Some(retention);
         let result = self
             .with_inner_mut(|inner| {
                 if !inner.is_udp_bound() {
@@ -293,15 +265,27 @@ impl Socket {
                 let Some(udp) = inner.udp_mut() else {
                     return Err(EndpointError::InvalidArgument);
                 };
+                let payload = owner
+                    .as_ref()
+                    .expect("UDP delivery retains its owner before admission");
+                udp.pending_packets
+                    .try_reserve(1)
+                    .map_err(|_| EndpointError::ResourceExhausted)?;
+                if !self
+                    .runtime
+                    .context()
+                    .sockets
+                    .retention()
+                    .try_charge(payload)
+                {
+                    return Err(EndpointError::BufferFull);
+                }
                 udp.ttl = ttl;
                 udp.pending_packets.push_back(ReceivedDatagram {
                     if_id,
                     source: addr,
                     ttl,
                     payload: owner.take().expect("accepted UDP payload owner is present"),
-                    _retention: charge
-                        .take()
-                        .expect("accepted UDP payload charge is present"),
                 });
                 inner.recv_waker.wake();
                 Ok(())
@@ -321,7 +305,7 @@ impl Socket {
                 return Err(EndpointError::NotConnected);
             }
 
-            if let Some((if_id, payload, _retention)) = inner
+            if let Some((if_id, payload)) = inner
                 .raw_mut()
                 .and_then(|raw| raw.pending_payloads.pop_front())
             {
@@ -334,9 +318,6 @@ impl Socket {
     }
 
     pub fn deliver_raw_payload(&self, if_id: NetIfId, payload: PacketPayload) -> SocketResult<()> {
-        let retention = super::retention_budget_in(self.runtime)
-            .try_charge(&payload)
-            .ok_or(EndpointError::BufferFull)?;
         self.with_inner_mut(|inner| {
             if !inner.is_raw_open() {
                 return Err(EndpointError::NotConnected);
@@ -344,7 +325,19 @@ impl Socket {
             let Some(raw) = inner.raw_mut() else {
                 return Err(EndpointError::InvalidArgument);
             };
-            raw.pending_payloads.push_back((if_id, payload, retention));
+            raw.pending_payloads
+                .try_reserve(1)
+                .map_err(|_| EndpointError::ResourceExhausted)?;
+            if !self
+                .runtime
+                .context()
+                .sockets
+                .retention()
+                .try_charge(&payload)
+            {
+                return Err(EndpointError::BufferFull);
+            }
+            raw.pending_payloads.push_back((if_id, payload));
             inner.recv_waker.wake();
             Ok(())
         })
@@ -393,5 +386,34 @@ impl Socket {
         )
         .map_err(|_| EndpointError::BufferFull)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::l4::socket::RX_SOCKET_RETENTION_LIMIT;
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::runtime::context::tests::runtime_fixture;
+
+    #[test]
+    fn dequeued_frames_count_until_the_application_returns_them() {
+        let runtime = runtime_fixture();
+        let first = Socket::new_raw_in(runtime);
+        let second = Socket::new_raw_in(runtime);
+        let scope = NetIfId(1);
+        let payload = || PacketPayload::try_single(packet_fixture_with_data(b"frame")).unwrap();
+        let mut held = alloc::vec::Vec::new();
+        for _ in 0..RX_SOCKET_RETENTION_LIMIT {
+            first.deliver_raw_payload(scope, payload()).unwrap();
+            held.push(first.try_recv_raw_payload().unwrap().0);
+        }
+        assert_eq!(
+            second.deliver_raw_payload(scope, payload()),
+            Err(EndpointError::BufferFull)
+        );
+        drop(held.pop());
+        second.deliver_raw_payload(scope, payload()).unwrap();
+        assert_eq!(second.try_recv_raw_payload().unwrap().0.total_len(), 5);
     }
 }

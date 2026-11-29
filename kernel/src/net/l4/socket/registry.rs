@@ -6,6 +6,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Poll, Waker};
+use kernel_api::resource::net::ReceiveRetentionBudget;
 
 use crate::net::l4::socket::Socket;
 use crate::net::l4::socket::state::{SocketState, TcpSocketState};
@@ -487,11 +488,11 @@ pub(crate) struct SocketRegistry {
     udp_ports: PoisonRwLock<UdpBindings>,
     raw_scopes: PoisonRwLock<RawScopeTable>,
     next_socket_id: AtomicU32,
-    retention: super::retention::SocketRetentionBudget,
+    retention: ReceiveRetentionBudget,
 }
 
 impl SocketRegistry {
-    pub(crate) const fn retention(&self) -> &super::retention::SocketRetentionBudget {
+    pub(crate) const fn retention(&self) -> &ReceiveRetentionBudget {
         &self.retention
     }
 
@@ -502,7 +503,7 @@ impl SocketRegistry {
             udp_ports: PoisonRwLock::new(UdpBindings::new()),
             raw_scopes: PoisonRwLock::new(RawScopeTable::new()),
             next_socket_id: AtomicU32::new(1),
-            retention: super::retention::SocketRetentionBudget::new(),
+            retention: ReceiveRetentionBudget::new(super::RX_SOCKET_RETENTION_LIMIT),
         }
     }
 

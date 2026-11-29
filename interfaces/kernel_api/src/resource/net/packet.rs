@@ -7,12 +7,71 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
-use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use super::{PacketByteCount, PacketMeta, PacketOwnershipError, PacketPayload, PacketWindowError};
 use crate::dma::DmaByteCount;
 use crate::resource::memory::PhysicalAddress;
+
+/// Bounds the number of distinct packet slots that receive endpoints may
+/// retain. The first successful admission charges the slot until its last
+/// packet window or DMA region is returned, including after dequeue.
+pub struct ReceiveRetentionBudget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+impl ReceiveRetentionBudget {
+    pub const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    /// Reserve space for every uncharged slot before binding credits to them.
+    /// Rejection changes neither the budget nor any slot in this payload.
+    pub fn try_charge(&'static self, payload: &PacketPayload) -> bool {
+        let count = payload
+            .segments()
+            .iter()
+            .filter(|packet| packet.backing().retention.load(Ordering::Acquire).is_null())
+            .count();
+        if count == 0 {
+            return true;
+        }
+        if self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(count).filter(|&total| total <= self.limit)
+            })
+            .is_err()
+        {
+            return false;
+        }
+
+        let mut unused = count;
+        let budget = ptr::from_ref(self).cast_mut();
+        for packet in payload.segments() {
+            let retention = &packet.backing().retention;
+            if retention.load(Ordering::Acquire).is_null()
+                && retention
+                    .compare_exchange(ptr::null_mut(), budget, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                unused -= 1;
+            }
+        }
+        // Live windows prevent a slot from losing its charge during either
+        // pass. Duplicate slots and concurrent charges can only leave credits
+        // unused; once linked, a credit belongs to the last-reference release.
+        if unused != 0 {
+            self.used.fetch_sub(unused, Ordering::AcqRel);
+        }
+        true
+    }
+}
 
 /// Stable backing retained by its allocator until all packet windows return.
 /// This header has no byte access or release authority outside a packet lease.
@@ -23,6 +82,7 @@ pub struct PacketBufferMemory {
     capacity: DmaByteCount,
     physical: PhysicalAddress,
     references: AtomicUsize,
+    retention: AtomicPtr<ReceiveRetentionBudget>,
     allocation: PacketBackingLease,
     owner: NonNull<()>,
     retire: unsafe fn(NonNull<()>),
@@ -30,7 +90,7 @@ pub struct PacketBufferMemory {
 
 // SAFETY: construction requires stable backing and a thread-safe retirement
 // owner. Only packet leases expose bytes, and their accessible ranges are
-// disjoint. Header mutation consists solely of the atomic reference count.
+// disjoint. Header mutation is limited to atomic reference and retention accounting.
 unsafe impl Send for PacketBufferMemory {}
 // SAFETY: shared header access never creates a byte reference or release token.
 unsafe impl Sync for PacketBufferMemory {}
@@ -68,6 +128,7 @@ impl PacketBufferMemory {
             capacity,
             physical,
             references: AtomicUsize::new(0),
+            retention: AtomicPtr::new(ptr::null_mut()),
             allocation,
             owner,
             retire,
@@ -197,6 +258,14 @@ fn release_reference(memory: NonNull<PacketBufferMemory>) {
     // SAFETY: the caller consumes one retained reference to this live header.
     let backing = unsafe { memory.as_ref() };
     if backing.references.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let budget = backing.retention.load(Ordering::Acquire);
+        // SAFETY: a slot only records a static budget through successful
+        // receive admission. With no references left, only we can clear it,
+        // before the allocator can acquire the slot again.
+        if let Some(budget) = unsafe { budget.as_ref() } {
+            backing.retention.store(ptr::null_mut(), Ordering::Relaxed);
+            budget.used.fetch_sub(1, Ordering::Release);
+        }
         let owner = backing.owner;
         let retire = backing.retire;
         // SAFETY: this was the last window/descriptor. The constructor keeps
@@ -615,6 +684,37 @@ mod tests {
         let packet = unsafe { PacketRef::acquire(header, headroom) }.unwrap();
         let _owner = Box::into_raw(allocation);
         (packet, returns)
+    }
+
+    #[test]
+    fn receive_credit_follows_the_slot_through_splits_and_device_regions() {
+        static BUDGET: ReceiveRetentionBudget = ReceiveRetentionBudget::new(1);
+        let (mut first, returns) = packet(32, 0);
+        first.try_resize(16).unwrap();
+        let payload = PacketPayload::try_single(first).unwrap();
+        assert!(BUDGET.try_charge(&payload));
+        let count = PacketByteCount::new(8).unwrap();
+        let PacketPayloadFront::Prefix { front, remainder } =
+            payload.try_take_front(count).unwrap()
+        else {
+            panic!("the fixture must split into two windows");
+        };
+        assert!(BUDGET.try_charge(&remainder));
+        let [segment] = front.segments() else {
+            panic!("the prefix must keep one window");
+        };
+        let region = segment.dma_region(0, count).unwrap();
+
+        let (mut second, _) = packet(32, 0);
+        second.try_resize(8).unwrap();
+        let second = PacketPayload::try_single(second).unwrap();
+        drop(front);
+        drop(remainder);
+        assert!(!BUDGET.try_charge(&second));
+        assert_eq!(returns.load(Ordering::Relaxed), 0);
+        drop(region);
+        assert_eq!(returns.load(Ordering::Relaxed), 1);
+        assert!(BUDGET.try_charge(&second));
     }
 
     #[test]

@@ -3,7 +3,6 @@
 // ============================================================================
 //! Internal socket state and protocol-specific entries.
 
-use super::retention::SocketRetention;
 use alloc::collections::VecDeque;
 use core::ops::{Deref, DerefMut};
 
@@ -128,8 +127,6 @@ pub(crate) struct TcpSocketEntry {
 
 pub(crate) struct QueuedPayload {
     payload: Option<PacketPayload>,
-    /// Charge of a received payload against the runtime retention budget.
-    _retention: Option<SocketRetention>,
 }
 
 pub(crate) struct TcpSendBuffer {
@@ -141,14 +138,6 @@ impl QueuedPayload {
     pub fn new(payload: PacketPayload) -> Self {
         Self {
             payload: Some(payload),
-            _retention: None,
-        }
-    }
-
-    pub(crate) fn received(payload: PacketPayload, retention: SocketRetention) -> Self {
-        Self {
-            payload: Some(payload),
-            _retention: Some(retention),
         }
     }
 
@@ -320,13 +309,12 @@ impl TcpSocketEntry {
     }
 }
 
-/// A received datagram waiting in a socket, with its retention charge.
+/// A received datagram waiting in a socket.
 pub(crate) struct ReceivedDatagram {
     pub if_id: NetIfId,
     pub source: EndpointAddr,
     pub ttl: u8,
     pub payload: PacketPayload,
-    pub _retention: SocketRetention,
 }
 
 pub(crate) struct UdpSocketEntry {
@@ -349,7 +337,7 @@ impl UdpSocketEntry {
 
 pub(crate) struct RawSocketEntry {
     pub state: RawSocketState,
-    pub pending_payloads: VecDeque<(NetIfId, PacketPayload, SocketRetention)>,
+    pub pending_payloads: VecDeque<(NetIfId, PacketPayload)>,
 }
 
 impl RawSocketEntry {
@@ -693,40 +681,6 @@ impl SocketState {
             .expect("send window belongs to a TCP socket")
             .send_buffer
             .restore_front(payload);
-    }
-
-    #[cfg(feature = "qemu-test-export")]
-    #[inline]
-    pub fn push_recv_payload(
-        &mut self,
-        payload: PacketPayload,
-        retention: SocketRetention,
-    ) -> usize {
-        let available = self
-            .recv_buffer_limit
-            .saturating_sub(self.recv_payload_bytes());
-        if available == 0 {
-            return 0;
-        }
-
-        if payload.total_len() > available {
-            return 0;
-        }
-
-        let queued = payload;
-        let len = queued.total_len();
-        if len > 0 {
-            let Some(tcp) = self.tcp_mut() else {
-                return 0;
-            };
-            tcp.recv_payload_bytes = tcp.recv_payload_bytes.saturating_add(len);
-            tcp.recv_payload_queue
-                .push_back(QueuedPayload::received(queued, retention));
-            Self::trim_empty_payloads(&mut tcp.recv_payload_queue);
-
-            self.recv_waker.wake();
-        }
-        len
     }
 }
 

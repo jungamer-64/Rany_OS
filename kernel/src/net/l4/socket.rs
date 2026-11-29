@@ -5,7 +5,6 @@
 
 mod entry;
 mod registry;
-mod retention;
 mod state;
 
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId};
@@ -14,7 +13,6 @@ use crate::net::types::InterfaceScope;
 
 pub(crate) use self::entry::Socket;
 pub(crate) use self::registry::SocketRegistry;
-pub(crate) use self::retention::RX_SOCKET_RETENTION_LIMIT;
 pub(crate) use self::state::{TcpCloseRequest, TcpConnectionEnd, TcpSocketState};
 
 pub(crate) const DEFAULT_TCP_ACCEPT_BACKLOG: usize = self::state::SocketState::DEFAULT_BACKLOG;
@@ -26,9 +24,8 @@ fn with_socket_registry_in<R>(
     f(&runtime.context().sockets)
 }
 
-fn retention_budget_in(runtime: NetRuntimeHandle) -> &'static retention::SocketRetentionBudget {
-    runtime.context().sockets.retention()
-}
+/// Receive slots retained by this runtime's endpoints and their consumers.
+pub(crate) const RX_SOCKET_RETENTION_LIMIT: usize = 512;
 
 pub(crate) fn lookup_socket_in(runtime: NetRuntimeHandle, socket_id: SocketId) -> Option<Socket> {
     with_socket_registry_in(runtime, |registry| registry.get(socket_id))
