@@ -7,9 +7,10 @@ use alloc::boxed::Box;
 
 /// DNSクライアントを初期化
 pub fn init_in(runtime: crate::net::runtime::NetRuntimeHandle, tick_rate: u64) {
-    let client = Box::leak(Box::new(DnsClient::new(runtime, tick_rate)));
     match super::shared_client_lock_in(runtime).lock() {
-        Ok(mut g) => *g = Some(client),
+        Ok(mut clients) => {
+            clients.get_or_insert_with(|| Box::leak(Box::new(DnsClient::new(runtime, tick_rate))));
+        }
         Err(_) => log::error!("[NET] DNS Global lock poisoned (init) - initialization skipped"),
     }
 }

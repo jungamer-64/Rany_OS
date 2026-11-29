@@ -12,7 +12,7 @@ use crate::sync::PoisonLock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l3::ipv6::Ipv6Address;
@@ -676,12 +676,14 @@ impl DnsStats {
 
 pub(crate) struct DnsRuntimeState {
     shared_client: PoisonLock<Option<&'static DnsClient>>,
+    background_started: AtomicBool,
 }
 
 impl DnsRuntimeState {
     pub const fn new() -> Self {
         Self {
             shared_client: PoisonLock::new(None),
+            background_started: AtomicBool::new(false),
         }
     }
 }
@@ -701,4 +703,45 @@ pub(crate) fn shared_client_in(runtime: NetRuntimeHandle) -> Option<&'static Dns
         .lock()
         .ok()
         .and_then(|guard| *guard)
+}
+
+/// The client registry and its maintenance task have separate lifetimes.
+pub(crate) fn start_background_task(
+    runtime: NetRuntimeHandle,
+) -> Result<(), crate::task::SpawnError> {
+    let state = runtime_state_in(runtime);
+    if state.background_started.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let Some(client) = shared_client_in(runtime) else {
+        return Ok(());
+    };
+    if state
+        .background_started
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    let result = crate::task::spawn(
+        async move {
+            // LOOP_PROOF: mode=event; reason=Restart awaits the client's maintenance loop and then a fallible timer before any retry.;
+            loop {
+                if let Err(error) = client.run().await {
+                    log::warn!("[DNS] maintenance stopped: {error}");
+                }
+                if let Err(error) = crate::task::sleep_ms(1_000).await {
+                    log::error!("[DNS] maintenance retry timer failed: {error}");
+                    break;
+                }
+            }
+            state.background_started.store(false, Ordering::Release);
+        },
+        crate::task::TaskOptions::pinned(crate::cpu::CpuId::BOOTSTRAP),
+    );
+    if result.is_err() {
+        state.background_started.store(false, Ordering::Release);
+    }
+    result.map(|_| ())
 }

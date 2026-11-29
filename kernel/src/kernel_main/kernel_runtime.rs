@@ -985,7 +985,7 @@ pub(crate) fn spawn_core_runtime_tasks() {
         target: "net_boot",
         "Starting deferred DHCP/DNS/mDNS background service tasks on bootstrap CPU0"
     );
-    crate::net::api::dhcp::start_background_service_tasks_in(net_runtime);
+    crate::net::services::maintain_background_services(net_runtime);
 }
 
 /// カーネルタスクをスポーン

@@ -18,6 +18,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l4::udp::UdpAddr;
@@ -695,6 +696,7 @@ fn is_inet_a_record(rtype: u16, rclass_masked: u16, rdlength: usize) -> bool {
 
 pub(crate) struct MdnsRuntimeState {
     service: PoisonLock<Option<MdnsService>>,
+    background_started: AtomicBool,
     commands: PoisonLock<Vec<MdnsCommand>>,
     /// Authoritative `.local` host table; written by the service task only.
     hosts: PoisonLock<BTreeMap<DnsNormalizedName, MdnsResolvedHost>>,
@@ -704,6 +706,7 @@ impl MdnsRuntimeState {
     pub const fn new() -> Self {
         Self {
             service: PoisonLock::new(None),
+            background_started: AtomicBool::new(false),
             commands: PoisonLock::new(Vec::new()),
             hosts: PoisonLock::new(BTreeMap::new()),
         }
@@ -721,12 +724,50 @@ pub fn init_in(runtime: NetRuntimeHandle, hostname: String, local_ip: Ipv4Addres
     }
 }
 
-pub(crate) fn has_service_in(runtime: NetRuntimeHandle) -> bool {
-    runtime_state_for(runtime)
-        .service
-        .lock()
-        .ok()
-        .is_some_and(|guard| guard.is_some())
+pub(crate) fn start_background_task(
+    runtime: NetRuntimeHandle,
+) -> Result<(), crate::task::SpawnError> {
+    let state = runtime_state_for(runtime);
+    if state.background_started.load(Ordering::Acquire)
+        || !state.service.lock().ok().is_some_and(|slot| slot.is_some())
+        || state
+            .background_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return Ok(());
+    }
+
+    // Move the configured service only after the executor has admitted its task.
+    let result = crate::task::spawn(
+        async move {
+            let Some(mut service) = take_service_for_task_in(runtime) else {
+                state.background_started.store(false, Ordering::Release);
+                return;
+            };
+            // LOOP_PROOF: mode=event; reason=The service awaits network events and restart requires an admitted timer.;
+            loop {
+                if let Err(error) = service.run().await {
+                    log::warn!("[mDNS] service stopped: {error}");
+                }
+                if let Err(error) = crate::task::sleep_ms(1_000).await {
+                    log::error!("[mDNS] service retry timer failed: {error}");
+                    break;
+                }
+            }
+            if let Ok(mut slot) = state.service.lock()
+                && slot.is_none()
+            {
+                *slot = Some(service);
+            }
+            state.background_started.store(false, Ordering::Release);
+        },
+        crate::task::TaskOptions::pinned(crate::cpu::CpuId::BOOTSTRAP),
+    );
+    if result.is_err() {
+        state.background_started.store(false, Ordering::Release);
+    }
+    result.map(|_| ())
 }
 
 pub(crate) fn take_service_for_task_in(runtime: NetRuntimeHandle) -> Option<MdnsService> {
@@ -795,4 +836,15 @@ pub fn hosts_in(runtime: NetRuntimeHandle) -> Vec<(DnsNormalizedName, Ipv4Addres
         .filter(|(_, host)| now < host.expiry_time)
         .map(|(name, host)| (name.clone(), host.ip, host.expiry_time - now))
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_task_admission_keeps_the_configured_mdns_owner() {
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    init_in(runtime, String::from("fixture"), Ipv4Address::ANY);
+    assert!(start_background_task(runtime).is_err());
+    assert!(start_background_task(runtime).is_err());
+    assert!(take_service_for_task_in(runtime).is_some());
+    assert!(take_service_for_task_in(runtime).is_none());
 }

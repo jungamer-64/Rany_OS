@@ -57,12 +57,19 @@ pub(crate) async fn timeout_task_in(runtime: NetRuntimeHandle) {
         cpu_id
     );
     log::info!("[NET][boot] timeout_task stage: registering first 100ms sleep");
+    let mut service_maintenance_ticks = 0;
     // LOOP_PROOF: mode=event; reason=Timeout task intentionally runs for system lifetime and sleeps between finite timeout-processing passes.;
     loop {
         // 100msごとにタイムアウトを処理
         if let Err(cause) = crate::task::sleep_ms(100).await {
             log::error!("network timeout timer failed: {cause}");
             return;
+        }
+
+        service_maintenance_ticks += 1;
+        if service_maintenance_ticks == 10 {
+            crate::net::services::maintain_background_services(runtime);
+            service_maintenance_ticks = 0;
         }
 
         // 全 CPU コアのキューへローカルタイムアウト処理（100ms）をブロードキャスト
