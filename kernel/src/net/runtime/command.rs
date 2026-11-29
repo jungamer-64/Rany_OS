@@ -38,10 +38,6 @@ pub(crate) enum IngressCommand {
         if_id: NetIfId,
         packet: PacketRef,
     },
-    Reassembled {
-        if_id: NetIfId,
-        payload: PacketPayload,
-    },
 }
 
 #[derive(Debug)]

@@ -9,40 +9,6 @@ use crate::net::l4::udp::UdpPorts;
 use crate::net::runtime::command_handler::common::endpoint_error_from_network;
 
 impl RuntimeCommandHandler {
-    /// UDPパケットの処理
-    pub(super) fn handle_udp_ingress_with_stack(
-        &self,
-        runtime: NetRuntimeHandle,
-        if_id: NetIfId,
-        src_ip: [u8; 4],
-        dst_ip: [u8; 4],
-        src_port: u16,
-        dst_port: u16,
-        data_len: usize,
-        ttl: u8,
-        stack: &mut crate::net::runtime::stack::NetworkStack,
-        packet: crate::net::payload::OwnedPayloadWindow,
-        current_time: u64,
-    ) -> EventHandleResult {
-        if data_len > u16::MAX as usize {
-            return EventHandleResult::Success;
-        }
-
-        let _ = runtime;
-        let _ = src_port;
-        let _ = dst_port;
-        stack.process_udp_payload(
-            if_id,
-            packet,
-            crate::net::l3::ipv4::Ipv4Address::new(src_ip),
-            crate::net::l3::ipv4::Ipv4Address::new(dst_ip),
-            ttl,
-            current_time,
-        );
-
-        EventHandleResult::Success
-    }
-
     /// SendToイベント処理 (UDP)
     pub(super) fn handle_send_to_with_stack(
         &self,
