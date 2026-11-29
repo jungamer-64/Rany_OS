@@ -30,11 +30,6 @@ macro_rules! handler_to_x86 {
     };
 }
 
-/// Network driver poll fallback gate (enabled after bridge initialization).
-static NET_DRIVER_POLL_FALLBACK_ENABLED: AtomicBool = AtomicBool::new(false);
-/// Pending flag for deferred network driver polling (handled outside ISR).
-static NET_DRIVER_POLL_FALLBACK_PENDING: AtomicBool = AtomicBool::new(false);
-
 // Build and publish once on the BSP. APs only load the immutable table; no
 // processor can observe or rewrite a partially configured descriptor table.
 static IDT: exorust_sync::InitOnce<InterruptDescriptorTable> = exorust_sync::InitOnce::new();
@@ -664,31 +659,20 @@ fn handle_timer_interrupt_common() {
     let is_global_tick_cpu = is_global_timekeeping_cpu(current_cpu.id());
 
     // Global timekeeping advances on the bootstrap CPU only.
-    let global_tick = if is_global_tick_cpu {
-        let tick = TIMER_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if is_global_tick_cpu {
+        TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
         let tick_nanos = crate::time::timer_tick_nanos();
         if tick_nanos != 0 {
             crate::time::tick(tick_nanos);
         }
         crate::drivers::time::handle_timer_interrupt();
-        tick
-    } else {
-        TIMER_TICKS.load(Ordering::Relaxed)
-    };
+    }
 
     current_cpu.request_timer_event();
 
     // Wake the deferred timer path without doing executor work in the ISR.
     if is_global_tick_cpu {
         crate::io::interrupt_manager::push_interrupt_event(InterruptVector::Timer as u8);
-    }
-
-    // IRQが届かない環境向けのcompletionフォールバック:
-    if is_global_tick_cpu
-        && (global_tick & 0x3) == 0
-        && NET_DRIVER_POLL_FALLBACK_ENABLED.load(Ordering::Acquire)
-    {
-        NET_DRIVER_POLL_FALLBACK_PENDING.store(true, Ordering::Release);
     }
 }
 
@@ -878,22 +862,6 @@ pub fn poll_timer_events() {
     if is_global_timekeeping_cpu(current_cpu.id()) {
         // Interrupt-Wakerブリッジの処理
         crate::task::interrupt_waker::handle_timer_interrupt_waker();
-
-        // Deferred network driver completion fallback (non-ISR context).
-        // Queue a generic poll event for each registered port so the
-        // executor-side worker drains queues outside interrupt context.
-        if NET_DRIVER_POLL_FALLBACK_ENABLED.load(Ordering::Acquire)
-            && NET_DRIVER_POLL_FALLBACK_PENDING.swap(false, Ordering::AcqRel)
-        {
-            let runtime = crate::net::runtime::default_runtime();
-            for port_id in crate::net::runtime::device::list_port_ids_in(runtime) {
-                let _ = crate::net::runtime::device::enqueue_event_in(
-                    runtime,
-                    port_id,
-                    kernel_api::service::netdev::NetDriverEvent::Poll,
-                );
-            }
-        }
     }
 }
 
@@ -1074,26 +1042,7 @@ define_interrupt!(
 /// 同じ IRQ を共有する可能性のある複数のデバイスをチェックする
 fn dispatch_pci_interrupt(irq: u8) {
     let vector = PIC1_OFFSET + irq;
-    if crate::io::interrupt_manager::try_dispatch_direct(vector) {
-        return;
-    }
-    // Shared PCI driver work is deferred to non-ISR context to avoid lock inversion
-    // with driver paths that may hold allocator/device locks while interrupts fire.
-    dispatch_shared_pci_handlers();
-
-    // 将来的には他の PCI デバイスもここに追加
-    // 例: NVMe, ネットワークカードなど
-}
-
-/// 共有PCIデバイス割り込み処理
-pub fn dispatch_shared_pci_handlers() {
-    // Keep ISR path lock-free and defer shared driver work.
-    NET_DRIVER_POLL_FALLBACK_PENDING.store(true, Ordering::Release);
-}
-
-/// Enable timer-driven network driver interrupt fallback processing.
-pub fn enable_net_driver_poll_fallback() {
-    NET_DRIVER_POLL_FALLBACK_ENABLED.store(true, Ordering::Release);
+    let _ = crate::io::interrupt_manager::try_dispatch_direct(vector);
 }
 
 /// 現在のタイマーティック数を取得

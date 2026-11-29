@@ -326,10 +326,13 @@ async fn schedule_event_from_interrupt_context_enqueues_successfully(runtime: Ne
     .expect("handle");
 
     assert!(result);
+    assert!(!crate::net::services::http::server::stats_in(runtime).running);
     let handled = async {
         // LOOP_PROOF: mode=event; reason=The ordinary port worker publishes handling of this event and a real timer bounds each observation under the enclosing deadline.;
         loop {
-            if state.last_event_queue.load(Ordering::Acquire) == 3 {
+            if state.last_event_queue.load(Ordering::Acquire) == 3
+                && state.poll_calls.load(Ordering::Acquire) > 0
+            {
                 return Ok::<_, kernel_api::service::time::TimerError>(());
             }
             crate::task::sleep_ms(1).await?;

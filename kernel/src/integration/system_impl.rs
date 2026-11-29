@@ -301,7 +301,7 @@ impl SystemIntegration {
                                         crate::io::interrupt_manager::register_handler(
                                             vector,
                                             alloc::boxed::Box::new(|| {
-                                                crate::interrupts::dispatch_shared_pci_handlers();
+                                                // The generic MSI route only acknowledges the interrupt.
                                             }),
                                         )
                                     {

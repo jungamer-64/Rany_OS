@@ -699,10 +699,18 @@ async fn tx_worker(handle: Arc<NetDeviceHandle>, queue: usize) {
     }
 }
 
+const ACTIVE_PORT_POLL_MS: u64 = 1;
+const IDLE_PORT_POLL_MS: u64 = 50;
+const PORT_EVENT_BATCH: usize = 32;
+
 async fn event_worker(handle: Arc<NetDeviceHandle>) {
-    // LOOP_PROOF: mode=event; reason=The worker awaits its port's event queue when empty and returns once the port's stop closes admission.;
+    use crate::task::{self, TimeoutResult};
+    let mut interval_ms = IDLE_PORT_POLL_MS;
+    let mut last_poll_counts = None;
+    let mut pending_event_batch = 0;
+    // LOOP_PROOF: mode=event; reason=The worker blocks on events or a timer when idle, yields between event bursts, and wakes on shutdown.;
     loop {
-        let event = match handle.lifecycle() {
+        match handle.lifecycle() {
             PortLifecycle::Starting => {
                 DeviceQueueWaitFuture {
                     handle: &handle,
@@ -711,37 +719,71 @@ async fn event_worker(handle: Arc<NetDeviceHandle>) {
                 .await;
                 continue;
             }
-            PortLifecycle::Running => handle.event_sink.pop(),
+            PortLifecycle::Running => {}
             _ => return,
-        };
-        let Some(event) = event else {
-            DeviceQueueWaitFuture {
+        }
+
+        // A continuous IRQ stream keeps the worker active. Give the poll path
+        // and other executor tasks time even when the event queue stays full.
+        let batch_full = pending_event_batch == PORT_EVENT_BATCH;
+        let event = if batch_full {
+            NetDriverEvent::Poll
+        } else if let Some(event) = handle.event_sink.pop() {
+            event
+        } else {
+            pending_event_batch = 0;
+            let work = || DeviceQueueWaitFuture {
                 handle: &handle,
                 kind: DeviceQueueKind::Event,
+            };
+            match task::with_timeout(work(), interval_ms).await {
+                TimeoutResult::Completed(()) => continue,
+                TimeoutResult::TimedOut => NetDriverEvent::Poll,
+                TimeoutResult::TimerFailed(error) => {
+                    log::warn!(target: "net::device", "device port={} poll timer failed: {error}", handle.binding.port_id.as_u64());
+                    work().await;
+                    continue;
+                }
             }
-            .await;
-            continue;
         };
-        let _driver_guard = handle
-            .driver_gate
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        if handle.lifecycle() != PortLifecycle::Running {
-            return;
+
+        {
+            let _driver_guard = handle
+                .driver_gate
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            if handle.lifecycle() != PortLifecycle::Running {
+                return;
+            }
+            let binding = handle.binding;
+            let result = match event {
+                NetDriverEvent::Poll => {
+                    let polled = handle.driver.poll(binding.if_id.0);
+                    let stats = handle.driver.stats();
+                    let counts = (stats.rx_packets, stats.tx_packets);
+                    interval_ms = if last_poll_counts
+                        .replace(counts)
+                        .is_some_and(|previous| previous != counts)
+                    {
+                        ACTIVE_PORT_POLL_MS
+                    } else {
+                        IDLE_PORT_POLL_MS
+                    };
+                    pending_event_batch = 0;
+                    polled
+                }
+                NetDriverEvent::Interrupt | NetDriverEvent::QueueWake { .. } => {
+                    interval_ms = ACTIVE_PORT_POLL_MS;
+                    pending_event_batch += 1;
+                    handle.driver.handle_event(binding.if_id.0, event)
+                }
+            };
+            if let Err(err) = result {
+                log::warn!(target: "net::device", "device port={} event {:?} failed: {}", binding.port_id.as_u64(), event, err);
+            }
         }
-        let binding = handle.binding();
-        let result = match event {
-            NetDriverEvent::Poll => handle.driver.poll(binding.if_id.0),
-            _ => handle.driver.handle_event(binding.if_id.0, event),
-        };
-        if let Err(err) = result {
-            log::warn!(
-                target: "net::device",
-                "device port={} event {:?} failed: {}",
-                binding.port_id.as_u64(),
-                event,
-                err
-            );
+        if batch_full {
+            task::yield_now().await;
         }
     }
 }
@@ -1210,31 +1252,6 @@ pub(crate) fn port_rx_pool_stats_in(
     if_id: NetIfId,
 ) -> Option<crate::net::datapath::mempool::MempoolStats> {
     with_port_handle_in(runtime, if_id, |handle| handle.rx_pool.stats())
-}
-
-pub fn enqueue_event_in(
-    runtime: NetRuntimeHandle,
-    port_id: NetPortId,
-    event: NetDriverEvent,
-) -> bool {
-    let Some(if_id) = lookup_if_by_port_id_in(runtime, port_id) else {
-        return false;
-    };
-    with_port_handle_in(runtime, if_id, |handle| handle.enqueue_event(event)).unwrap_or(false)
-}
-
-pub fn enqueue_event_from_isr_in(
-    runtime: NetRuntimeHandle,
-    port_id: NetPortId,
-    event: NetDriverEvent,
-) -> bool {
-    let Some(if_id) = lookup_if_by_port_id_in(runtime, port_id) else {
-        return false;
-    };
-    with_port_handle_in(runtime, if_id, |handle| {
-        handle.enqueue_event_from_isr(event)
-    })
-    .unwrap_or(false)
 }
 
 #[cfg(feature = "qemu-test-export")]
