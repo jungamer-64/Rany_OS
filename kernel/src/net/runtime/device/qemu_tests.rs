@@ -2,7 +2,7 @@ use super::tx::NetPortTx;
 use super::*;
 use crate::net::runtime::NetRuntimeHandle;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use kernel_api::resource::net::{PacketByteCount, PacketDmaRegion, PacketPayload, PacketRef};
+use kernel_api::resource::net::{PacketByteCount, PacketPayload, PacketRef};
 use kernel_api::service::netdev::NetRxMeta;
 
 struct FakeDriverState {
@@ -559,10 +559,16 @@ fn port_tx(max_segments: usize) -> NetPortTx {
 }
 
 /// Submit the oldest queued lease and let the fake device accept it.
-fn accept_next(tx: &NetPortTx, scratch: &mut Vec<PacketDmaRegion>) -> TxLeaseId {
-    let (lease_id, _) = tx.begin_submission(0, scratch).expect("queued lease");
-    tx.finish_submission(lease_id, true, scratch);
-    lease_id
+fn accept_next(tx: &NetPortTx) -> TxLeaseId {
+    let mut lease_id = None;
+    assert_eq!(
+        tx.submit_batch(0, |id, _, _| {
+            assert!(lease_id.replace(id).is_none());
+            TxSubmissionOutcome::Accepted
+        }),
+        1
+    );
+    lease_id.expect("queued lease")
 }
 
 fn admitted_frame_regions_follow_header_then_body(_runtime: NetRuntimeHandle) {
@@ -580,18 +586,20 @@ fn admitted_frame_regions_follow_header_then_body(_runtime: NetRuntimeHandle) {
     )
     .ok()
     .expect("admitted frame");
-    let mut scratch = Vec::new();
-    let (lease_id, _) = tx.begin_submission(0, &mut scratch).expect("queued lease");
-    let regions: Vec<(u64, usize)> = scratch
-        .iter()
-        .map(|region| (region.physical_address().as_u64(), region.len().get()))
-        .collect();
+    let mut lease_id = None;
     assert_eq!(
-        regions,
-        alloc::vec![(0x1000, 14), (0x2000, 8), (0x3000, 16)]
+        tx.submit_batch(0, |id, regions, _| {
+            lease_id = Some(id);
+            let layout: Vec<_> = regions
+                .iter()
+                .map(|region| (region.physical_address().as_u64(), region.len().get()))
+                .collect();
+            assert_eq!(layout, alloc::vec![(0x1000, 14), (0x2000, 8), (0x3000, 16)]);
+            TxSubmissionOutcome::Accepted
+        }),
+        1
     );
-    tx.finish_submission(lease_id, true, &mut scratch);
-    assert!(scratch.is_empty());
+    let lease_id = lease_id.expect("submitted lease");
     assert_eq!(releases.load(Ordering::SeqCst), 0);
     tx.complete(lease_id, TxDeviceOutcome::Transmitted)
         .expect("accepted lease completes");
@@ -612,16 +620,19 @@ fn small_leading_body_segment_moves_into_header_to_fit_fanout(_runtime: NetRunti
     )
     .ok()
     .expect("coalesced frame fits two descriptors");
-    let mut scratch = Vec::new();
-    let (lease_id, _) = tx.begin_submission(0, &mut scratch).expect("queued lease");
-    assert_eq!(scratch.len(), 2);
-    assert_eq!(scratch[0].physical_address().as_u64(), 0x1000);
-    assert_eq!(scratch[0].len().get(), 18);
-    // SAFETY: the fixture region is initialized and no device accesses it.
-    let moved = unsafe { core::slice::from_raw_parts(scratch[0].cpu_ptr().add(14), 4) };
-    assert_eq!(moved, b"tcph");
-    assert_eq!(scratch[1].physical_address().as_u64(), 0x3000);
-    tx.finish_submission(lease_id, false, &mut scratch);
+    assert_eq!(
+        tx.submit_batch(0, |_, regions, _| {
+            assert_eq!(regions.len(), 2);
+            assert_eq!(regions[0].physical_address().as_u64(), 0x1000);
+            assert_eq!(regions[0].len().get(), 18);
+            // SAFETY: the fixture region is initialized and no device accesses it.
+            let moved = unsafe { core::slice::from_raw_parts(regions[0].cpu_ptr().add(14), 4) };
+            assert_eq!(moved, b"tcph");
+            assert_eq!(regions[1].physical_address().as_u64(), 0x3000);
+            TxSubmissionOutcome::Rejected
+        }),
+        1
+    );
 }
 
 fn stopped_port_returns_all_original_frame_segments(_runtime: NetRuntimeHandle) {
@@ -663,7 +674,10 @@ fn frame_beyond_fanout_is_returned_unchanged(_runtime: NetRuntimeHandle) {
     let (header, body) = rejected.into_frame().into_parts();
     assert_eq!(header.as_ref().map(PacketRef::len), Some(14));
     assert_eq!(body.total_len(), 32);
-    assert!(tx.begin_submission(0, &mut Vec::new()).is_none());
+    assert_eq!(
+        tx.submit_batch(0, |_, _, _| panic!("rejected frame must not be queued")),
+        0
+    );
     drop((header, body));
     assert_eq!(releases.load(Ordering::SeqCst), 2);
 }
@@ -676,7 +690,7 @@ fn accepted_lease_retains_backing_until_exactly_one_completion(_runtime: NetRunt
     tx.admit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
         .expect("admitted frame");
-    let lease_id = accept_next(&tx, &mut Vec::new());
+    let lease_id = accept_next(&tx);
     assert_eq!(releases.load(Ordering::SeqCst), 0);
     tx.complete(lease_id, TxDeviceOutcome::OutcomeUnknown)
         .expect("first completion");
@@ -696,17 +710,22 @@ fn synchronous_completion_releases_backing_after_the_descriptor_visit(_runtime: 
     tx.admit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
         .expect("admitted frame");
-    let mut scratch = Vec::new();
-    let (lease_id, _) = tx.begin_submission(0, &mut scratch).expect("queued lease");
-    tx.complete(lease_id, TxDeviceOutcome::Transmitted)
-        .expect("completion during submission");
+    let mut lease_id = None;
     assert_eq!(
-        tx.complete(lease_id, TxDeviceOutcome::Transmitted),
-        Err(TxCompletionError::AlreadyCompleted)
+        tx.submit_batch(0, |id, _, _| {
+            lease_id = Some(id);
+            tx.complete(id, TxDeviceOutcome::Transmitted)
+                .expect("completion during submission");
+            assert_eq!(
+                tx.complete(id, TxDeviceOutcome::Transmitted),
+                Err(TxCompletionError::AlreadyCompleted)
+            );
+            assert_eq!(releases.load(Ordering::SeqCst), 0);
+            TxSubmissionOutcome::Accepted
+        }),
+        1
     );
-    assert_eq!(releases.load(Ordering::SeqCst), 0);
-    tx.finish_submission(lease_id, true, &mut scratch);
-    assert!(scratch.is_empty());
+    let lease_id = lease_id.expect("submitted lease");
     assert_eq!(releases.load(Ordering::SeqCst), 1);
     assert_eq!(
         tx.complete(lease_id, TxDeviceOutcome::Transmitted),
@@ -722,13 +741,181 @@ fn driver_rejection_releases_backing_without_a_completion(_runtime: NetRuntimeHa
     tx.admit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
         .expect("admitted frame");
-    let mut scratch = Vec::new();
-    let (lease_id, _) = tx.begin_submission(0, &mut scratch).expect("queued lease");
-    assert_eq!(tx.complete(lease_id, TxDeviceOutcome::Transmitted), Ok(()));
-    tx.finish_submission(lease_id, false, &mut scratch);
+    assert_eq!(
+        tx.submit_batch(0, |lease_id, _, _| {
+            assert_eq!(tx.complete(lease_id, TxDeviceOutcome::Transmitted), Ok(()));
+            TxSubmissionOutcome::Rejected
+        }),
+        1
+    );
     assert_eq!(releases.load(Ordering::SeqCst), 1);
     assert_eq!(tx.stats().driver_rejected, 1);
     assert_eq!(tx.stats().transmitted, 0);
+}
+
+fn tx_batch_preserves_queue_order_and_individual_outcomes(_runtime: NetRuntimeHandle) {
+    const FRAMES: usize = TX_SUBMISSION_BATCH + 2;
+    let tx = port_tx(8);
+    let releases = Arc::new(AtomicUsize::new(0));
+    let address = |index: usize| 0xa000 + 64 * index as u64;
+    for index in 0..FRAMES {
+        let packet = counted_packet_fixture(8, address(index), &releases);
+        let payload = PacketPayload::try_single(packet).expect("non-empty frame");
+        assert!(
+            tx.admit(TxFrame::whole(payload), NetTxMeta::default())
+                .is_ok()
+        );
+    }
+
+    let mut index = 0;
+    let mut delayed = None;
+    let mut submit =
+        |id, regions: &[kernel_api::resource::net::PacketDmaRegion], meta: NetTxMeta| {
+            assert_eq!(meta.queue_index, Some(0));
+            assert_eq!(regions[0].physical_address().as_u64(), address(index));
+            let outcome = match index {
+                0 => {
+                    delayed = Some(id);
+                    let next = TxLeaseId::new(2).expect("second lease of a fresh port");
+                    assert_eq!(
+                        tx.complete(next, TxDeviceOutcome::Transmitted),
+                        Err(TxCompletionError::NotSubmitted)
+                    );
+                    TxSubmissionOutcome::Accepted
+                }
+                1 => TxSubmissionOutcome::Rejected,
+                _ => {
+                    tx.complete(id, TxDeviceOutcome::Transmitted)
+                        .expect("synchronous completion");
+                    TxSubmissionOutcome::Accepted
+                }
+            };
+            index += 1;
+            outcome
+        };
+    assert_eq!(tx.submit_batch(0, &mut submit), TX_SUBMISSION_BATCH);
+    assert_eq!(releases.load(Ordering::SeqCst), TX_SUBMISSION_BATCH - 1);
+    assert_eq!(tx.submit_batch(0, submit), 2);
+    assert_eq!(index, FRAMES);
+    assert_eq!(releases.load(Ordering::SeqCst), FRAMES - 1);
+    tx.complete(
+        delayed.expect("accepted lease"),
+        TxDeviceOutcome::Transmitted,
+    )
+    .expect("delayed completion");
+    assert_eq!(releases.load(Ordering::SeqCst), FRAMES);
+    assert_eq!(tx.stats().driver_rejected, 1);
+    assert_eq!(tx.stats().transmitted, (FRAMES - 1) as u64);
+}
+
+fn stop_during_tx_batch_releases_only_unsubmitted_leases(runtime: NetRuntimeHandle) {
+    let (_, driver) = fake_driver();
+    let handle = unpublished_handle(
+        runtime,
+        driver,
+        NetDeviceBinding {
+            port_id: test_port_id(306),
+            if_id: NetIfId(306),
+        },
+    );
+    let releases = Arc::new(AtomicUsize::new(0));
+    for index in 0..3 {
+        let packet = counted_packet_fixture(8, 0xb000 + index * 64, &releases);
+        let frame = TxFrame::whole(PacketPayload::try_single(packet).expect("non-empty frame"));
+        assert!(handle.transmit(frame, NetTxMeta::default()).is_ok());
+    }
+    let mut shutdown = None;
+    let mut offered = 0;
+    {
+        let _guard = handle
+            .driver_gate
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(
+            handle.tx.submit_batch(0, |_, _, _| {
+                offered += 1;
+                if offered == 1 {
+                    TxSubmissionOutcome::Accepted
+                } else {
+                    shutdown = Some(
+                        handle
+                            .begin_shutdown(PortLifecycle::Running)
+                            .expect("start stop"),
+                    );
+                    TxSubmissionOutcome::PortStopping
+                }
+            }),
+            2
+        );
+    }
+    assert_eq!(releases.load(Ordering::SeqCst), 2);
+    assert_eq!(handle.tx_stats().released_unsubmitted, 2);
+    assert_eq!(handle.tx_stats().driver_rejected, 0);
+    shutdown
+        .expect("shutdown began during submission")
+        .finish()
+        .expect("device quiesces");
+    assert_eq!(releases.load(Ordering::SeqCst), 3);
+    assert_eq!(handle.tx_stats().released_by_stop, 1);
+}
+
+fn tx_wakes_parked_worker_when_the_queue_becomes_nonempty(runtime: NetRuntimeHandle) {
+    use alloc::task::Wake;
+    use core::task::Waker;
+
+    struct WakeCounter(AtomicUsize);
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (_, driver) = fake_driver();
+    let handle = unpublished_handle(
+        runtime,
+        driver,
+        NetDeviceBinding {
+            port_id: test_port_id(307),
+            if_id: NetIfId(307),
+        },
+    );
+    let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut context = Context::from_waker(&waker);
+
+    for expected_wakes in [1, 2] {
+        let mut wait = DeviceQueueWaitFuture {
+            handle: &handle,
+            kind: DeviceQueueKind::Tx(0),
+        };
+        assert!(Pin::new(&mut wait).poll(&mut context).is_pending());
+        for address in [0xc000, 0xc100] {
+            let payload =
+                PacketPayload::try_single(packet_fixture(8, address)).expect("non-empty frame");
+            assert!(
+                handle
+                    .transmit(TxFrame::whole(payload), NetTxMeta::default())
+                    .is_ok()
+            );
+        }
+        assert_eq!(counter.0.load(Ordering::Relaxed), expected_wakes);
+        assert!(Pin::new(&mut wait).poll(&mut context).is_ready());
+        assert_eq!(
+            handle.tx.submit_batch(0, |lease, _, _| {
+                handle
+                    .tx
+                    .complete(lease, TxDeviceOutcome::Transmitted)
+                    .expect("synchronous completion");
+                TxSubmissionOutcome::Accepted
+            }),
+            2
+        );
+    }
+    handle
+        .begin_shutdown(PortLifecycle::Running)
+        .expect("start stop")
+        .finish()
+        .expect("device quiesces");
 }
 
 fn queued_lease_cannot_be_completed_before_submission(_runtime: NetRuntimeHandle) {
@@ -757,7 +944,7 @@ fn completion_of_another_ports_lease_is_rejected(_runtime: NetRuntimeHandle) {
         .admit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
         .expect("admitted frame");
-    let lease_id = accept_next(&port_a, &mut Vec::new());
+    let lease_id = accept_next(&port_a);
     assert_eq!(
         port_b.complete(lease_id, TxDeviceOutcome::Transmitted),
         Err(TxCompletionError::UnknownLease)
@@ -782,7 +969,7 @@ fn retained_body_outlives_its_owner_until_completion(_runtime: NetRuntimeHandle)
     )
     .ok()
     .expect("admitted frame");
-    let lease_id = accept_next(&tx, &mut Vec::new());
+    let lease_id = accept_next(&tx);
     drop(retained);
     assert_eq!(releases.load(Ordering::SeqCst), 0);
     tx.complete(lease_id, TxDeviceOutcome::Transmitted)
@@ -810,7 +997,7 @@ fn successful_stop_releases_queued_and_device_owned_leases_after_quiesce(
         .transmit(TxFrame::whole(owned_payload), NetTxMeta::default())
         .ok()
         .expect("first frame admitted");
-    let _device_owned = accept_next(&handle.tx, &mut Vec::new());
+    let _device_owned = accept_next(&handle.tx);
 
     let queued_releases = Arc::new(AtomicUsize::new(0));
     let queued_payload =
@@ -859,7 +1046,7 @@ fn failed_stop_keeps_device_owned_lease_until_completion(runtime: NetRuntimeHand
         .transmit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
         .expect("frame admitted");
-    let lease_id = accept_next(&handle.tx, &mut Vec::new());
+    let lease_id = accept_next(&handle.tx);
 
     assert_eq!(
         handle
@@ -967,6 +1154,18 @@ pub(crate) async fn device_ownership() -> bool {
         (
             "driver_rejection_releases_backing_without_a_completion",
             driver_rejection_releases_backing_without_a_completion,
+        ),
+        (
+            "tx_batch_preserves_queue_order_and_individual_outcomes",
+            tx_batch_preserves_queue_order_and_individual_outcomes,
+        ),
+        (
+            "stop_during_tx_batch_releases_only_unsubmitted_leases",
+            stop_during_tx_batch_releases_only_unsubmitted_leases,
+        ),
+        (
+            "tx_wakes_parked_worker_when_the_queue_becomes_nonempty",
+            tx_wakes_parked_worker_when_the_queue_becomes_nonempty,
         ),
         (
             "queued_lease_cannot_be_completed_before_submission",

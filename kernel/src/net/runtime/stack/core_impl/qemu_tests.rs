@@ -357,17 +357,18 @@ fn complete_probe(
     frame: TxFrame,
     meta: kernel_api::service::netdev::NetTxMeta,
 ) -> Result<(), crate::net::runtime::device::TxAdmissionError> {
-    use crate::net::runtime::device::tx::NetPortTx;
+    use crate::net::runtime::device::tx::{NetPortTx, TxSubmissionOutcome};
     use kernel_api::service::netdev::TxDeviceOutcome;
     let tx = NetPortTx::new(4, 1).expect("fake port TX");
     tx.admit(frame, meta)?;
-    let mut scratch = Vec::new();
-    let (lease, _) = tx
-        .begin_submission(0, &mut scratch)
-        .expect("admitted DAD probe");
-    tx.finish_submission(lease, true, &mut scratch);
-    tx.complete(lease, TxDeviceOutcome::Transmitted)
-        .expect("DAD TX completion");
+    assert_eq!(
+        tx.submit_batch(0, |lease, _, _| {
+            tx.complete(lease, TxDeviceOutcome::Transmitted)
+                .expect("DAD TX completion");
+            TxSubmissionOutcome::Accepted
+        }),
+        1
+    );
     Ok(())
 }
 

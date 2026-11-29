@@ -9,7 +9,7 @@
 extern crate alloc;
 
 pub(crate) mod tx;
-use tx::NetPortTx;
+use tx::{NetPortTx, TX_SUBMISSION_BATCH, TxSubmissionOutcome};
 pub(crate) use tx::{
     TX_FRAME_MAX_SEGMENTS, TxAdmissionCause, TxAdmissionError, TxBody, TxCompletionError, TxFrame,
     TxLeaseStats,
@@ -666,48 +666,49 @@ impl Future for DeviceQueueWaitFuture<'_> {
 
 /// Submit the leases of one TX queue of a port, in admission order.
 async fn tx_worker(handle: Arc<NetDeviceHandle>, queue: usize) {
-    // begin_submission moves the admitted lease's descriptor allocation here.
-    let mut scratch = Vec::new();
-    // LOOP_PROOF: mode=event; reason=The worker awaits its port's lease queue when empty and returns once the port's stop closes admission.;
+    // LOOP_PROOF: mode=event; reason=Each iteration offers at most one bounded lease batch, then awaits more work or yields at the batch limit.;
     loop {
         if !handle.lifecycle().accepts_events() {
             return;
         }
-        let Some((lease_id, meta)) = handle.tx.begin_submission(queue, &mut scratch) else {
+        let processed = {
+            let _driver_guard = handle
+                .driver_gate
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            handle.tx.submit_batch(queue, |lease_id, regions, meta| {
+                if handle.lifecycle() != PortLifecycle::Running {
+                    return TxSubmissionOutcome::PortStopping;
+                }
+                // SAFETY: consumed or frozen backing keeps the regions read-only.
+                // The batch retains them through the driver call, even if a
+                // completion arrives before the call returns.
+                let result = match unsafe { TxPacketSubmission::new(lease_id, regions) } {
+                    Some(submission) => handle.driver.submit_tx_chain(submission, meta),
+                    None => Err("TX lease holds no descriptors"),
+                };
+                match result {
+                    Ok(()) => TxSubmissionOutcome::Accepted,
+                    Err(cause) => {
+                        log::warn!(
+                            target: "net::device",
+                            "device port={} TX submission failed: {}",
+                            handle.binding().port_id.as_u64(),
+                            cause
+                        );
+                        TxSubmissionOutcome::Rejected
+                    }
+                }
+            })
+        };
+        if processed == 0 {
             DeviceQueueWaitFuture {
                 handle: &handle,
                 kind: DeviceQueueKind::Tx(queue),
             }
             .await;
-            continue;
-        };
-        let _driver_guard = handle
-            .driver_gate
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        let result = if handle.lifecycle() == PortLifecycle::Running {
-            // SAFETY: the regions come from consumed owners or frozen
-            // payloads, so no CPU handle can write them. The lease stays
-            // `Submitting` and `scratch` keeps the regions through any
-            // synchronous completion until `finish_submission` below.
-            match unsafe { TxPacketSubmission::new(lease_id, &scratch) } {
-                Some(submission) => handle.driver.submit_tx_chain(submission, meta),
-                None => Err("TX lease holds no descriptors"),
-            }
-        } else {
-            Err("device port stopped before submission")
-        };
-        // Finishing under the driver gate orders it before a concurrent stop.
-        handle
-            .tx
-            .finish_submission(lease_id, result.is_ok(), &mut scratch);
-        if let Err(cause) = result {
-            log::warn!(
-                target: "net::device",
-                "device port={} TX submission failed: {}",
-                handle.binding().port_id.as_u64(),
-                cause
-            );
+        } else if processed == TX_SUBMISSION_BATCH {
+            crate::task::yield_now().await;
         }
     }
 }

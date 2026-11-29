@@ -11,8 +11,8 @@
 //! sender that must retransmit keeps its own retained handle.
 //!
 //! Each lease moves through `Queued -> Submitting -> DeviceOwned -> Free` in
-//! one slab owned by its port. A synchronous completion during submission is
-//! recorded on the `Submitting` state and applied when the submission returns.
+//! one slab owned by its port. The worker retains the descriptor regions
+//! across the driver call and applies its result at the batch boundary.
 //!
 //! A port with several TX queues keeps one FIFO and one worker per queue.
 //! A frame's flow hash selects its queue, so the frames of one flow, and the
@@ -25,6 +25,7 @@ use crate::sync::atomic_waker::AtomicWaker;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use arrayvec::ArrayVec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Waker;
 use exorust_sync::Mutex;
@@ -47,6 +48,8 @@ const TX_HEADER_COALESCE_MAX: usize = 64;
 
 /// Upper bound on the TX queues a port drives, independent of the device.
 pub(crate) const TX_MAX_QUEUES: usize = 8;
+
+pub(super) const TX_SUBMISSION_BATCH: usize = 16;
 
 /// L3 body of a frame.
 #[derive(Debug)]
@@ -345,12 +348,29 @@ impl TxCompletionError {
 enum TxSlotState {
     Free,
     Queued,
-    /// The regions are in the submitting worker's scratch. A completion that
-    /// arrives before the driver call returns is recorded here.
+    /// The worker holds the regions. A completion before the batch publishes
+    /// the driver's decision is recorded here.
     Submitting {
-        completed: Option<TxDeviceOutcome>,
+        completed: Option<TxCompletion>,
     },
     DeviceOwned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TxCompletion {
+    outcome: TxDeviceOutcome,
+    at: u64,
+}
+
+struct SubmittingLease {
+    id: TxLeaseId,
+    regions: Vec<PacketDmaRegion>,
+}
+
+pub(crate) enum TxSubmissionOutcome {
+    Accepted,
+    Rejected,
+    PortStopping,
 }
 
 struct TxSlot {
@@ -555,11 +575,98 @@ impl NetPortTx {
         };
         slot.state = TxSlotState::Queued;
         slab.free.pop();
-        slab.queued[queue].push_back(index);
+        let fifo = &mut slab.queued[queue];
+        let was_empty = fifo.is_empty();
+        fifo.push_back(index);
         drop(slab);
         self.counters.admitted.fetch_add(1, Ordering::Relaxed);
-        self.wakers[queue].wake();
+        if was_empty {
+            self.wakers[queue].wake();
+        }
         Ok(())
+    }
+
+    fn take_queued_lease(&self, queue: usize) -> Option<(SubmittingLease, NetTxMeta)> {
+        let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
+        let index = slab.queued.get_mut(queue)?.pop_front()?;
+        let id = slab.lease_id(index);
+        let slot = &mut slab.slots[index as usize];
+        slot.state = TxSlotState::Submitting { completed: None };
+        let regions = core::mem::take(&mut slot.regions);
+        Some((SubmittingLease { id, regions }, slot.meta))
+    }
+
+    /// Offer up to one batch in queue order and publish the outcomes together.
+    /// The port worker holds the driver gate from the first offer through
+    /// publication. No lease-table lock is held during a driver call, which
+    /// may complete the current lease synchronously.
+    pub(crate) fn submit_batch(
+        &self,
+        queue: usize,
+        mut submit: impl FnMut(TxLeaseId, &[PacketDmaRegion], NetTxMeta) -> TxSubmissionOutcome,
+    ) -> usize {
+        let mut submitted = ArrayVec::<_, TX_SUBMISSION_BATCH>::new();
+        for _ in 0..TX_SUBMISSION_BATCH {
+            let Some((lease, meta)) = self.take_queued_lease(queue) else {
+                break;
+            };
+            let outcome = submit(lease.id, &lease.regions, meta);
+            let stopping = matches!(outcome, TxSubmissionOutcome::PortStopping);
+            submitted.push((lease, outcome));
+            if stopping {
+                break;
+            }
+        }
+        let count = submitted.len();
+        if count != 0 {
+            let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
+            for (lease, outcome) in submitted {
+                self.publish_submission(&mut slab, lease, outcome);
+            }
+        }
+        count
+    }
+
+    fn publish_submission(
+        &self,
+        slab: &mut TxSlab,
+        lease: SubmittingLease,
+        outcome: TxSubmissionOutcome,
+    ) {
+        let index = slab
+            .slot_index(lease.id)
+            .expect("only the submitting worker can retire its lease");
+        let slot = &mut slab.slots[index as usize];
+        let TxSlotState::Submitting { completed } = slot.state else {
+            unreachable!(
+                "completion during submission records an outcome without retiring the lease"
+            );
+        };
+        slot.regions = lease.regions;
+        match outcome {
+            TxSubmissionOutcome::Accepted => {
+                if let Some(completed) = completed {
+                    self.counters.record_outcome(completed.outcome);
+                    if let Some(reporter) = slot.completion.take() {
+                        reporter.finish(completed.outcome, completed.at);
+                    }
+                } else {
+                    slot.state = TxSlotState::DeviceOwned;
+                    return;
+                }
+            }
+            TxSubmissionOutcome::Rejected => {
+                self.counters
+                    .driver_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            TxSubmissionOutcome::PortStopping => {
+                self.counters
+                    .released_unsubmitted
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        slab.free_slot(index);
     }
 
     /// Record the driver's exactly-once completion of an accepted lease.
@@ -579,7 +686,10 @@ impl NetPortTx {
         match slab.slots[index as usize].state {
             TxSlotState::Submitting { completed: None } => {
                 slab.slots[index as usize].state = TxSlotState::Submitting {
-                    completed: Some(outcome),
+                    completed: Some(TxCompletion {
+                        outcome,
+                        at: crate::task::current_tick(),
+                    }),
                 };
                 Ok(())
             }
