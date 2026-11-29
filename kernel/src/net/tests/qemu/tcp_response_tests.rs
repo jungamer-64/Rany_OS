@@ -32,15 +32,11 @@ fn closed_port_response(runtime: NetRuntimeHandle, ack: u32) -> bool {
         return false;
     };
     match command {
-        RuntimeCommand::Transport(TransportCommand::RawSend {
-            command:
-                RawSendCommand::Ipv4 {
-                    scope,
-                    dst,
-                    transport: RawIpv4Transport::Tcp { src, segment },
-                },
-            ..
-        }) => {
+        RuntimeCommand::Transport(TransportCommand::RawSend(RawSendCommand::Ipv4 {
+            scope,
+            dst,
+            transport: RawIpv4Transport::Tcp { src, segment },
+        })) => {
             assert_eq!(scope, crate::net::types::InterfaceScope::Pinned(if_id));
             assert_eq!(src, [127, 0, 0, 1]);
             assert_eq!(dst, [127, 0, 0, 2]);

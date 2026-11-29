@@ -117,13 +117,25 @@ pub(crate) enum RawIpv6Transport {
     Tcp { src: [u8; 16], segment: TxBody },
 }
 
-fn enqueue_raw_send_in(runtime: NetRuntimeHandle, command: RawSendCommand) -> bool {
-    let reply = new_detached_command_channel_in(runtime);
-    try_enqueue_command_in(
+/// Transfer a datagram to the command worker, which owns reporting delivery failures.
+///
+/// # Errors
+/// Returns the original datagram if command admission fails.
+///
+/// # Panics
+/// Panics if the queue returns a different command variant on rejection.
+pub(crate) fn enqueue_raw_send_in(
+    runtime: NetRuntimeHandle,
+    command: RawSendCommand,
+) -> Result<(), RawSendCommand> {
+    match try_enqueue_command_in(
         runtime,
-        RuntimeCommand::Transport(TransportCommand::RawSend { command, reply }),
-    )
-    .is_ok()
+        RuntimeCommand::Transport(TransportCommand::RawSend(command)),
+    ) {
+        Ok(()) => Ok(()),
+        Err(RuntimeCommand::Transport(TransportCommand::RawSend(command))) => Err(command),
+        Err(_) => unreachable!("command rejection returns the original datagram"),
+    }
 }
 
 pub(crate) fn enqueue_udp_v6_send_scoped_in(
@@ -148,6 +160,7 @@ pub(crate) fn enqueue_udp_v6_send_scoped_in(
             },
         },
     )
+    .is_ok()
 }
 
 pub(crate) fn enqueue_udp_send_on_with_src_in(
@@ -172,6 +185,7 @@ pub(crate) fn enqueue_udp_send_on_with_src_in(
             },
         },
     )
+    .is_ok()
 }
 
 #[derive(Debug)]
@@ -594,8 +608,8 @@ impl<T: CommandReplyPayload> Future for CommandFuture<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        poll_command_result(this.ticket, cx)
+        let ticket = self.get_mut().ticket;
+        ticket.runtime.context().command_replies.poll(ticket, cx)
     }
 }
 
@@ -607,13 +621,6 @@ impl<T> Drop for CommandFuture<T> {
             .command_replies
             .unregister(self.ticket);
     }
-}
-
-pub(crate) fn poll_command_result<T: CommandReplyPayload>(
-    ticket: CommandReplyTicket<T>,
-    cx: &mut Context<'_>,
-) -> Poll<T> {
-    ticket.runtime.context().command_replies.poll(ticket, cx)
 }
 
 pub(crate) fn complete_command<T: CommandReplyPayload>(ticket: CommandReplyTicket<T>, value: T) {
@@ -1093,6 +1100,48 @@ impl CommandDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_raw_datagrams_return_their_payload_without_retaining_replies() {
+        use crate::net::l4::test_support::packet_fixture_with_data;
+        use crate::net::runtime::context::tests::runtime_fixture;
+
+        let runtime = runtime_fixture();
+        let registry = &runtime.context().command_replies;
+        let (ticket, response) = new_command_channel_in::<bool>(runtime);
+        for _ in 0..NETWORK_EVENT_QUEUE_CAPACITY {
+            let payload = PacketPayload::try_single(packet_fixture_with_data(&[0x5a]))
+                .expect("test datagram is nonempty");
+            let original = payload.segments()[0].data().as_ptr();
+            // The host fixture has no bound current CPU for command admission.
+            let Err(RawSendCommand::Ipv4 {
+                transport: RawIpv4Transport::Udp { payload, .. },
+                ..
+            }) = enqueue_raw_send_in(
+                runtime,
+                RawSendCommand::Ipv4 {
+                    scope: InterfaceScope::Any,
+                    dst: [127, 0, 0, 1],
+                    transport: RawIpv4Transport::Udp {
+                        src: [127, 0, 0, 1],
+                        ports: UdpPorts::new(1000, 1001),
+                        ttl: 64,
+                        payload,
+                    },
+                },
+            )
+            else {
+                panic!("CPU-less command admission must return the datagram");
+            };
+            assert_eq!(payload.segments()[0].data().as_ptr(), original);
+        }
+        let entries = registry.entries.lock().expect("reply registry");
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key(&ticket.id));
+        drop(entries);
+        drop(response);
+        assert!(registry.entries.lock().expect("reply registry").is_empty());
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]

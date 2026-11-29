@@ -420,8 +420,7 @@ pub(crate) fn send_tcp_segment_payload_in(
     segment: TxBody,
 ) -> Result<(), (EndpointError, TxBody)> {
     use crate::net::runtime::command::{
-        RawIpv4Transport, RawIpv6Transport, RawSendCommand, RuntimeCommand, TransportCommand,
-        new_detached_command_channel_in, try_enqueue_command_in,
+        RawIpv4Transport, RawIpv6Transport, RawSendCommand, enqueue_raw_send_in,
     };
     use crate::net::types::InterfaceScope;
 
@@ -443,24 +442,18 @@ pub(crate) fn send_tcp_segment_payload_in(
     } else {
         return Err((EndpointError::InvalidArgument, segment));
     };
-    let reply = new_detached_command_channel_in(runtime);
-    match try_enqueue_command_in(
-        runtime,
-        RuntimeCommand::Transport(TransportCommand::RawSend { command, reply }),
-    ) {
+    match enqueue_raw_send_in(runtime, command) {
         Ok(()) => Ok(()),
-        Err(RuntimeCommand::Transport(TransportCommand::RawSend {
-            command:
-                RawSendCommand::Ipv4 {
-                    transport: RawIpv4Transport::Tcp { segment, .. },
-                    ..
-                }
-                | RawSendCommand::Ipv6 {
-                    transport: RawIpv6Transport::Tcp { segment, .. },
-                    ..
-                },
-            ..
-        })) => Err((EndpointError::ResourceExhausted, segment)),
+        Err(
+            RawSendCommand::Ipv4 {
+                transport: RawIpv4Transport::Tcp { segment, .. },
+                ..
+            }
+            | RawSendCommand::Ipv6 {
+                transport: RawIpv6Transport::Tcp { segment, .. },
+                ..
+            },
+        ) => Err((EndpointError::ResourceExhausted, segment)),
         Err(_) => unreachable!("network command rejection must return the original TCP request"),
     }
 }

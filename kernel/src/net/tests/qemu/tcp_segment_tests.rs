@@ -190,6 +190,11 @@ pub fn tcp_segment_mixed_family_rejection_smoke() -> bool {
 }
 
 pub fn tcp_segment_ipv4_queue_admission_smoke() -> bool {
+    use crate::net::l4::types::EndpointError;
+    use crate::net::runtime::command::{
+        ControlCommand, NETWORK_EVENT_QUEUE_CAPACITY, RuntimeCommand,
+    };
+
     let runtime = crate::net::runtime::create_runtime().expect("test runtime allocation");
     let local = EndpointAddr::new([127, 0, 0, 1], 12346);
     let remote = EndpointAddr::new([127, 0, 0, 1], 80);
@@ -207,19 +212,17 @@ pub fn tcp_segment_ipv4_queue_admission_smoke() -> bool {
         .expect("accepted TCP IPv4 command");
     match command {
         crate::net::runtime::command::RuntimeCommand::Transport(
-            crate::net::runtime::command::TransportCommand::RawSend {
-                command:
-                    crate::net::runtime::command::RawSendCommand::Ipv4 {
-                        scope,
-                        dst,
-                        transport:
-                            crate::net::runtime::command::RawIpv4Transport::Tcp {
-                                src,
-                                segment: payload,
-                            },
-                    },
-                ..
-            },
+            crate::net::runtime::command::TransportCommand::RawSend(
+                crate::net::runtime::command::RawSendCommand::Ipv4 {
+                    scope,
+                    dst,
+                    transport:
+                        crate::net::runtime::command::RawIpv4Transport::Tcp {
+                            src,
+                            segment: payload,
+                        },
+                },
+            ),
         ) => {
             assert_eq!(
                 scope,
@@ -231,6 +234,33 @@ pub fn tcp_segment_ipv4_queue_admission_smoke() -> bool {
             assert_eq!(payload.payload().segments()[0].data().as_ptr(), backing);
         }
         _ => panic!("TCP IPv4 queue contains the wrong owned command"),
+    }
+    assert!(resources.command_queue.recv().is_none());
+
+    for _ in 0..NETWORK_EVENT_QUEUE_CAPACITY {
+        assert!(resources.command_queue.send(RuntimeCommand::Control(
+            ControlCommand::ProcessLocalTimeouts,
+        )));
+    }
+    let segment = build_test_segment(TcpSegmentBuilder::new(local.port(), remote.port()).syn());
+    let backing = segment.segments()[0].data().as_ptr();
+    let (cause, returned) = send_tcp_segment_payload_in(
+        runtime,
+        crate::net::runtime::manager::NetIfId(1),
+        local,
+        remote,
+        TxBody::Owned(segment),
+    )
+    .expect_err("full queue must return the TCP segment");
+    assert_eq!(cause, EndpointError::ResourceExhausted);
+    assert_eq!(returned.payload().segments()[0].data().as_ptr(), backing);
+    for _ in 0..NETWORK_EVENT_QUEUE_CAPACITY {
+        assert!(matches!(
+            resources.command_queue.recv(),
+            Some(RuntimeCommand::Control(
+                ControlCommand::ProcessLocalTimeouts
+            ))
+        ));
     }
     assert!(resources.command_queue.recv().is_none());
     true
@@ -254,19 +284,17 @@ pub fn tcp_segment_ipv6_queue_admission_smoke() -> bool {
         .expect("accepted TCP IPv6 command");
     match command {
         crate::net::runtime::command::RuntimeCommand::Transport(
-            crate::net::runtime::command::TransportCommand::RawSend {
-                command:
-                    crate::net::runtime::command::RawSendCommand::Ipv6 {
-                        scope,
-                        dst,
-                        transport:
-                            crate::net::runtime::command::RawIpv6Transport::Tcp {
-                                src,
-                                segment: payload,
-                            },
-                    },
-                ..
-            },
+            crate::net::runtime::command::TransportCommand::RawSend(
+                crate::net::runtime::command::RawSendCommand::Ipv6 {
+                    scope,
+                    dst,
+                    transport:
+                        crate::net::runtime::command::RawIpv6Transport::Tcp {
+                            src,
+                            segment: payload,
+                        },
+                },
+            ),
         ) => {
             assert_eq!(
                 scope,

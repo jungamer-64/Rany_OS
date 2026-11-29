@@ -122,14 +122,10 @@ impl Fixture {
         // LOOP_PROOF: mode=condition; reason=The fixture is the sole consumer of the fresh runtime queue and no producer remains, so each receive removes one queued request until empty.;
         while let Some(command) = self.resources.command_queue.recv() {
             match command {
-                RuntimeCommand::Transport(TransportCommand::RawSend {
-                    command:
-                        RawSendCommand::Ipv4 {
-                            transport: RawIpv4Transport::Tcp { segment, .. },
-                            ..
-                        },
+                RuntimeCommand::Transport(TransportCommand::RawSend(RawSendCommand::Ipv4 {
+                    transport: RawIpv4Transport::Tcp { segment, .. },
                     ..
-                }) => segments.push(SentSegment { payload: segment }),
+                })) => segments.push(SentSegment { payload: segment }),
                 _ => panic!("the connection may only publish TCP segments here"),
             }
         }

@@ -5,7 +5,7 @@
 use super::*;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::{
-    CommandReplyTicket, new_detached_command_channel_in, poll_command_result,
+    ControlCommand, RuntimeCommand, new_command_channel_in, send_command_in,
 };
 
 /// Initialize a runtime-local network stack.
@@ -112,110 +112,36 @@ pub(crate) async fn timeout_task_in(runtime: NetRuntimeHandle) {
 // 非同期 Multicast API（イベントキュー経由・ロック競合回避）
 // ============================================================================
 
-/// 非同期マルチキャスト参加 Future
-struct MulticastJoinFuture {
-    runtime: NetRuntimeHandle,
-    if_id: super::NetIfId,
-    reply: CommandReplyTicket<bool>,
-    sent: bool,
-    group: Ipv4Address,
-}
-
-impl core::future::Future for MulticastJoinFuture {
-    type Output = bool;
-
-    fn poll(
-        mut self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Self::Output> {
-        if !self.sent {
-            let mut enqueue = crate::net::runtime::command::send_command_in(
-                self.runtime,
-                crate::net::runtime::command::RuntimeCommand::Control(
-                    crate::net::runtime::command::ControlCommand::MulticastJoin {
-                        if_id: self.if_id,
-                        group: *self.group.as_bytes(),
-                        reply: self.reply,
-                    },
-                ),
-            );
-            match core::future::Future::poll(core::pin::Pin::new(&mut enqueue), cx) {
-                core::task::Poll::Ready(Ok(())) => {
-                    self.sent = true;
-                }
-                core::task::Poll::Ready(Err(_)) => return core::task::Poll::Ready(false),
-                core::task::Poll::Pending => return core::task::Poll::Pending,
-            }
-        }
-
-        poll_command_result(self.reply, cx)
-    }
-}
-
-/// 非同期マルチキャスト離脱 Future
-struct MulticastLeaveFuture {
-    runtime: NetRuntimeHandle,
-    if_id: super::NetIfId,
-    reply: CommandReplyTicket<bool>,
-    sent: bool,
-    group: Ipv4Address,
-}
-
-impl core::future::Future for MulticastLeaveFuture {
-    type Output = bool;
-
-    fn poll(
-        mut self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Self::Output> {
-        if !self.sent {
-            let mut enqueue = crate::net::runtime::command::send_command_in(
-                self.runtime,
-                crate::net::runtime::command::RuntimeCommand::Control(
-                    crate::net::runtime::command::ControlCommand::MulticastLeave {
-                        if_id: self.if_id,
-                        group: *self.group.as_bytes(),
-                        reply: self.reply,
-                    },
-                ),
-            );
-            match core::future::Future::poll(core::pin::Pin::new(&mut enqueue), cx) {
-                core::task::Poll::Ready(Ok(())) => {
-                    self.sent = true;
-                }
-                core::task::Poll::Ready(Err(_)) => return core::task::Poll::Ready(false),
-                core::task::Poll::Pending => return core::task::Poll::Pending,
-            }
-        }
-
-        poll_command_result(self.reply, cx)
-    }
-}
-
-pub(crate) fn join_multicast_in(
+pub(crate) async fn join_multicast_in(
     runtime: NetRuntimeHandle,
     if_id: super::NetIfId,
     group: Ipv4Address,
-) -> impl core::future::Future<Output = bool> {
-    MulticastJoinFuture {
-        runtime,
+) -> bool {
+    let (reply, response) = new_command_channel_in(runtime);
+    let command = RuntimeCommand::Control(ControlCommand::MulticastJoin {
         if_id,
-        reply: new_detached_command_channel_in(runtime),
-        sent: false,
-        group,
+        group: *group.as_bytes(),
+        reply,
+    });
+    if send_command_in(runtime, command).await.is_err() {
+        return false;
     }
+    response.await
 }
 
-pub(crate) fn leave_multicast_in(
+pub(crate) async fn leave_multicast_in(
     runtime: NetRuntimeHandle,
     if_id: super::NetIfId,
     group: Ipv4Address,
-) -> impl core::future::Future<Output = bool> {
-    MulticastLeaveFuture {
-        runtime,
+) -> bool {
+    let (reply, response) = new_command_channel_in(runtime);
+    let command = RuntimeCommand::Control(ControlCommand::MulticastLeave {
         if_id,
-        reply: new_detached_command_channel_in(runtime),
-        sent: false,
-        group,
+        group: *group.as_bytes(),
+        reply,
+    });
+    if send_command_in(runtime, command).await.is_err() {
+        return false;
     }
+    response.await
 }

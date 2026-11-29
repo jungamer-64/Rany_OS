@@ -17,14 +17,10 @@ use crate::net::runtime::manager::NetIfId;
 
 fn take_sent_segment(queue: &RuntimeCommandQueue) -> TxBody {
     match queue.recv().expect("accepted TCP request") {
-        RuntimeCommand::Transport(TransportCommand::RawSend {
-            command:
-                RawSendCommand::Ipv4 {
-                    transport: RawIpv4Transport::Tcp { segment, .. },
-                    ..
-                },
+        RuntimeCommand::Transport(TransportCommand::RawSend(RawSendCommand::Ipv4 {
+            transport: RawIpv4Transport::Tcp { segment, .. },
             ..
-        }) => segment,
+        })) => segment,
         _ => panic!("queued TCP transmission must carry its segment"),
     }
 }

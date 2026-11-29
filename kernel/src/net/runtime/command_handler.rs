@@ -72,8 +72,8 @@ impl RuntimeCommandHandler {
             }) => with_stack(stack, |stack| {
                 self.handle_send_to_with_stack(runtime, socket_id, remote, payload, stack)
             }),
-            RuntimeCommand::Transport(TransportCommand::RawSend { command, reply }) => {
-                self.handle_raw_send_command(runtime, stack, command, reply)
+            RuntimeCommand::Transport(TransportCommand::RawSend(command)) => {
+                self.handle_raw_send_command(runtime, stack, command)
             }
             RuntimeCommand::Control(ControlCommand::IcmpEchoRequest { target, sequence }) => {
                 with_stack(stack, |stack| {
