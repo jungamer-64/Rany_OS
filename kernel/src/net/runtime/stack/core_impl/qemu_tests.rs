@@ -780,6 +780,7 @@ fn ipv4_queue_resolves_the_gateway_and_preserves_the_datagram() {
     let if_id =
         register_operational_interface(runtime, "ipv4-arp", PrimaryPreference::Auto, config);
     let mut stack = NetworkStack::new_in(runtime);
+    stack.refresh_interface_topology();
     stack.transmit_fn = transmit;
     let payload = || {
         let mut writer = GeneratedPacketWriter::new(4, 64).expect("UDP payload");
