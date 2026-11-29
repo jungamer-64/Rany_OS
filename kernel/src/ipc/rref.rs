@@ -7,7 +7,6 @@
 use core::alloc::Layout;
 use core::ops::{Deref, DerefMut};
 use core::ptr::{self, NonNull};
-pub use kernel_api::ipc::{TypeHash, TypeIdHash, compute_simple_type_hash};
 
 // DomainId は canonical domain module から使用
 pub use crate::domain::DomainId;

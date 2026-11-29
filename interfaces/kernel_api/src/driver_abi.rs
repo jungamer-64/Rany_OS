@@ -93,8 +93,6 @@ pub const DRIVER_EXPORTS_ABI_VERSION: u32 = 3;
 /// The function writes the descriptor count into `count_out` when non-null and
 /// returns a raw pointer to the first `ProviderDescriptorV1` entry.
 pub type ProviderDescriptorsFn = extern "C" fn(count_out: *mut usize) -> *const ();
-pub type AbiRRefDropFn =
-    unsafe extern "C" fn(ptr: *mut u8, owner: u64, meta: usize, size: usize, align: usize);
 pub type DriverExportStateFn =
     extern "C" fn(ctx: *mut DriverContext, out: *mut AbiExportedState) -> i32;
 /// Borrows the header and its bytes for one callback. Import must neither retain
@@ -1484,22 +1482,6 @@ pub struct AbiInterfaceScope {
     pub if_id: u16,
     pub reserved: u16,
 }
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AbiRRefRaw {
-    pub ptr: *mut u8,
-    pub owner: u64,
-    pub meta: usize,
-    pub size: usize,
-    pub align: usize,
-    pub type_hash: u64,
-    pub drop_fn: Option<AbiRRefDropFn>,
-    pub reserved: [u64; 2],
-}
-
-unsafe impl Send for AbiRRefRaw {}
-unsafe impl Sync for AbiRRefRaw {}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
