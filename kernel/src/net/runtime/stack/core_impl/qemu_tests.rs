@@ -855,7 +855,78 @@ fn fragment_rejection_preserves_port_admission_progress() {
     );
 }
 
+fn icmp_ipv4_error_quotes_the_complete_header_and_transport_prefix() {
+    use crate::net::payload::GeneratedPacketWriter;
+    use crate::net::runtime::manager::{self, PrimaryPreference};
+    use core::sync::atomic::AtomicUsize;
+    use kernel_api::service::netdev::NetTxMeta;
+
+    const SOURCE: Ipv4Address = Ipv4Address::new([10, 16, 0, 2]);
+    const LOCAL: Ipv4Address = Ipv4Address::new([10, 16, 0, 1]);
+    static RESPONSES: AtomicUsize = AtomicUsize::new(0);
+
+    fn transmit(
+        _: NetRuntimeHandle,
+        _: NetIfId,
+        frame: TxFrame,
+        _: NetTxMeta,
+    ) -> Result<(), TxAdmissionError> {
+        let (header, body) = frame.into_parts();
+        let view = PacketPayloadView::new(body.payload());
+        let icmp_offset = if header.is_some() { 0 } else { 34 };
+        assert_eq!(view.read_array::<2>(icmp_offset), Some([3, 3]));
+        let quote = view
+            .read_array::<28>(icmp_offset + 8)
+            .expect("complete ICMP quote");
+        assert_eq!(&quote[12..16], SOURCE.as_bytes());
+        assert_eq!(&quote[16..20], LOCAL.as_bytes());
+        assert_eq!(&quote[20..], &[0, 68, 0, 67, 0, 8, 0, 0]);
+        RESPONSES.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    let runtime = crate::net::runtime::create_runtime().expect("ICMP quote runtime");
+    manager::init_network_manager_in(runtime);
+    let mut config = NetworkConfig::default();
+    config.ipv4.address = LOCAL;
+    config.ipv4.subnet_mask = Ipv4Address::new([255, 255, 255, 0]);
+    let if_id =
+        register_operational_interface(runtime, "icmp-quote", PrimaryPreference::Auto, config);
+    let mut stack = NetworkStack::new_in(runtime);
+    stack.refresh_interface_topology();
+    stack.transmit_fn = transmit;
+    let now = crate::time::get_uptime_ms();
+    stack.update_time(now);
+    stack.arp_cache_insert_on(if_id, SOURCE, MacAddress::new([2, 1, 2, 3, 4, 5]), now);
+    RESPONSES.store(0, Ordering::Relaxed);
+
+    let mut original = [0; 28];
+    original[0] = 0x45;
+    original[2..4].copy_from_slice(&28u16.to_be_bytes());
+    original[8] = 64;
+    original[9] = IpProtocol::Udp.into();
+    original[12..16].copy_from_slice(SOURCE.as_bytes());
+    original[16..20].copy_from_slice(LOCAL.as_bytes());
+    original[20..].copy_from_slice(&[0, 68, 0, 67, 0, 8, 0, 0]);
+    let checksum = crate::net::l3::ipv4::Ipv4Header::compute_checksum_static(&original[..20]);
+    original[10..12].copy_from_slice(&checksum.to_be_bytes());
+    let mut writer = GeneratedPacketWriter::new(original.len(), 64).expect("IP quote");
+    writer
+        .write_generated_bytes(&original)
+        .expect("write IP quote");
+    stack.send_icmp_error_payload(
+        if_id,
+        SOURCE,
+        DestUnreachCode::PortUnreachable,
+        None,
+        writer.finish().expect("IP datagram"),
+        now,
+    );
+    assert_eq!(RESPONSES.load(Ordering::Relaxed), 1);
+}
+
 pub(crate) fn interface_topology() -> bool {
+    icmp_ipv4_error_quotes_the_complete_header_and_transport_prefix();
     ipv4_queue_resolves_the_gateway_and_preserves_the_datagram();
     fragment_rejection_preserves_port_admission_progress();
     ipv4_udp_preserves_frame_backing_with_and_without_reassembly();

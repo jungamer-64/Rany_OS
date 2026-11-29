@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::net::l3::icmp::{IcmpBuilder, IcmpType};
+use crate::net::l3::ipv4::Ipv4Header;
 use crate::net::l4::tcp::EndpointAddr as TcpEndpointAddr;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::transport::tcp_table_in;
@@ -362,7 +363,7 @@ impl NetworkStack {
         };
         let header_buf = header_storage.as_slice();
 
-        let Some(ip) = Ipv4Packet::parse(&header_buf[..header_len]) else {
+        let Some(ip) = Ipv4Header::parse_prefix(header_buf, total_len) else {
             return false;
         };
 
@@ -393,7 +394,7 @@ impl NetworkStack {
         }
 
         // RFC 1122: MUST NOT send ICMP errors for non-initial fragments.
-        if ip.header().fragment_offset() != 0 {
+        if ip.fragment_offset() != 0 {
             return false;
         }
 

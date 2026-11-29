@@ -16,8 +16,7 @@ use crate::net::l3::icmp::{
 use crate::net::l3::icmpv6::{Icmpv6Builder, Icmpv6Processor, Icmpv6Result, Icmpv6Type};
 use crate::net::l3::igmp::{IgmpProcessor, IgmpResult, multicast_ip_to_mac};
 use crate::net::l3::ipv4::{
-    IpProtocol, Ipv4Address, Ipv4Config, Ipv4Packet, Ipv4PacketMut, Ipv4ProcessResult,
-    Ipv4Processor,
+    IpProtocol, Ipv4Address, Ipv4Config, Ipv4PacketMut, Ipv4ProcessResult, Ipv4Processor,
 };
 use crate::net::l3::ipv6::{
     IPV6_HEADER_SIZE, Ipv6Address, Ipv6Config, Ipv6PacketMut, Ipv6PmtuCache, Ipv6ProcessResult,

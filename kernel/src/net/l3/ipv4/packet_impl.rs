@@ -7,31 +7,8 @@ use super::*;
 impl<'a> Ipv4Packet<'a> {
     /// Parse an IPv4 packet from raw bytes (zero-copy)
     pub fn parse(data: &'a [u8]) -> Option<Self> {
-        if data.len() < Ipv4Header::MIN_SIZE {
-            return None;
-        }
-
-        let header = crate::util::get_ref::<Ipv4Header>(data, 0)?;
-        let packet = Ipv4Packet { header, data };
-
-        // Verify version
-        if packet.header().version() != 4 {
-            return None;
-        }
-
-        // Verify header length
-        let header_len = packet.header().header_len();
-        if header_len < Ipv4Header::MIN_SIZE || header_len > data.len() {
-            return None;
-        }
-
-        // Verify total length
-        let total_len = packet.header().total_length() as usize;
-        if total_len < header_len || total_len > data.len() {
-            return None;
-        }
-
-        Some(packet)
+        let header = Ipv4Header::parse_prefix(data, data.len())?;
+        Some(Self { header, data })
     }
 
     /// Get the IPv4 header
@@ -73,6 +50,33 @@ impl<'a> Ipv4Packet<'a> {
             .get(..header_len)
             .is_some_and(Ipv4Header::header_checksum_is_valid)
     }
+}
+
+impl Ipv4Header {
+    /// Check a complete header read from a possibly segmented packet.
+    /// The available packet length includes any bytes beyond this prefix.
+    pub(crate) fn parse_prefix(prefix: &[u8], available_packet_len: usize) -> Option<&Self> {
+        let header = crate::util::get_ref::<Self>(prefix, 0)?;
+        let header_len = header.header_len();
+        let total_len = usize::from(header.total_length());
+        (header.version() == 4
+            && (Self::MIN_SIZE..=prefix.len()).contains(&header_len)
+            && (header_len..=available_packet_len).contains(&total_len))
+        .then_some(header)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ipv4_header_prefix_accepts_data_beyond_the_prefix() {
+    let mut header = [0; 20];
+    header[0] = 0x45;
+    header[2..4].copy_from_slice(&28u16.to_be_bytes());
+    assert!(Ipv4Header::parse_prefix(&header, 28).is_some());
+    assert!(Ipv4Header::parse_prefix(&header, 27).is_none());
+    assert!(Ipv4Packet::parse(&header).is_none());
+    header[0] = 0x46;
+    assert!(Ipv4Header::parse_prefix(&header, 28).is_none());
 }
 
 impl<'a> Ipv4PacketMut<'a> {
