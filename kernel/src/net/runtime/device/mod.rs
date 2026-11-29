@@ -362,7 +362,6 @@ pub struct NetDeviceHandle {
     /// Driver calls hold it shared; stop holds it exclusively, so stop runs
     /// only after every submission and event call has returned.
     driver_gate: PoisonRwLock<()>,
-    active: AtomicBool,
     tx_worker_started: AtomicBool,
     event_worker_started: AtomicBool,
 }
@@ -402,7 +401,6 @@ impl NetDeviceHandle {
             rx_pool,
             event_sink: Box::new(NetEventSink::new()),
             driver_gate: PoisonRwLock::new(()),
-            active: AtomicBool::new(true),
             tx_worker_started: AtomicBool::new(false),
             event_worker_started: AtomicBool::new(false),
         })
