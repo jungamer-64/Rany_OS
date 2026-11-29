@@ -596,18 +596,21 @@ fn with_port_handle_in<R>(
 }
 
 /// Start the port's TX and event workers. Each worker owns a handle to its
-/// port until the port's stop closes admission and wakes it.
+/// port until stop closes admission and wakes it. The driver adapter enters
+/// its own domain at each device call while these workers stay kernel-owned.
 fn start_port_workers(handle: &Arc<NetDeviceHandle>) -> Result<(), &'static str> {
     for queue in 0..handle.tx.queue_count() {
-        crate::task::spawn(
+        crate::task::spawn_in_domain(
             tx_worker(Arc::clone(handle), queue),
             crate::task::TaskOptions::any(),
+            crate::domain::DomainId::KERNEL,
         )
         .map_err(|_| "failed to spawn network TX worker")?;
     }
-    crate::task::spawn(
+    crate::task::spawn_in_domain(
         event_worker(Arc::clone(handle)),
         crate::task::TaskOptions::any(),
+        crate::domain::DomainId::KERNEL,
     )
     .map_err(|_| "failed to spawn network event worker")?;
     Ok(())

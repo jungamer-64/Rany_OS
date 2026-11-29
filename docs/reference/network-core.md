@@ -83,6 +83,7 @@ ExoRust のネットワークについて語彙・優先順位・性能モデル
 - 送信単位は frame であり、生成した header packet と body からなる。body は所有権を渡す `PacketPayload` か、送信側が自分の handle を持ち続ける `RetainedPayload` である。所有権を渡す body は headroom があれば header をその場に前置する。
 - port が frame を受理すると、frame は device から見える region だけになる。所有 packet は region へ消費され、retained body は凍結済みなので、region が存在する間その byte へ書き込める CPU handle は存在しない。region は driver の exactly-once completion か port 停止の成功まで backing を pool へ返さない。送信側へ返却する owner はない。
 - 通常のデータ送信は受理結果を返す。送信完了に依存する制御処理には、リースの終端結果を一度だけ通知する。拒否は理由（interface 停止、port 不在、port 停止、lease 枯渇、descriptor 上限超過、lease 記憶域不足）と未変更の frame を返し、device access を一切残さない。
+- IP 送信では近隣解決待ちへの収容と、port による受理を区別する。保留キューは送信先と次ホップを保持し、次ホップが解決された時点で送信する。満杯時は新規収容を拒否し、収容済みのパケットは解決または期限切れまで保持する。分割送信が途中で停止した場合は、既に受理された IP payload のバイト数を返す。
 - TX lease は port ごとの表が所有し、`Queued -> Submitting -> DeviceOwned -> 解放` の順序を持つ。submission 中に届いた同期 completion は `Submitting` に記録し、descriptor visit の終了時に適用する。completion はその port 自身の submit 済み lease にだけ有効で、他 port の lease、未 submit の lease、重複 completion は拒否する。
 - completion outcome は `Transmitted`、`NotTransmitted`、`OutcomeUnknown` を区別し、port ごとに計数する。port の停止は受理を閉じて未 submit の lease を解放し、driver が device access の終了を証明した後にだけ受理済みの lease を解放する。停止に失敗した port は lease を保持したまま再試行を待つ。
 - device が公開する `max_tx_segments` が descriptor fan-out の authority である。TCP は payload の segment 数をこの上限から header 用の 1 を引いた数に収める。上限を超える frame は、先頭の小さな body segment（合計 64 byte まで）を header packet の tailroom へ移して収め、それでも収まらなければ受理しない。
@@ -94,6 +95,7 @@ ExoRust のネットワークについて語彙・優先順位・性能モデル
 - 低トラフィック時は interrupt-driven を使い、省電力と簡潔な待機を維持する。
 - 高トラフィック時は hybrid / busy polling に移行し、receive livelock と interrupt overhead を抑える。
 - polling / interrupt 切替は datapath や driver 層の追加オプションではなく、network runtime の標準的な振る舞いとして扱う。
+- port のイベントワーカーが、割り込みと処理した RX／TX の件数に応じてポーリング間隔を切り替える。port の停止時にはイベントを待っているワーカーを起こして終了させる。
 
 ### 3.4 Canonical target: batch / scatter-gather / offload を packet-native に統合する
 

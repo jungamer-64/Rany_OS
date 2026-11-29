@@ -148,9 +148,10 @@ pub(crate) fn ensure_interface_runtime_in(
     };
 
     if !interface_runtime.drive_started.swap(true, Ordering::AcqRel)
-        && let Err(error) = crate::task::spawn(
+        && let Err(error) = crate::task::spawn_in_domain(
             dhcp_v4_drive_task(Arc::clone(&interface_runtime)),
             crate::task::TaskOptions::any(),
+            crate::domain::DomainId::KERNEL,
         )
     {
         interface_runtime
@@ -162,9 +163,10 @@ pub(crate) fn ensure_interface_runtime_in(
     if !interface_runtime
         .v6_drive_started
         .swap(true, Ordering::AcqRel)
-        && let Err(error) = crate::task::spawn(
+        && let Err(error) = crate::task::spawn_in_domain(
             dhcp_v6_drive_task(Arc::clone(&interface_runtime)),
             crate::task::TaskOptions::any(),
+            crate::domain::DomainId::KERNEL,
         )
     {
         interface_runtime
@@ -240,9 +242,10 @@ pub(crate) fn restart_interface_runtime_in(
     }
 
     if !interface_runtime.drive_started.swap(true, Ordering::AcqRel)
-        && let Err(error) = crate::task::spawn(
+        && let Err(error) = crate::task::spawn_in_domain(
             dhcp_v4_drive_task(Arc::clone(&interface_runtime)),
             crate::task::TaskOptions::any(),
+            crate::domain::DomainId::KERNEL,
         )
     {
         interface_runtime
@@ -271,14 +274,17 @@ pub(crate) fn primary_v4_client_in(runtime: NetRuntimeHandle) -> Option<Arc<Dhcp
     primary_interface_runtime_in(runtime).map(|runtime| Arc::clone(&runtime.v4))
 }
 
+// A NIC registration can run in a driver domain. DHCP dispatchers run under
+// the kernel's authority to bind the reserved DHCP client ports.
 fn ensure_v4_dispatcher_task_in(runtime: NetRuntimeHandle) -> Result<(), DhcpRuntimeError> {
     if runtime_state_for(runtime)
         .v4_dispatcher_started
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
-        && let Err(error) = crate::task::spawn(
+        && let Err(error) = crate::task::spawn_in_domain(
             dhcp_v4_dispatcher_task(runtime),
             crate::task::TaskOptions::any(),
+            crate::domain::DomainId::KERNEL,
         )
     {
         runtime_state_for(runtime)
@@ -294,9 +300,10 @@ fn ensure_v6_dispatcher_task_in(runtime: NetRuntimeHandle) -> Result<(), DhcpRun
         .v6_dispatcher_started
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
-        && let Err(error) = crate::task::spawn(
+        && let Err(error) = crate::task::spawn_in_domain(
             dhcp_v6_dispatcher_task(runtime),
             crate::task::TaskOptions::any(),
+            crate::domain::DomainId::KERNEL,
         )
     {
         runtime_state_for(runtime)
