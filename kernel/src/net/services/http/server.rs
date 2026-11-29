@@ -242,52 +242,6 @@ async fn run_http_service_loops_in(runtime: NetRuntimeHandle) {
     .await;
 }
 
-/// 【設計書準拠】適応的ポーリングをHTTPサービスに適用
-///
-/// 低負荷時は10msスリープで省電力、高負荷時は1msに短縮して
-/// レスポンスレイテンシを低減する。
-///
-/// ネットワークドライバ処理はISR + runtime_command_task で非同期に
-/// 駆動されるため、ここでは yield / sleep でExecutorに制御を渡すのみ。
-async fn run_net_poller_in(runtime: NetRuntimeHandle) {
-    let mut consecutive_idle: u32 = 0;
-    let signal = &http_runtime_in(runtime).poller_signal;
-    let mut observed_signal_seq = signal.sequence();
-    // LOOP_PROOF: mode=event; reason=Loop progress is controlled by explicit break or return on state transitions/events.;
-    loop {
-        // ISR + runtime_command_task が非同期にパケット処理を行うため、
-        // ここでは Executor へ制御を返しつつ、HTTP接続イベント通知を待機する。
-        // Poll event は non-ISR の文脈で device event queue に投入する。
-        task::yield_now().await;
-
-        let active = http_runtime_in(runtime)
-            .active_connections
-            .load(Ordering::Acquire);
-        let wait_ms = if active > 0 {
-            consecutive_idle = 0;
-            1
-        } else {
-            consecutive_idle = consecutive_idle.saturating_add(1);
-            // アイドル回数に応じて待機間隔を拡大（最大50ms）。
-            host_http_idle_wait_ms(consecutive_idle)
-        };
-
-        match wait_http_poller_signal_or_timeout(signal, &mut observed_signal_seq, wait_ms).await {
-            Ok(true) => consecutive_idle = 0,
-            Ok(false) => {}
-            Err(cause) => {
-                log::error!("HTTP poll timer failed: {cause}");
-                return;
-            }
-        }
-
-        // active 接続時は高頻度で、idle 時も最大待機に達したサイクルで Poll を投入する。
-        // Queue が埋まっている場合 enqueue_event は false を返すため、ここでは best-effort とする。
-        if active > 0 || wait_ms >= HOST_HTTP_IDLE_WAIT_MAX_MS as u64 {
-            let _ = enqueue_runtime_poll_events_in(runtime);
-        }
-    }
-}
 
 /// 【async-first 設計】接続を並行処理するHTTPサービスメインループ
 ///
