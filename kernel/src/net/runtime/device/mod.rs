@@ -721,6 +721,196 @@ const IDLE_PORT_POLL_MS: u64 = 50;
 const PORT_EVENT_BATCH: usize = 32;
 const BUSY_POLL_ROUNDS: usize = 8;
 
+enum PortEventMode {
+    Timed {
+        interval_ms: u64,
+        last_counts: Option<(u64, u64)>,
+    },
+    InterruptsArmed,
+    BusyPolling,
+    /// A transition can fail after updating only some hardware queues.
+    RearmPending,
+}
+
+enum PortWork {
+    Event(NetDriverEvent),
+    AdaptivePoll,
+}
+
+fn poll_port(
+    handle: &NetDeviceHandle,
+    rounds: usize,
+    last_counts: &mut Option<(u64, u64)>,
+) -> Result<bool, &'static str> {
+    let packet_counts = || {
+        let stats = handle.driver.stats();
+        (stats.rx_packets, stats.tx_packets)
+    };
+    let mut previous = last_counts.unwrap_or_else(packet_counts);
+    let mut made_progress = false;
+    for _ in 0..rounds {
+        handle.driver.poll(handle.binding.if_id.0)?;
+        let current = packet_counts();
+        *last_counts = Some(current);
+        if current == previous {
+            break;
+        }
+        made_progress = true;
+        previous = current;
+    }
+    Ok(made_progress)
+}
+
+fn rearm_port(handle: &NetDeviceHandle) -> Result<(), &'static str> {
+    handle.driver.set_interrupts_enabled(true)?;
+    // A completion may have arrived after the last empty poll, while
+    // interrupts were still suppressed. Observe it with delivery armed.
+    handle.driver.poll(handle.binding.if_id.0)
+}
+
+async fn event_worker(handle: Arc<NetDeviceHandle>) {
+    use crate::task::{self, TimeoutResult};
+
+    let mut mode = if handle.interrupt_moderation {
+        PortEventMode::InterruptsArmed
+    } else {
+        PortEventMode::Timed {
+            interval_ms: IDLE_PORT_POLL_MS,
+            last_counts: None,
+        }
+    };
+    let mut events = 0;
+    let wait_for_event = || DeviceQueueWaitFuture {
+        handle: &handle,
+        kind: DeviceQueueKind::Event,
+    };
+
+    // LOOP_PROOF: mode=event; reason=The worker waits while idle and yields after each bounded polling turn under sustained work.;
+    loop {
+        match handle.lifecycle() {
+            PortLifecycle::Starting => {
+                DeviceQueueWaitFuture {
+                    handle: &handle,
+                    kind: DeviceQueueKind::PortStart,
+                }
+                .await;
+                continue;
+            }
+            PortLifecycle::Running => {}
+            _ => return,
+        }
+
+        let batch_full = events == PORT_EVENT_BATCH;
+        let work = if batch_full {
+            PortWork::AdaptivePoll
+        } else if let Some(event) = handle.event_sink.pop() {
+            if event == NetDriverEvent::Poll && matches!(mode, PortEventMode::Timed { .. }) {
+                PortWork::AdaptivePoll
+            } else {
+                PortWork::Event(event)
+            }
+        } else {
+            events = 0;
+            let interval = match mode {
+                PortEventMode::InterruptsArmed => {
+                    wait_for_event().await;
+                    continue;
+                }
+                PortEventMode::Timed { interval_ms, .. } => Some(interval_ms),
+                PortEventMode::RearmPending => Some(ACTIVE_PORT_POLL_MS),
+                PortEventMode::BusyPolling => None,
+            };
+            if let Some(interval_ms) = interval {
+                let rearming = matches!(mode, PortEventMode::RearmPending);
+                match task::with_timeout(wait_for_event(), interval_ms).await {
+                    TimeoutResult::Completed(()) if !rearming => continue,
+                    TimeoutResult::Completed(()) | TimeoutResult::TimedOut => {}
+                    TimeoutResult::TimerFailed(error) => {
+                        log::warn!(target: "net::device", "device port={} poll timer failed: {error}", handle.binding.port_id.as_u64());
+                        if rearming {
+                            task::yield_now().await;
+                        } else {
+                            wait_for_event().await;
+                            continue;
+                        }
+                    }
+                }
+            }
+            PortWork::AdaptivePoll
+        };
+
+        {
+            let _driver_guard = handle
+                .driver_gate
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            if handle.lifecycle() != PortLifecycle::Running {
+                return;
+            }
+            let binding = handle.binding;
+            let result = match work {
+                PortWork::Event(event) => {
+                    events += 1;
+                    if let PortEventMode::Timed { interval_ms, .. } = &mut mode {
+                        *interval_ms = ACTIVE_PORT_POLL_MS;
+                    }
+                    match event {
+                        NetDriverEvent::Poll => handle.driver.poll(binding.if_id.0),
+                        _ => handle.driver.handle_event(binding.if_id.0, event),
+                    }
+                }
+                PortWork::AdaptivePoll => {
+                    events = 0;
+                    match mode {
+                        PortEventMode::Timed {
+                            ref mut interval_ms,
+                            ref mut last_counts,
+                        } => poll_port(&handle, 1, last_counts).map(|made_progress| {
+                            *interval_ms = if made_progress {
+                                ACTIVE_PORT_POLL_MS
+                            } else {
+                                IDLE_PORT_POLL_MS
+                            };
+                        }),
+                        PortEventMode::RearmPending => {
+                            rearm_port(&handle).map(|()| mode = PortEventMode::InterruptsArmed)
+                        }
+                        PortEventMode::InterruptsArmed | PortEventMode::BusyPolling => {
+                            let start = if matches!(mode, PortEventMode::InterruptsArmed) {
+                                handle.driver.set_interrupts_enabled(false)
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(error) = start {
+                                mode = PortEventMode::RearmPending;
+                                Err(error)
+                            } else {
+                                mode = PortEventMode::BusyPolling;
+                                let polled = poll_port(&handle, BUSY_POLL_ROUNDS, &mut None);
+                                if matches!(polled, Ok(true)) {
+                                    Ok(())
+                                } else {
+                                    mode = PortEventMode::RearmPending;
+                                    let rearmed = rearm_port(&handle).map(|()| {
+                                        mode = PortEventMode::InterruptsArmed;
+                                    });
+                                    polled.and(rearmed)
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            if let Err(error) = result {
+                log::warn!(target: "net::device", "device port={} event processing failed: {error}", binding.port_id.as_u64());
+            }
+        }
+        if batch_full || (events == 0 && matches!(mode, PortEventMode::BusyPolling)) {
+            task::yield_now().await;
+        }
+    }
+}
+
 enum PortRegistrationSlot {
     Reserved,
     Bound(Arc<NetDeviceHandle>),

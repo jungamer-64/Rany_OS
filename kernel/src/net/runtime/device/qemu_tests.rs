@@ -15,7 +15,30 @@ impl Wake for WakeCounter {
     }
 }
 
+struct ModerationFixture {
+    handled: AtomicUsize,
+    masks: AtomicUsize,
+    rearms: AtomicUsize,
+    fail_rearm: AtomicBool,
+    masked_completion: AtomicBool,
+    rearm_completion: AtomicBool,
+}
+
+impl ModerationFixture {
+    fn new() -> Self {
+        Self {
+            handled: AtomicUsize::new(0),
+            masks: AtomicUsize::new(0),
+            rearms: AtomicUsize::new(0),
+            fail_rearm: AtomicBool::new(true),
+            masked_completion: AtomicBool::new(false),
+            rearm_completion: AtomicBool::new(false),
+        }
+    }
+}
+
 struct FakeDriverState {
+    moderation: Option<ModerationFixture>,
     bind_calls: AtomicUsize,
     last_if_id: AtomicU16,
     last_event_queue: AtomicU16,
@@ -30,6 +53,7 @@ struct FakeDriverState {
 impl FakeDriverState {
     const fn new() -> Self {
         Self {
+            moderation: None,
             bind_calls: AtomicUsize::new(0),
             last_if_id: AtomicU16::new(0),
             last_event_queue: AtomicU16::new(u16::MAX),
@@ -172,7 +196,12 @@ unsafe impl NetDevicePort for FakeDriver {
             max_tx_segments: core::num::NonZeroU16::new(8).expect("fake segment limit is non-zero"),
             mtu: stack::MTU as u32,
             mac: MacAddress::from_octets(0, 1, 2, 3, 4, 5),
-            flags: NETDEV_FLAG_HEALTHY,
+            flags: NETDEV_FLAG_HEALTHY
+                | self
+                    .state
+                    .moderation
+                    .as_ref()
+                    .map_or(0, |_| NETDEV_FLAG_INTERRUPT_MODERATION),
         }
     }
 
@@ -203,14 +232,39 @@ unsafe impl NetDevicePort for FakeDriver {
         Ok(())
     }
 
+    fn set_interrupts_enabled(&self, enabled: bool) -> Result<(), &'static str> {
+        if let Some(moderation) = &self.state.moderation {
+            if enabled {
+                moderation.rearms.fetch_add(1, Ordering::Relaxed);
+                if moderation.fail_rearm.swap(false, Ordering::Relaxed) {
+                    return Err("test interrupt rearm failed");
+                }
+                moderation.rearm_completion.store(true, Ordering::Relaxed);
+            } else {
+                moderation.masks.fetch_add(1, Ordering::Relaxed);
+                moderation.masked_completion.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
     fn poll(&self, if_id: u16) -> Result<(), &'static str> {
         self.state.last_if_id.store(if_id, Ordering::Release);
         self.state.poll_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(moderation) = &self.state.moderation
+            && (moderation.masked_completion.swap(false, Ordering::Relaxed)
+                || moderation.rearm_completion.swap(false, Ordering::Relaxed))
+        {
+            self.state.rx_packets.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
     fn handle_event(&self, if_id: u16, event: NetDriverEvent) -> Result<(), &'static str> {
         self.state.last_if_id.store(if_id, Ordering::Release);
+        if let Some(moderation) = &self.state.moderation {
+            moderation.handled.fetch_add(1, Ordering::Release);
+        }
         if let NetDriverEvent::QueueWake { queue_index } = event {
             self.state
                 .last_event_queue
@@ -353,6 +407,74 @@ async fn schedule_event_from_interrupt_context_enqueues_successfully(runtime: Ne
         crate::task::TimeoutResult::Completed(Ok(()))
     ));
     assert!(unregister_test_port(runtime, if_id));
+}
+
+async fn wait_for_port_observation(ready: impl Fn() -> bool) {
+    let observed = async {
+        // LOOP_PROOF: mode=condition; reason=The fake port publishes its observed driver calls and timer waits are bounded by the enclosing deadline.;
+        while !ready() {
+            crate::task::sleep_ms(1).await?;
+        }
+        Ok::<_, kernel_api::service::time::TimerError>(())
+    };
+    assert!(matches!(
+        crate::task::with_timeout(observed, 5000).await,
+        crate::task::TimeoutResult::Completed(Ok(()))
+    ));
+}
+
+async fn moderated_port_handles_idle_and_burst_events(runtime: NetRuntimeHandle) {
+    let state = Arc::new(FakeDriverState {
+        moderation: Some(ModerationFixture::new()),
+        ..FakeDriverState::new()
+    });
+    let if_id = register_test_port(
+        runtime,
+        83,
+        Box::new(FakeDriver::new(Arc::clone(&state))),
+        PrimaryPortPolicy::Never,
+    )
+    .expect("register moderated port");
+    let moderation = state.moderation.as_ref().unwrap();
+
+    assert_eq!(
+        with_port_handle_in(runtime, if_id, |handle| {
+            handle.enqueue_event_from_isr(NetDriverEvent::Interrupt)
+        }),
+        Some(true)
+    );
+    wait_for_port_observation(|| moderation.handled.load(Ordering::Acquire) == 1).await;
+    assert_eq!(moderation.masks.load(Ordering::Relaxed), 0);
+    assert_eq!(moderation.rearms.load(Ordering::Relaxed), 0);
+    assert_eq!(state.poll_calls.load(Ordering::Relaxed), 0);
+
+    let queued = with_port_handle_in(runtime, if_id, |handle| {
+        let _gate = handle
+            .driver_gate
+            .write()
+            .unwrap_or_else(|_| panic!("fake driver gate poisoned"));
+        // Publish the full burst before the worker can dispatch it.
+        for index in 0..=PORT_EVENT_BATCH {
+            assert!(handle.enqueue_event(NetDriverEvent::QueueWake {
+                queue_index: index as u16,
+            }));
+        }
+    });
+    assert_eq!(queued, Some(()));
+    wait_for_port_observation(|| {
+        state.rx_packets.load(Ordering::Acquire) == 2
+            && moderation.handled.load(Ordering::Acquire) == PORT_EVENT_BATCH + 2
+    })
+    .await;
+    assert_eq!(moderation.masks.load(Ordering::Relaxed), 1);
+    assert_eq!(moderation.rearms.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        state.last_event_queue.load(Ordering::Acquire),
+        PORT_EVENT_BATCH as u16
+    );
+    assert!(unregister_test_port(runtime, if_id));
+    assert_eq!(state.stop_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(lookup_if_by_port_id_in(runtime, test_port_id(83)), None);
 }
 
 fn unpublished_handle(
@@ -1246,6 +1368,8 @@ pub(crate) async fn device_ownership() -> bool {
     let runtime = crate::net::runtime::create_runtime().expect("isolated device runtime");
     log::info!("[kernel-test][net][device] ISR event delivery");
     schedule_event_from_interrupt_context_enqueues_successfully(runtime).await;
+    log::info!("[kernel-test][net][device] interrupt moderation and rearm");
+    moderated_port_handles_idle_and_burst_events(runtime).await;
     let cases: &[(&str, fn(NetRuntimeHandle))] = &[
         (
             "register_port_exposes_snapshot_smoke",
