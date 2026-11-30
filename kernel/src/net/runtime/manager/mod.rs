@@ -66,17 +66,12 @@ pub(crate) struct ActiveInterfaceConfig {
 
 pub(crate) struct InterfaceTopologySnapshot {
     revision: InterfaceTopologyRevision,
-    primary: Option<NetIfId>,
     entries: Vec<ActiveInterfaceConfig>,
 }
 
 impl InterfaceTopologySnapshot {
     pub(crate) fn revision(&self) -> InterfaceTopologyRevision {
         self.revision
-    }
-
-    pub(crate) fn primary(&self) -> Option<NetIfId> {
-        self.primary
     }
 
     pub(crate) fn contains(&self, if_id: NetIfId) -> bool {
@@ -826,11 +821,7 @@ pub(crate) fn try_interface_topology_in(
             .binary_search_by_key(&if_id, |entry| entry.if_id)
             .is_ok()
     }));
-    Some(InterfaceTopologySnapshot {
-        revision,
-        primary: manager.primary,
-        entries,
-    })
+    Some(InterfaceTopologySnapshot { revision, entries })
 }
 
 fn publish_interface_topology_change(

@@ -262,7 +262,6 @@ pub struct NetworkStack {
     /// Manager topology revision fully reconciled into this core-local replica.
     applied_topology_revision: crate::net::runtime::manager::InterfaceTopologyRevision,
     /// Primary interface copied only as part of an atomic topology reconciliation.
-    reconciled_primary: Option<NetIfId>,
     /// Manager revision fully applied to this per-core stack.
     /// Canonical device transmit boundary shared by every core-local stack.
     transmit_fn: TransmitFn,
@@ -350,10 +349,6 @@ impl InterfaceStackState {
             self.ndp = None;
         }
         self.config = config;
-    }
-
-    pub(crate) fn config(&self) -> NetworkConfig {
-        self.config
     }
 
     pub(crate) fn has_ipv6(&self) -> bool {

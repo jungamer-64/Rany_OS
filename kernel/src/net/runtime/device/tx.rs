@@ -340,8 +340,6 @@ pub(crate) enum TxAdmissionCause {
     QueueFull,
     /// The frame needs more descriptors than the port accepts.
     TooManySegments,
-    /// Lease descriptor storage could not be reserved.
-    ResourceExhausted,
 }
 
 impl TxAdmissionCause {
@@ -352,7 +350,6 @@ impl TxAdmissionCause {
             Self::PortStopped => "device port admits no new transmissions",
             Self::QueueFull => "device TX leases are exhausted",
             Self::TooManySegments => "frame exceeds the device descriptor limit",
-            Self::ResourceExhausted => "TX lease descriptor storage is unavailable",
         }
     }
 }

@@ -4,54 +4,6 @@
 
 use super::*;
 
-impl<'a> Ipv4Packet<'a> {
-    /// Parse an IPv4 packet from raw bytes (zero-copy)
-    pub fn parse(data: &'a [u8]) -> Option<Self> {
-        let header = Ipv4Header::parse_prefix(data, data.len())?;
-        Some(Self { header, data })
-    }
-
-    /// Get the IPv4 header
-    pub fn header(&self) -> &Ipv4Header {
-        self.header
-    }
-
-    /// Get source address
-    pub fn source(&self) -> Ipv4Address {
-        self.header().source()
-    }
-
-    /// Get destination address
-    pub fn destination(&self) -> Ipv4Address {
-        self.header().destination()
-    }
-
-    /// Get protocol
-    pub fn protocol(&self) -> IpProtocol {
-        self.header().protocol()
-    }
-
-    /// Get TTL
-    pub fn ttl(&self) -> u8 {
-        self.header().ttl()
-    }
-
-    /// Get the payload (zero-copy)
-    pub fn payload(&self) -> &'a [u8] {
-        let header_len = self.header().header_len();
-        let total_len = self.header().total_length() as usize;
-        &self.data[header_len..total_len]
-    }
-
-    /// Verify header checksum
-    pub fn verify_checksum(&self) -> bool {
-        let header_len = self.header().header_len();
-        self.data
-            .get(..header_len)
-            .is_some_and(Ipv4Header::header_checksum_is_valid)
-    }
-}
-
 impl Ipv4Header {
     /// Check a complete header read from a possibly segmented packet.
     /// The available packet length includes any bytes beyond this prefix.
@@ -74,7 +26,7 @@ fn ipv4_header_prefix_accepts_data_beyond_the_prefix() {
     header[2..4].copy_from_slice(&28u16.to_be_bytes());
     assert!(Ipv4Header::parse_prefix(&header, 28).is_some());
     assert!(Ipv4Header::parse_prefix(&header, 27).is_none());
-    assert!(Ipv4Packet::parse(&header).is_none());
+    assert!(Ipv4Header::parse_prefix(&header, header.len()).is_none());
     header[0] = 0x46;
     assert!(Ipv4Header::parse_prefix(&header, 28).is_none());
 }

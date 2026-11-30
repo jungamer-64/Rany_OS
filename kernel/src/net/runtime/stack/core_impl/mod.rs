@@ -175,11 +175,6 @@ impl NetworkStack {
         self.interface_config(if_id)
     }
 
-    fn default_interface_id(&self) -> Option<NetIfId> {
-        self.reconciled_primary
-            .filter(|if_id| self.interfaces.contains_key(if_id))
-    }
-
     pub(crate) fn interface_state_for_ingress(
         &self,
         if_id: NetIfId,
@@ -192,16 +187,6 @@ impl NetworkStack {
         if_id: NetIfId,
     ) -> Option<(NetIfId, &mut InterfaceStackState)> {
         self.interfaces.get_mut(&if_id).map(|state| (if_id, state))
-    }
-
-    pub(crate) fn primary_interface_state(&self) -> Option<(NetIfId, &InterfaceStackState)> {
-        self.default_interface_id()
-            .and_then(|if_id| self.interfaces.get(&if_id).map(|state| (if_id, state)))
-    }
-
-    pub(crate) fn primary_interface_config(&self) -> Option<NetworkConfig> {
-        self.primary_interface_state()
-            .map(|(_, state)| state.config())
     }
 
     fn select_ipv4_source(
@@ -613,7 +598,6 @@ impl NetworkStack {
             interfaces: BTreeMap::new(),
             applied_topology_revision:
                 crate::net::runtime::manager::InterfaceTopologyRevision::INITIAL,
-            reconciled_primary: None,
             transmit_fn: crate::net::runtime::bridge::transmit_from_stack_in,
             current_time: AtomicU64::new(0),
         }
@@ -668,13 +652,11 @@ impl NetworkStack {
         topology: crate::net::runtime::manager::InterfaceTopologySnapshot,
     ) {
         let revision = topology.revision();
-        let primary = topology.primary();
         self.interfaces.retain(|if_id, _| topology.contains(*if_id));
 
         for entry in topology.into_entries() {
             self.register_interface_state(entry.if_id, entry.config);
         }
-        self.reconciled_primary = primary;
         self.applied_topology_revision = revision;
     }
 

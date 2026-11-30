@@ -917,7 +917,7 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
 /// Benchmark network stack performance
 fn bench_network() {
     use crate::net::l2::ethernet::{EthernetFrame, MacAddress};
-    use crate::net::l3::ipv4::Ipv4Packet;
+    use crate::net::l3::ipv4::Ipv4Header;
     use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};
 
     const ITERATIONS: usize = 10000;
@@ -958,10 +958,10 @@ fn bench_network() {
 
     for _ in 0..ITERATIONS {
         let start = rdtsc();
-        let packet = Ipv4Packet::parse(&packet_data);
+        let header = Ipv4Header::parse_prefix(&packet_data, packet_data.len());
         let end = rdtsc();
         ip_parse.record(end - start);
-        core::hint::black_box(packet);
+        core::hint::black_box(header);
     }
     ip_parse.report();
 

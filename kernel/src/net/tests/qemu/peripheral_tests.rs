@@ -49,12 +49,14 @@ pub fn ethernet_owned_ipv4_payload_smoke() -> bool {
             12
         };
         frame[inner_offset..inner_offset + 2].copy_from_slice(&inner.to_be_bytes());
-        frame[inner_offset + 2..].copy_from_slice(b"ipv4");
+        let payload = &mut frame[inner_offset + 2..];
+        payload.copy_from_slice(b"ipv4");
+        let payload_ptr = payload.as_ptr();
 
         match processor.process_packet(packet) {
-            EthernetIngress::Ipv4 { packet, src_mac } if accepted => {
-                assert_eq!(src_mac, peer);
+            EthernetIngress::Ipv4(packet) if accepted => {
                 assert_eq!(packet.data(), b"ipv4");
+                assert_eq!(packet.data().as_ptr(), payload_ptr);
             }
             EthernetIngress::Dropped if !accepted => (),
             _ => panic!(
@@ -819,10 +821,6 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
     log::info!(target: "qemu::net", "fake-port case runtime allocated");
     crate::net::datapath::mempool::init_net_mempool_in(runtime).ok()?;
     let mut pending_stack = crate::net::runtime::stack::NetworkStack::new_in(runtime);
-    pending_stack
-        .primary_interface_state()
-        .is_none()
-        .then_some(())?;
     verify_unavailable_egress_rejection(runtime, &mut pending_stack)?;
     log::info!(target: "qemu::net", "egress rejection before topology publication verified");
     let mac_a = [0x02, 0, 0, 0, 1, 1];
@@ -851,7 +849,6 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
         let core_stack = stack_guard.as_mut()?;
         core_stack.interface_config(if_a)?;
         core_stack.interface_config(if_b)?;
-        (core_stack.primary_interface_state()?.0 == if_a).then_some(())?;
         let primary_before = core_stack
             .interface_stats(if_a)?
             .rx_dropped
@@ -1291,7 +1288,6 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
         let core_stack = stack_guard.as_mut()?;
         core_stack.interface_config(if_a).is_none().then_some(())?;
         core_stack.interface_config(if_b)?;
-        (core_stack.primary_interface_state()?.0 == if_b).then_some(())?;
         core_stack.arp_cache_insert_on(
             if_b,
             remote_ip,

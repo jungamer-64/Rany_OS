@@ -14,7 +14,8 @@ pub(crate) struct Ipv4IngressPacket {
 
 impl Ipv4IngressPacket {
     pub(crate) fn parse(packet: PacketRef) -> Option<Self> {
-        let header = *Ipv4Packet::parse(packet.data())?.header();
+        let data = packet.data();
+        let header = *Ipv4Header::parse_prefix(data, data.len())?;
         Some(Self { packet, header })
     }
 

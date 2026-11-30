@@ -106,7 +106,7 @@ impl RuntimeCommandHandler {
             return;
         };
         match state.process_ethernet(packet) {
-            EthernetIngress::Ipv4 { packet, .. } => {
+            EthernetIngress::Ipv4(packet) => {
                 self.receive_ipv4(runtime, if_id, packet, now, stack);
                 if let Some(stats) = stack.interface_stats(if_id) {
                     stats.record_rx(frame_len);

@@ -19,7 +19,7 @@ fn register_operational_interface(
     if_id
 }
 
-fn production_stacks_converge_on_primary_and_remove_stopped_interfaces() {
+fn production_stacks_apply_active_topology_and_remove_stopped_interfaces() {
     let runtime = crate::net::runtime::create_runtime().expect("isolated network runtime");
     crate::net::runtime::manager::init_network_manager_in(runtime);
     let if_a = register_operational_interface(
@@ -38,6 +38,10 @@ fn production_stacks_converge_on_primary_and_remove_stopped_interfaces() {
     );
 
     let revision = crate::net::runtime::manager::current_interface_topology_revision_in(runtime);
+    assert_eq!(
+        crate::net::runtime::manager::primary_interface_in(runtime),
+        Some(if_b)
+    );
     let mut stacks = core::array::from_fn::<_, 4, _>(|_| NetworkStack::new_in(runtime));
     assert!(
         stacks
@@ -54,9 +58,8 @@ fn production_stacks_converge_on_primary_and_remove_stopped_interfaces() {
             .expect("topology snapshot");
         stack.reconcile_interface_topology(topology);
         assert!(!stack.needs_interface_topology_revision(revision));
-        assert_eq!(stack.default_interface_id(), Some(if_b));
-        assert!(stack.interfaces.contains_key(&if_a));
-        assert!(stack.interfaces.contains_key(&if_b));
+        assert_eq!(stack.interface_config(if_a), Some(NetworkConfig::default()));
+        assert_eq!(stack.interface_config(if_b), Some(config_b));
     }
 
     crate::net::runtime::manager::set_interface_link_state_in(
@@ -77,9 +80,8 @@ fn production_stacks_converge_on_primary_and_remove_stopped_interfaces() {
             .expect("failover topology snapshot");
         stack.reconcile_interface_topology(topology);
         assert!(!stack.needs_interface_topology_revision(failover_revision));
-        assert_eq!(stack.default_interface_id(), Some(if_a));
-        assert!(stack.interfaces.contains_key(&if_a));
-        assert!(!stack.interfaces.contains_key(&if_b));
+        assert_eq!(stack.interface_config(if_a), Some(NetworkConfig::default()));
+        assert_eq!(stack.interface_config(if_b), None);
     }
 }
 
@@ -1030,7 +1032,7 @@ pub(crate) fn interface_topology() -> bool {
     ipv4_queue_resolves_the_gateway_and_preserves_the_datagram();
     fragment_rejection_preserves_port_admission_progress();
     ipv4_udp_preserves_frame_backing_with_and_without_reassembly();
-    production_stacks_converge_on_primary_and_remove_stopped_interfaces();
+    production_stacks_apply_active_topology_and_remove_stopped_interfaces();
     identical_topology_snapshot_preserves_interface_protocol_state();
     timeout_retries_after_queue_loss_and_manager_contention();
     ipv4_pmtu_remains_available_with_echo_disabled();

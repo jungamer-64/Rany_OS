@@ -86,13 +86,6 @@ pub struct Ipv4Header {
     // Options may follow (if IHL > 5)
 }
 
-/// Zero-copy IPv4 packet view
-pub struct Ipv4Packet<'a> {
-    header: &'a Ipv4Header,
-    /// Raw packet data
-    data: &'a [u8],
-}
-
 /// Mutable IPv4 packet builder
 pub struct Ipv4PacketMut<'a> {
     /// Raw buffer

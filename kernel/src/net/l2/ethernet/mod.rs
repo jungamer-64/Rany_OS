@@ -316,10 +316,7 @@ pub struct EthernetStats {
 /// Result of consuming an Ethernet frame owner.
 pub enum EthernetIngress {
     /// IPv4 packet to process
-    Ipv4 {
-        packet: PacketRef,
-        src_mac: MacAddress,
-    },
+    Ipv4(PacketRef),
     /// IPv6 packet to process
     Ipv6 {
         packet: PacketRef,
@@ -383,11 +380,12 @@ impl EthernetProcessor {
 
         // Dispatch by EtherType
         match ether_type {
-            EtherType::Ipv4 => {
-                self.finish_payload_packet(packet, EthernetHeader::SIZE, payload_len, |packet| {
-                    EthernetIngress::Ipv4 { packet, src_mac }
-                })
-            }
+            EtherType::Ipv4 => self.finish_payload_packet(
+                packet,
+                EthernetHeader::SIZE,
+                payload_len,
+                EthernetIngress::Ipv4,
+            ),
             EtherType::Ipv6 => {
                 self.finish_payload_packet(packet, EthernetHeader::SIZE, payload_len, |packet| {
                     EthernetIngress::Ipv6 { packet, src_mac }
@@ -415,7 +413,7 @@ impl EthernetProcessor {
                 packet,
                 inner_payload_offset,
                 inner_payload_len,
-                |packet| EthernetIngress::Ipv4 { packet, src_mac },
+                EthernetIngress::Ipv4,
             ),
             EtherType::Ipv6 => self.finish_payload_packet(
                 packet,

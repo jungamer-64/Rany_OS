@@ -453,24 +453,6 @@ impl<'a> Ipv6Packet<'a> {
     pub fn header(&self) -> &Ipv6Header {
         self.header
     }
-
-    /// Get source address
-    #[inline]
-    pub fn source(&self) -> Ipv6Address {
-        self.header().source()
-    }
-
-    /// Get destination address
-    #[inline]
-    pub fn destination(&self) -> Ipv6Address {
-        self.header().destination()
-    }
-
-    /// Get hop limit
-    #[inline]
-    pub fn hop_limit(&self) -> u8 {
-        self.header().hop_limit()
-    }
 }
 
 // =====================================================

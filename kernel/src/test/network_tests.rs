@@ -108,10 +108,10 @@ pub fn test_ethernet_frame() -> TestResult {
 
 /// Test IPv4 packet parsing
 pub fn test_ipv4_packet() -> TestResult {
-    use crate::net::l3::ipv4::{IpProtocol, Ipv4Address, Ipv4Header, Ipv4Packet};
+    use crate::net::l3::ipv4::{IpProtocol, Ipv4Address, Ipv4Header};
 
     // Test IPv4 address
-    let addr = Ipv4Address::new(192, 168, 1, 1);
+    let addr = Ipv4Address::new([192, 168, 1, 1]);
     if addr.octets() != [192, 168, 1, 1] {
         return TestResult::Failed(String::from("IPv4 address mismatch"));
     }
@@ -155,7 +155,7 @@ pub fn test_ipv4_packet() -> TestResult {
     // Destination IP (192.168.1.2)
     packet_data[16..20].copy_from_slice(&[192, 168, 1, 2]);
 
-    let packet = match Ipv4Packet::parse(&packet_data) {
+    let packet = match Ipv4Header::parse_prefix(&packet_data, packet_data.len()) {
         Some(p) => p,
         None => return TestResult::Failed(String::from("Failed to parse IPv4 packet")),
     };
@@ -179,11 +179,11 @@ pub fn test_ipv4_packet() -> TestResult {
         return TestResult::Failed(String::from("Wrong protocol"));
     }
 
-    if packet.source() != Ipv4Address::new(192, 168, 1, 1) {
+    if packet.source() != Ipv4Address::new([192, 168, 1, 1]) {
         return TestResult::Failed(String::from("Wrong source IP"));
     }
 
-    if packet.destination() != Ipv4Address::new(192, 168, 1, 2) {
+    if packet.destination() != Ipv4Address::new([192, 168, 1, 2]) {
         return TestResult::Failed(String::from("Wrong destination IP"));
     }
 
