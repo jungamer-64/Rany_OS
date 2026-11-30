@@ -114,8 +114,9 @@ impl NetworkWorkload {
 
 struct BenchmarkPortState {
     runtime: PoisonLock<Option<NetPortRuntimeHandle>>,
-    tx_packets: AtomicU64,
-    tx_bytes: AtomicU64,
+    measured_tx_packets: AtomicU64,
+    measured_tx_bytes: AtomicU64,
+    background_tx_packets: AtomicU64,
     expected_tx_payloads: PoisonLock<VecDeque<Range<u64>>>,
     tx_identity_mismatches: AtomicU64,
     tx_invalid_frames: AtomicU64,
@@ -126,8 +127,9 @@ impl BenchmarkPortState {
     fn new() -> Self {
         Self {
             runtime: PoisonLock::new(None),
-            tx_packets: AtomicU64::new(0),
-            tx_bytes: AtomicU64::new(0),
+            measured_tx_packets: AtomicU64::new(0),
+            measured_tx_bytes: AtomicU64::new(0),
+            background_tx_packets: AtomicU64::new(0),
             expected_tx_payloads: PoisonLock::new(VecDeque::with_capacity(NETWORK_PATH_MAX_BURST)),
             tx_identity_mismatches: AtomicU64::new(0),
             tx_invalid_frames: AtomicU64::new(0),
@@ -175,6 +177,7 @@ impl BenchmarkPortState {
 struct BenchmarkPort {
     state: Arc<BenchmarkPortState>,
     info: NetDeviceInfo,
+    measurement_peer: [u8; 6],
 }
 
 // SAFETY: this fixture performs no hardware access and holds no DMA authority after rejection or completion.
@@ -197,31 +200,37 @@ unsafe impl NetDevicePort for BenchmarkPort {
         submission: TxPacketSubmission<'_>,
         _meta: NetTxMeta,
     ) -> Result<(), &'static str> {
-        let expected_payload = self
-            .state
-            .expected_tx_payloads
-            .lock()
-            .map_err(|_| "benchmark TX expectation lock poisoned")?
-            .pop_front();
-        if let Some(expected) = expected_payload {
-            let payload_len = (expected.end - expected.start) as usize;
-            if !valid_benchmark_tcp_frame(&submission, payload_len) {
+        // Interface startup and address changes can queue control frames on
+        // the same TX worker. Only the benchmark sends to this unicast peer.
+        let measured = tx_frame_bytes(&submission)
+            .take(self.measurement_peer.len())
+            .eq(self.measurement_peer);
+        if measured {
+            let expected_payload = self
+                .state
+                .expected_tx_payloads
+                .lock()
+                .map_err(|_| "benchmark TX expectation lock poisoned")?
+                .pop_front();
+            if let Some(expected) = expected_payload {
+                let payload_len = (expected.end - expected.start) as usize;
+                if !valid_benchmark_tcp_frame(&submission, payload_len) {
+                    self.state.tx_invalid_frames.fetch_add(1, Ordering::Relaxed);
+                }
+                let preserved = submission.regions().iter().any(|segment| {
+                    let start = segment.physical_address().as_u64();
+                    let end = start.saturating_add(segment.len().get() as u64);
+                    start <= expected.start && expected.end <= end
+                });
+                if !preserved {
+                    self.state
+                        .tx_identity_mismatches
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
                 self.state.tx_invalid_frames.fetch_add(1, Ordering::Relaxed);
             }
-            let preserved = submission.regions().iter().any(|segment| {
-                let start = segment.physical_address().as_u64();
-                let end = start.saturating_add(segment.len().get() as u64);
-                start <= expected.start && expected.end <= end
-            });
-            if !preserved {
-                self.state
-                    .tx_identity_mismatches
-                    .fetch_add(1, Ordering::Relaxed);
-            }
         }
-        let frame_bytes = submission.regions().iter().fold(0u64, |total, segment| {
-            total.saturating_add(segment.len().get() as u64)
-        });
         let runtime = self
             .state
             .runtime
@@ -229,10 +238,23 @@ unsafe impl NetDevicePort for BenchmarkPort {
             .map_err(|_| "benchmark port runtime lock poisoned")?
             .ok_or("benchmark port runtime is not installed")?;
         runtime.complete_tx_lease(submission.lease_id(), TxDeviceOutcome::Transmitted)?;
+        if !measured {
+            self.state
+                .background_tx_packets
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let frame_bytes = submission.regions().iter().fold(0u64, |total, segment| {
+            total.saturating_add(segment.len().get() as u64)
+        });
         self.state
-            .tx_bytes
+            .measured_tx_bytes
             .fetch_add(frame_bytes, Ordering::Relaxed);
-        let packets = self.state.tx_packets.fetch_add(1, Ordering::Release) + 1;
+        let packets = self
+            .state
+            .measured_tx_packets
+            .fetch_add(1, Ordering::Release)
+            + 1;
         let waiter = {
             let mut waiting = self
                 .state
@@ -260,7 +282,8 @@ unsafe impl NetDevicePort for BenchmarkPort {
 
     fn stats(&self) -> NetPortStats {
         NetPortStats {
-            tx_packets: self.state.tx_packets.load(Ordering::Acquire),
+            tx_packets: self.state.measured_tx_packets.load(Ordering::Acquire)
+                + self.state.background_tx_packets.load(Ordering::Relaxed),
             initialized: true,
             ..NetPortStats::default()
         }
@@ -314,25 +337,24 @@ fn internet_checksum(mut bytes: impl Iterator<Item = u8>) -> u16 {
     !(sum as u16)
 }
 
-/// Observe the complete descriptor stream before returning the DMA lease.
+fn tx_frame_bytes<'a>(submission: &'a TxPacketSubmission<'_>) -> impl Iterator<Item = u8> + 'a {
+    submission.regions().iter().flat_map(|segment| {
+        // SAFETY: BenchmarkPort only reads these frozen regions before
+        // completing the lease. The iterator stays within the submission.
+        unsafe { core::slice::from_raw_parts(segment.cpu_ptr(), segment.len().get()) }
+            .iter()
+            .copied()
+    })
+}
+
 /// Wire checks deliberately do not use the stack's parsers or checksum code.
 fn valid_benchmark_tcp_frame(submission: &TxPacketSubmission<'_>, payload_len: usize) -> bool {
     let frame_len: usize = submission.regions().iter().map(|s| s.len().get()).sum();
-    let bytes = || {
-        submission.regions().iter().flat_map(|segment| {
-            // SAFETY: the driver submission holds read authority for every
-            // initialized segment until complete_tx_lease, which is called
-            // only after this validation has finished. No view escapes.
-            unsafe { core::slice::from_raw_parts(segment.cpu_ptr(), segment.len().get()) }
-                .iter()
-                .copied()
-        })
-    };
     let mut header = [0u8; ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + 20];
     if frame_len != header.len() + payload_len {
         return false;
     }
-    for (slot, byte) in header.iter_mut().zip(bytes()) {
+    for (slot, byte) in header.iter_mut().zip(tx_frame_bytes(submission)) {
         *slot = byte;
     }
     let ip = &header[ETHERNET_HEADER_LEN..ETHERNET_HEADER_LEN + IPV4_HEADER_LEN];
@@ -355,9 +377,11 @@ fn valid_benchmark_tcp_frame(submission: &TxPacketSubmission<'_>, payload_len: u
     internet_checksum(
         pseudo
             .into_iter()
-            .chain(bytes().skip(ETHERNET_HEADER_LEN + IPV4_HEADER_LEN)),
+            .chain(tx_frame_bytes(submission).skip(ETHERNET_HEADER_LEN + IPV4_HEADER_LEN)),
     ) == 0
-        && bytes().skip(header.len()).all(|byte| byte == 0xa5)
+        && tx_frame_bytes(submission)
+            .skip(header.len())
+            .all(|byte| byte == 0xa5)
 }
 
 fn verify_tcp_segment_vectors(runtime: NetRuntimeHandle) -> Result<(), &'static str> {
@@ -620,7 +644,8 @@ async fn send_benchmark_tcp_burst(
     sequence: u32,
     drain: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    let expected_packets = state.tx_packets.load(Ordering::Acquire) + workload.burst as u64;
+    let expected_packets =
+        state.measured_tx_packets.load(Ordering::Acquire) + workload.burst as u64;
     let mut segments = ArrayVec::<_, NETWORK_PATH_MAX_BURST>::new();
     {
         let mut expected = state
@@ -696,7 +721,7 @@ async fn wait_for_tx_completion(state: &BenchmarkPortState, expected_packets: u6
             .tx_completion
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if state.tx_packets.load(Ordering::Acquire) >= expected_packets {
+        if state.measured_tx_packets.load(Ordering::Acquire) >= expected_packets {
             Poll::Ready(())
         } else {
             *waiter = Some((expected_packets, cx.waker().clone()));
@@ -782,6 +807,7 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
     let driver: Box<dyn NetDevicePort> = Box::new(BenchmarkPort {
         state: Arc::clone(&state),
         info,
+        measurement_peer: remote_mac,
     });
     let if_id = crate::net::runtime::device::register_port_in(
         runtime,
@@ -874,8 +900,8 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
                     }
 
                     let tx_before = NetworkPathCounters::snapshot(runtime, runtime_pool_stats(runtime)?);
-                    let tx_packets_before = state.tx_packets.load(Ordering::Acquire);
-                    let tx_bytes_before = state.tx_bytes.load(Ordering::Acquire);
+                    let tx_packets_before = state.measured_tx_packets.load(Ordering::Acquire);
+                    let tx_bytes_before = state.measured_tx_bytes.load(Ordering::Acquire);
                     let mut tx_cycles = ArrayVec::new();
                     let tx_result = run_tx_measurement(&state, async {
                         for first in (0..NETWORK_PATH_ITERATIONS).step_by(burst) {
@@ -890,8 +916,8 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
                     let tx_verified = tx_result.is_ok()
                         && state.tx_identity_mismatches.load(Ordering::Acquire) == 0
                         && state.tx_invalid_frames.load(Ordering::Acquire) == 0
-                        && state.tx_packets.load(Ordering::Acquire) - tx_packets_before == NETWORK_PATH_ITERATIONS as u64
-                        && state.tx_bytes.load(Ordering::Acquire) - tx_bytes_before == (wire_len * NETWORK_PATH_ITERATIONS) as u64;
+                        && state.measured_tx_packets.load(Ordering::Acquire) - tx_packets_before == NETWORK_PATH_ITERATIONS as u64
+                        && state.measured_tx_bytes.load(Ordering::Acquire) - tx_bytes_before == (wire_len * NETWORK_PATH_ITERATIONS) as u64;
                     workload.report(
                         "tcp_payload_to_driver_completion", repetition, tx_cycles, tx_before, tx_after, tx_verified,
                     );
