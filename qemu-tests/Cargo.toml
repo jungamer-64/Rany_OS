@@ -13,5 +13,5 @@ description = "Host-side full-boot QEMU orchestrator"
 [lints]
 workspace = true
 
-[dependencies]
+[dev-dependencies]
 qemu_runner = { path = "../tools/qemu_runner" }

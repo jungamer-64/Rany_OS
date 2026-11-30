@@ -45,7 +45,7 @@ ide_driver = { path = "../drivers/ide" }
 serial_driver = { path = "../drivers/serial" }
 apic_driver = { path = "../drivers/apic" }
 time_driver = { path = "../drivers/time" }
-mlx5_driver = { path = "../drivers/mlx5" }
+mlx5_driver = { path = "../drivers/mlx5", optional = true }
 
 # ブートローダーAPI（ExoLoader Protocol）
 boot_proto = { path = "../libs/boot_proto" }
@@ -74,7 +74,7 @@ uart_16550 = { version = "0.9", optional = true }
 bitflags = "2.13"
 
 # DWARF情報解析（スタックアンワインド用）
-gimli = { version = "0.34", default-features = false, features = ["read-core"] }
+gimli = { version = "0.34", default-features = false, features = ["read-core"], optional = true }
 
 # no_std向けHashMap
 hashbrown = "0.17"
@@ -99,7 +99,7 @@ criterion = { version = "0.8", optional = true }
 [features]
 default = []
 kernel_bin = []
-debug_mlx5_cmd = ["mlx5_driver/debug_mlx5_cmd"]
+debug_mlx5_cmd = ["dep:mlx5_driver", "mlx5_driver/debug_mlx5_cmd"]
 verbose_logging = []
 serial = ["uart_16550"]
 stats = []
@@ -115,7 +115,7 @@ buddy_freelist = []
 apic = []
 task = []
 force_vga = []
-gimli_unwind = []
+gimli_unwind = ["dep:gimli"]
 
 # Test-only feature: enable PKEY allocation behavior inside tests so we can
 # exercise loader->mpk integration without requiring a full kernel runtime.

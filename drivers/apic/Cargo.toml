@@ -16,7 +16,5 @@ workspace = true
 [dependencies]
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 bitflags = "2.13"
-log = "0.4"
 exorust_sync = { path = "../../libs/sync" }
 hal = { path = "../../hal" }
-kernel_api = { path = "../../interfaces/kernel_api" }
