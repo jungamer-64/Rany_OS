@@ -13,10 +13,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Poll, Waker};
 use kernel_api::resource::net::{PacketByteCount, PacketPayload};
 use kernel_api::service::netdev::{
-    MacAddress as PortMacAddress, NETDEV_FLAG_ADMIN_UP, NETDEV_FLAG_HEALTHY, NETDEV_FLAG_LINK_UP,
-    NetDeviceInfo, NetDevicePort, NetDriverEvent, NetPortId, NetPortRegistration,
-    NetPortRuntimeHandle, NetPortStats, NetRxFrameLayout, NetRxMeta, NetTxMeta, PrimaryPortPolicy,
-    TxDeviceOutcome, TxPacketSubmission,
+    MacAddress as PortMacAddress, NETDEV_FLAG_ADMIN_UP, NETDEV_FLAG_HEALTHY,
+    NETDEV_FLAG_INTERRUPT_MODERATION, NETDEV_FLAG_LINK_UP, NetDeviceInfo, NetDevicePort,
+    NetDriverEvent, NetPortId, NetPortRegistration, NetPortRuntimeHandle, NetPortStats,
+    NetRxFrameLayout, NetRxMeta, NetTxMeta, PrimaryPortPolicy, ReceivedPacket, TxDeviceOutcome,
+    TxPacketSubmission,
 };
 
 use crate::net::l3::ipv4::Ipv4Address;
@@ -31,6 +32,7 @@ use crate::sync::PoisonLock;
 const NETWORK_PATH_ITERATIONS: usize = 128;
 const NETWORK_PATH_REPETITIONS: usize = 5;
 const NETWORK_PATH_MAX_BURST: usize = 32;
+const RX_SAMPLE_TIMEOUT_MS: u64 = 1000;
 const TX_COMPLETION_TIMEOUT_MS: u64 = 5_000;
 const ETHERNET_HEADER_LEN: usize = 14;
 const IPV4_HEADER_LEN: usize = 20;
@@ -114,6 +116,8 @@ impl NetworkWorkload {
 
 struct BenchmarkPortState {
     runtime: PoisonLock<Option<NetPortRuntimeHandle>>,
+    pending_rx: PoisonLock<Option<ReceivedPacket>>,
+    interrupt_rx_packets: AtomicU64,
     measured_tx_packets: AtomicU64,
     measured_tx_bytes: AtomicU64,
     background_tx_packets: AtomicU64,
@@ -127,6 +131,8 @@ impl BenchmarkPortState {
     fn new() -> Self {
         Self {
             runtime: PoisonLock::new(None),
+            pending_rx: PoisonLock::new(None),
+            interrupt_rx_packets: AtomicU64::new(0),
             measured_tx_packets: AtomicU64::new(0),
             measured_tx_bytes: AtomicU64::new(0),
             background_tx_packets: AtomicU64::new(0),
@@ -137,12 +143,18 @@ impl BenchmarkPortState {
         }
     }
 
-    fn submit_rx_frame(&self, frame: &[u8]) -> Result<u64, &'static str> {
-        let runtime = self
-            .runtime
+    fn runtime(&self) -> Result<NetPortRuntimeHandle, &'static str> {
+        self.runtime
             .lock()
             .map_err(|_| "benchmark port runtime lock poisoned")?
-            .ok_or("benchmark port runtime is not installed")?;
+            .ok_or("benchmark port runtime is not installed")
+    }
+
+    fn prepare_rx_frame(
+        &self,
+        runtime: NetPortRuntimeHandle,
+        frame: &[u8],
+    ) -> Result<(u64, ReceivedPacket), &'static str> {
         let frame_len = PacketByteCount::new(frame.len()).ok_or("empty benchmark RX frame")?;
         let layout = NetRxFrameLayout::whole_payload(frame_len)
             .ok_or("invalid benchmark RX frame layout")?;
@@ -167,10 +179,14 @@ impl BenchmarkPortState {
         // frame prefix above. No device was given the lease or can write it.
         let received = unsafe { buffer.complete(NetRxMeta::new(0, layout, 0)) }
             .map_err(|_| "benchmark RX completion layout is invalid")?;
-        runtime
-            .submit_rx(received)
-            .map_err(|cause| cause.as_str())?;
-        Ok(device_addr)
+        Ok((device_addr, received))
+    }
+
+    fn submit_rx_frame(&self, frame: &[u8]) -> Result<u64, &'static str> {
+        let runtime = self.runtime()?;
+        let (address, packet) = self.prepare_rx_frame(runtime, frame)?;
+        runtime.submit_rx(packet).map_err(|cause| cause.as_str())?;
+        Ok(address)
     }
 }
 
@@ -276,7 +292,23 @@ unsafe impl NetDevicePort for BenchmarkPort {
         Ok(())
     }
 
-    fn handle_event(&self, _if_id: u16, _event: NetDriverEvent) -> Result<(), &'static str> {
+    fn handle_event(&self, _if_id: u16, event: NetDriverEvent) -> Result<(), &'static str> {
+        if event == NetDriverEvent::Interrupt {
+            let packet = self
+                .state
+                .pending_rx
+                .lock()
+                .map_err(|_| "benchmark RX event lock poisoned")?
+                .take()
+                .ok_or("benchmark RX event has no completed packet")?;
+            self.state
+                .runtime()?
+                .submit_rx(packet)
+                .map_err(|cause| cause.as_str())?;
+            self.state
+                .interrupt_rx_packets
+                .fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -284,12 +316,18 @@ unsafe impl NetDevicePort for BenchmarkPort {
         NetPortStats {
             tx_packets: self.state.measured_tx_packets.load(Ordering::Acquire)
                 + self.state.background_tx_packets.load(Ordering::Relaxed),
+            rx_packets: self.state.interrupt_rx_packets.load(Ordering::Relaxed),
             initialized: true,
             ..NetPortStats::default()
         }
     }
 
     fn stop(&self) -> kernel_api::error::KapiResult<()> {
+        self.state
+            .pending_rx
+            .lock()
+            .map_err(|_| kernel_api::KapiError::Busy)?
+            .take();
         *self
             .state
             .runtime
@@ -634,6 +672,146 @@ fn measure_rx_burst(
     Ok((elapsed, verified))
 }
 
+async fn measure_interrupt_rx(
+    state: &BenchmarkPortState,
+    endpoint: &UdpEndpoint,
+    frame: &[u8],
+    payload: &[u8],
+    if_id: NetIfId,
+) -> Result<u64, &'static str> {
+    crate::task::sleep_ms(1)
+        .await
+        .map_err(|_| "benchmark RX idle timer admission failed")?;
+    let runtime = state.runtime()?;
+    let (address, packet) = state.prepare_rx_frame(runtime, frame)?;
+    let mut recv = core::pin::pin!(endpoint.recv());
+    let mut start = None;
+    let mut packet = Some(packet);
+    let receive = poll_fn(|cx| {
+        let ready = recv.as_mut().poll(cx);
+        if let Some(start) = start {
+            return ready.map(|received| Ok((start, crate::diag::rdtscp().0, received)));
+        }
+        if ready.is_ready() {
+            return Poll::Ready(Err("benchmark receiver was not waiting on an empty queue"));
+        }
+        {
+            let mut pending = state
+                .pending_rx
+                .lock()
+                .map_err(|_| "benchmark RX event lock poisoned")?;
+            if pending.is_some() {
+                return Poll::Ready(Err("benchmark RX event already owns a packet"));
+            }
+            *pending = packet.take();
+        }
+        start = Some(crate::diag::rdtscp().0);
+        runtime.schedule_event(NetDriverEvent::Interrupt)?;
+        Poll::Pending
+    });
+    let (start, end, received) =
+        match crate::task::with_timeout(receive, RX_SAMPLE_TIMEOUT_MS).await {
+            crate::task::TimeoutResult::Completed(result) => result?,
+            crate::task::TimeoutResult::TimerFailed(_) => {
+                return Err("benchmark RX deadline unavailable");
+            }
+            crate::task::TimeoutResult::TimedOut => return Err("benchmark RX wake timed out"),
+        };
+    let (received_if_id, _, _, packet) = received.ok_or("benchmark UDP receiver closed")?;
+    let payload_offset = (ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN) as u64;
+    if received_if_id != if_id
+        || packet.segments().len() != 1
+        || address.checked_add(payload_offset) != Some(packet.segments()[0].phys_addr().as_u64())
+        || !payload_matches(&packet, payload)
+    {
+        return Err("benchmark RX event changed the packet backing or contents");
+    }
+    end.checked_sub(start)
+        .ok_or("benchmark RX TSC moved backwards")
+}
+
+async fn benchmark_interrupt_rx(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+    online: &crate::cpu::CpuSet,
+    state: &BenchmarkPortState,
+    endpoint: &UdpEndpoint,
+    mut frame_for: impl FnMut(&[u8]) -> Result<Vec<u8>, &'static str>,
+) -> Result<(), &'static str> {
+    use crate::net::runtime::command::command_resources_for_cpu_in;
+    use crate::task::{TimeoutResult, sleep_ms, with_timeout};
+
+    let mut consumers = Vec::new();
+    let result = async {
+        for cpu in online {
+            let resources = command_resources_for_cpu_in(runtime, cpu)
+                .map_err(|_| "benchmark RX command resources unavailable")?;
+            crate::services::start_network_commands(runtime, cpu)
+                .map_err(|_| "benchmark RX command consumer admission failed")?;
+            consumers.push(resources);
+        }
+        let payload_bytes = [0x5a; 256];
+        for payload_len in [32, 256] {
+            let payload = &payload_bytes[..payload_len];
+            let frame = frame_for(payload)?;
+            let workload = NetworkWorkload {
+                payload_len,
+                burst: 1,
+            };
+            measure_interrupt_rx(state, endpoint, &frame, payload, if_id).await?;
+            for repetition in 1..=NETWORK_PATH_REPETITIONS {
+                let before =
+                    NetworkPathCounters::snapshot(runtime, port_rx_pool_stats(runtime, if_id)?);
+                let mut cycles = ArrayVec::new();
+                for _ in 0..NETWORK_PATH_ITERATIONS {
+                    cycles
+                        .push(measure_interrupt_rx(state, endpoint, &frame, payload, if_id).await?);
+                }
+                let after =
+                    NetworkPathCounters::snapshot(runtime, port_rx_pool_stats(runtime, if_id)?);
+                workload.report(
+                    "rx_event_to_udp_wake",
+                    repetition,
+                    cycles,
+                    before,
+                    after,
+                    true,
+                );
+                if after.drops != before.drops {
+                    return Err("benchmark RX event path dropped packets");
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    for resources in &consumers {
+        resources.command_queue.begin_drain();
+    }
+    let drained = with_timeout(
+        async {
+            // LOOP_PROOF: mode=condition; reason=The consumer receipts are returned after admission closes and the queued commands drain, with waits bounded by the owning deadline.;
+            while consumers.iter().any(|resources| {
+                !resources.command_queue.is_quiescent()
+                    || crate::services::network_consumer_active(runtime.id(), resources.cpu_id)
+            }) {
+                sleep_ms(1)
+                    .await
+                    .map_err(|_| "benchmark consumer drain timer unavailable")?;
+            }
+            Ok(())
+        },
+        RX_SAMPLE_TIMEOUT_MS,
+    )
+    .await;
+    match drained {
+        TimeoutResult::Completed(drain_result) => drain_result?,
+        _ => return Err("benchmark RX command consumers did not drain"),
+    }
+    result
+}
+
 async fn send_benchmark_tcp_burst(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
@@ -801,7 +979,10 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
             .expect("benchmark TX segment limit is non-zero"),
         mtu: crate::net::runtime::stack::MTU as u32,
         mac: PortMacAddress::new(local_mac),
-        flags: NETDEV_FLAG_ADMIN_UP | NETDEV_FLAG_HEALTHY | NETDEV_FLAG_LINK_UP,
+        flags: NETDEV_FLAG_ADMIN_UP
+            | NETDEV_FLAG_HEALTHY
+            | NETDEV_FLAG_LINK_UP
+            | NETDEV_FLAG_INTERRUPT_MODERATION,
         ..NetDeviceInfo::default()
     };
     let driver: Box<dyn NetDevicePort> = Box::new(BenchmarkPort {
@@ -855,18 +1036,15 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
         let local = EndpointAddr::new(local_ip.octets(), 40_177);
         let remote = EndpointAddr::new(remote_ip.octets(), 443);
         let drain = || drain_runtime_commands(runtime, &handler, &online).map(|_| ());
+        let frame_for = |payload: &[u8]| {
+            build_udp_ipv4_frame(
+                local_mac, remote_mac, remote_ip, local_ip, 40_176, destination_port, payload,
+            )
+        };
         for payload_len in [32, 256] {
             let payload_bytes = [0x5au8; 256];
             let payload = &payload_bytes[..payload_len];
-            let frame = build_udp_ipv4_frame(
-                local_mac,
-                remote_mac,
-                remote_ip,
-                local_ip,
-                40_176,
-                destination_port,
-                payload,
-            )?;
+            let frame = frame_for(payload)?;
             for burst in [1, NETWORK_PATH_MAX_BURST] {
                 let workload = NetworkWorkload { payload_len, burst };
                 let rx_burst = || measure_rx_burst(&state, &endpoint, &frame, payload, burst, drain);
@@ -928,7 +1106,7 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
                 }
             }
         }
-        Ok(())
+        benchmark_interrupt_rx(runtime, if_id, &online, &state, &endpoint, frame_for).await
     }
     .await;
 

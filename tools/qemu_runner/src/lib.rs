@@ -517,8 +517,9 @@ fn profile_needs_boot_artifacts(profile: &str) -> bool {
     )
 }
 
-fn profile_needs_virtio_net(profile: &str) -> bool {
-    profile == "network"
+fn profile_needs_virtio_net(config: &RunConfig) -> bool {
+    config.profile == "network"
+        && config.case_filter.as_deref() != Some("network.zero_copy_benchmark")
 }
 
 fn profile_needs_driver_domain_cells(profile: &str) -> bool {
@@ -1562,7 +1563,7 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
             .arg("hda-duplex");
     }
 
-    if profile_needs_virtio_net(&config.profile) {
+    if profile_needs_virtio_net(config) {
         qemu_cmd
             .arg("-netdev")
             .arg("user,id=net0")
@@ -1814,7 +1815,11 @@ macro output
         let cfg = RunConfig::for_profile("network");
 
         assert!(profile_needs_boot_artifacts("network"));
-        assert!(profile_needs_virtio_net("network"));
+        assert!(profile_needs_virtio_net(&cfg));
+        let mut benchmark = cfg.clone();
+        benchmark.case_filter = Some("network.zero_copy_benchmark".to_owned());
+        assert!(!profile_needs_virtio_net(&benchmark));
+        assert!(!kernel_cmdline(&benchmark).contains("qemu_no_if=1"));
         assert!(!kernel_cmdline(&cfg).contains("qemu_no_if=1"));
         assert!(profile_needs_boot_artifacts("driver_domain"));
         assert!(profile_needs_boot_artifacts("pr-required"));
