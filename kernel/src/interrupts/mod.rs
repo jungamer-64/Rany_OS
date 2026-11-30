@@ -229,22 +229,22 @@ fn build_idt() -> InterruptDescriptorTable {
 
     // TLB Flush IPI Vector (0xF1 = 241)
     // マルチコア環境でのTLBシュートダウンに使用
+    let tlb_flush_options = idt[crate::mm::sync::tlb::TLB_FLUSH_VECTOR].set_handler_fn(
+        handler_to_x86!(tlb_flush_ipi_handler as extern "x86-interrupt" fn(InterruptStackFrame)),
+    );
+    // SAFETY: Each CPU's TSS assigns a dedicated stack to SMP_IPI_IST_INDEX.
     unsafe {
-        idt[crate::mm::sync::tlb::TLB_FLUSH_VECTOR]
-            .set_handler_fn(handler_to_x86!(
-                tlb_flush_ipi_handler as extern "x86-interrupt" fn(InterruptStackFrame)
-            ))
-            .set_stack_index(gdt::SMP_IPI_IST_INDEX);
+        tlb_flush_options.set_stack_index(gdt::SMP_IPI_IST_INDEX);
     }
 
     // Executor Wake IPI Vector (0xF0)
     // Idle worker CPUs are woken with a lightweight EOI-only interrupt.
+    let executor_wake_options = idt[EXECUTOR_WAKE_VECTOR].set_handler_fn(handler_to_x86!(
+        executor_wake_ipi_handler as extern "x86-interrupt" fn(InterruptStackFrame)
+    ));
+    // SAFETY: Each CPU's TSS assigns a dedicated stack to SMP_IPI_IST_INDEX.
     unsafe {
-        idt[EXECUTOR_WAKE_VECTOR]
-            .set_handler_fn(handler_to_x86!(
-                executor_wake_ipi_handler as extern "x86-interrupt" fn(InterruptStackFrame)
-            ))
-            .set_stack_index(gdt::SMP_IPI_IST_INDEX);
+        executor_wake_options.set_stack_index(gdt::SMP_IPI_IST_INDEX);
     }
 
     // Spurious Interrupt Vector (0xFF)
