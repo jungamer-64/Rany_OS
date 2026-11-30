@@ -345,27 +345,43 @@ impl Socket {
         Ok(())
     }
 
+    fn dequeue_udp_payload(
+        inner: &mut SocketState,
+    ) -> SocketResult<(NetIfId, EndpointAddr, u8, PacketPayload)> {
+        if !inner.is_udp_bound() {
+            return Err(EndpointError::NotConnected);
+        }
+        let datagram = inner
+            .udp_mut()
+            .and_then(|udp| udp.pending_packets.pop_front())
+            .ok_or(EndpointError::Timeout)?;
+        Ok((
+            datagram.if_id,
+            datagram.source,
+            datagram.ttl,
+            datagram.payload,
+        ))
+    }
+
     pub fn try_recv_udp_payload(&self) -> SocketResult<(NetIfId, EndpointAddr, u8, PacketPayload)> {
-        self.with_inner_mut(|inner| {
-            if !inner.is_udp_bound() {
-                return Err(EndpointError::NotConnected);
-            }
+        self.with_inner_mut(Self::dequeue_udp_payload)
+            .unwrap_or(Err(EndpointError::NotFound))
+    }
 
-            if let Some(datagram) = inner
-                .udp_mut()
-                .and_then(|udp| udp.pending_packets.pop_front())
-            {
-                return Ok((
-                    datagram.if_id,
-                    datagram.source,
-                    datagram.ttl,
-                    datagram.payload,
-                ));
+    pub(in crate::net::l4) fn poll_recv_udp_payload(
+        &self,
+        waker: &Waker,
+    ) -> Poll<SocketResult<(NetIfId, EndpointAddr, u8, PacketPayload)>> {
+        self.with_inner_mut(|inner| match Self::dequeue_udp_payload(inner) {
+            Err(EndpointError::Timeout) => {
+                // Delivery and close use the same socket guard. A notification
+                // cannot reach a previous waiter after this poll sees an empty queue.
+                inner.recv_waker.register(waker);
+                Poll::Pending
             }
-
-            Err(EndpointError::Timeout)
+            result => Poll::Ready(result),
         })
-        .unwrap_or(Err(EndpointError::NotFound))
+        .unwrap_or(Poll::Ready(Err(EndpointError::NotFound)))
     }
 
     pub(crate) fn close_immediate(&self) -> SocketResult<()> {

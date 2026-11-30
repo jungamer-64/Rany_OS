@@ -384,21 +384,11 @@ impl Future for UdpRecvFuture {
     type Output = Option<(NetIfId, UdpAddr, u8, PacketPayload)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.socket.try_recv_udp_payload() {
-            Ok((if_id, addr, ttl, payload)) => {
-                Poll::Ready(Some((if_id, udp_addr_from_socket(addr), ttl, payload)))
-            }
-            Err(EndpointError::Timeout) => {
-                self.socket.register_recv_waker(cx.waker());
-                Poll::Pending
-            }
-            Err(
-                EndpointError::NotConnected
-                | EndpointError::InvalidStateTransition
-                | EndpointError::NotFound,
-            ) => Poll::Ready(None),
-            Err(_) => Poll::Ready(None),
-        }
+        self.socket.poll_recv_udp_payload(cx.waker()).map(|result| {
+            result.ok().map(|(if_id, addr, ttl, payload)| {
+                (if_id, udp_addr_from_socket(addr), ttl, payload)
+            })
+        })
     }
 }
 
@@ -452,6 +442,72 @@ mod tests {
         CAP_NET_BIND, CAP_NET_RAW, CapabilityError, CapabilityManager, CapabilitySet,
         ReclamationStatus,
     };
+
+    #[test]
+    fn waiting_udp_receiver_gets_fifo_datagrams_and_close() {
+        use alloc::sync::Arc;
+        use alloc::task::Wake;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::task::Waker;
+
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        let socket = Socket::new_udp_in(runtime);
+        let mut recv = UdpRecvFuture { socket };
+        let old_waiter = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waiter = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let old_waker = Waker::from(Arc::clone(&old_waiter));
+        let waker = Waker::from(Arc::clone(&waiter));
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            Pin::new(&mut recv)
+                .poll(&mut Context::from_waker(&old_waker))
+                .is_pending()
+        );
+        assert!(Pin::new(&mut recv).poll(&mut cx).is_pending());
+
+        let if_id = NetIfId(2);
+        let peer = EndpointAddr::new([192, 0, 2, 2], 4567);
+        for bytes in [b"first".as_slice(), b"second".as_slice()] {
+            let packet = crate::net::l4::test_support::packet_fixture_with_data(bytes);
+            socket
+                .deliver_udp_payload(if_id, peer, 63, PacketPayload::try_single(packet).unwrap())
+                .unwrap();
+        }
+        assert_eq!(old_waiter.0.load(Ordering::Relaxed), 0);
+        assert_eq!(waiter.0.load(Ordering::Relaxed), 1);
+        let Poll::Ready(Some((received_if, source, ttl, first))) =
+            Pin::new(&mut recv).poll(&mut cx)
+        else {
+            panic!("first datagram must be ready");
+        };
+        assert_eq!(
+            (received_if, source, ttl),
+            (if_id, udp_addr_from_socket(peer), 63)
+        );
+        assert_eq!(first.segments()[0].data(), b"first");
+        let second = socket.try_recv_udp_payload().unwrap().3;
+        assert_eq!(second.segments()[0].data(), b"second");
+
+        assert!(Pin::new(&mut recv).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut recv).poll(&mut cx).is_pending());
+        let wakes_before_close = waiter.0.load(Ordering::Relaxed);
+        // Even when the host fixture has no command worker, closing publishes
+        // terminal socket state and wakes the reader before command admission.
+        let close = socket.close_immediate();
+        assert_eq!(close, Err(EndpointError::BufferFull));
+        assert_eq!(waiter.0.load(Ordering::Relaxed), wakes_before_close + 1);
+        assert!(matches!(
+            Pin::new(&mut recv).poll(&mut cx),
+            Poll::Ready(None)
+        ));
+    }
 
     #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
     #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
