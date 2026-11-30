@@ -91,20 +91,22 @@ impl Mlx5Device {
         rq.post_recv(buf_phys, buf_size)
     }
 
-    /// Ordinary service-task polling, with allocation before consuming entries.
-    /// A failed read/ack retains the successfully consumed prefix in the result.
-    pub(crate) fn poll_cq(
+    /// Ordinary service-task polling into caller-owned reusable storage.
+    /// A failed read/ack leaves the successfully consumed prefix in `entries`
+    /// for the caller to process before handling the error.
+    pub(crate) fn poll_cq_into(
         &mut self,
         cq_index: usize,
         max_batch: u32,
-    ) -> crate::cq::CompletionBatch {
-        let mut entries = Vec::new();
+        interrupts_enabled: bool,
+        entries: &mut Vec<crate::cq::CqeInfo>,
+    ) -> Mlx5Result<()> {
+        entries.clear();
         let batch = self.polling_state.max_batch_size().min(max_batch);
-        if entries.try_reserve_exact(batch as usize).is_err() {
-            return crate::cq::CompletionBatch {
-                entries,
-                completion: Err(Mlx5Error::OutOfMemory),
-            };
+        if entries.capacity() < batch as usize {
+            entries
+                .try_reserve_exact(batch as usize - entries.capacity())
+                .map_err(|_| Mlx5Error::OutOfMemory)?;
         }
         let completion = (|| {
             let cq = self
@@ -120,7 +122,8 @@ impl Mlx5Device {
             if !entries.is_empty() {
                 cq.acknowledge()?;
             }
-            if self.polling_state.record_poll_cycle(entries.len() as u32) {
+            let _ = self.polling_state.record_poll_cycle(entries.len() as u32);
+            if interrupts_enabled {
                 cq.arm()?;
             }
             Ok(())
@@ -128,10 +131,19 @@ impl Mlx5Device {
         if completion.is_err() {
             self.state = DeviceState::Error;
         }
-        crate::cq::CompletionBatch {
-            entries,
-            completion,
+        completion
+    }
+
+    /// Re-arm every active completion queue after interrupt delivery resumes.
+    ///
+    /// # Errors
+    /// Returns the first CQ doorbell failure. A failed arm leaves the device in
+    /// its existing state so the caller retains the runtime owner for retry.
+    pub(crate) fn arm_completion_queues(&mut self) -> Mlx5Result<()> {
+        for cq in &mut self.cqs {
+            cq.arm()?;
         }
+        Ok(())
     }
 
     /// Queue snapshots are observations of retained RAM, never completion proofs.

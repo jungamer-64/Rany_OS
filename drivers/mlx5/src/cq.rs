@@ -338,13 +338,6 @@ impl CompletionQueue {
     }
 }
 
-/// All consumed entries remain available even if a later read or doorbell
-/// update fails. The caller must process this prefix and observe completion.
-pub(crate) struct CompletionBatch {
-    pub(crate) entries: alloc::vec::Vec<CqeInfo>,
-    pub(crate) completion: crate::error::Mlx5Result<()>,
-}
-
 /// CQE処理結果の情報
 #[derive(Debug, Clone)]
 pub struct CqeInfo {

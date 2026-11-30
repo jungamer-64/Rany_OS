@@ -24,7 +24,11 @@ use kernel_api::abi::driver::{
     AbiNetTxMeta, AbiNetTxSubmission, AbiTxDeviceOutcome, CpuRxLease, DriverContext, PostedRxLease,
 };
 use kernel_api::driver::{AsyncDriver, DriverType, DriverVersion};
-use kernel_api::service::netdev::{NETDEV_FLAG_HEALTHY, NETDEV_FLAG_LINK_UP, TxLeaseId};
+use kernel_api::service::netdev::{
+    NET_RX_FLAG_IP_CSUM_VERIFIED, NET_RX_FLAG_L4_CSUM_VERIFIED, NETDEV_FLAG_HEALTHY,
+    NETDEV_FLAG_INTERRUPT_MODERATION, NETDEV_FLAG_LINK_UP, NETDEV_FLAG_RX_CSUM_OFFLOAD,
+    NETDEV_FLAG_TX_CSUM_OFFLOAD, TxLeaseId,
+};
 
 use crate::bootstrap::{
     BootstrapAllocationCause, BootstrapDmaInventory, BootstrapDmaPlan, BootstrapRetirementFailure,
@@ -378,6 +382,7 @@ struct Mlx5StandaloneState {
     poll_generation: u64,
     poll_task: Option<kernel_api::resource::task::TaskId>,
     poll_failure: Option<kernel_api::service::time::TimerError>,
+    interrupts_enabled: bool,
     next_sq: AtomicU32,
     last_link_up: bool,
     tx_packets: u64,
@@ -386,6 +391,7 @@ struct Mlx5StandaloneState {
     rx_errors: u64,
     tx_slots: Vec<Vec<Option<TxLeaseRecord>>>,
     rx_slots: Vec<Vec<Option<RxLeaseRecord>>>,
+    poll_scratch: Vec<crate::cq::CqeInfo>,
 }
 
 /// A stop retry retains CPU ownership after hardware quiescence; it never
@@ -433,15 +439,84 @@ fn reported_mac(device: &Mlx5Device) -> [u8; 6] {
 }
 
 fn port_flags(device: &Mlx5Device) -> u32 {
+    let mut flags = NETDEV_FLAG_HEALTHY | NETDEV_FLAG_INTERRUPT_MODERATION;
     if device
         .port(0)
         .map(|port| port.is_link_up())
         .unwrap_or(false)
     {
-        NETDEV_FLAG_HEALTHY | NETDEV_FLAG_LINK_UP
-    } else {
-        NETDEV_FLAG_HEALTHY
+        flags |= NETDEV_FLAG_LINK_UP;
     }
+    if device.hca_caps().is_some_and(|caps| caps.csum_cap) {
+        flags |= NETDEV_FLAG_TX_CSUM_OFFLOAD | NETDEV_FLAG_RX_CSUM_OFFLOAD;
+    }
+    flags
+}
+
+fn tx_options_for_metadata(
+    segments: kernel_api::abi::driver::AbiNetTxSegments<'_>,
+    meta: AbiNetTxMeta,
+    checksum_capable: bool,
+    total_len: usize,
+) -> Result<TxOptions, AbiError> {
+    if meta.gso_type != 0 || meta.gso_size != 0 {
+        return Err(AbiError::NotSupported);
+    }
+    let checksum_requested = meta.checksum_start != 0 || meta.checksum_offset != 0;
+    if checksum_requested != (meta.checksum_start != 0 && meta.checksum_offset != 0) {
+        return Err(AbiError::InvalidParam);
+    }
+    if !checksum_requested {
+        return Ok(TxOptions {
+            vlan_tag: if meta.has_vlan_tag { meta.vlan_tag } else { 0 },
+            ..TxOptions::default()
+        });
+    }
+    if !checksum_capable {
+        return Err(AbiError::NotSupported);
+    }
+    let checksum_start = usize::from(meta.checksum_start);
+    let checksum_end = checksum_start
+        .checked_add(usize::from(meta.checksum_offset))
+        .and_then(|offset| offset.checked_add(2))
+        .ok_or(AbiError::InvalidParam)?;
+    if checksum_end > total_len {
+        return Err(AbiError::InvalidParam);
+    }
+
+    let first = segments.first();
+    if first.len().get() < 14 {
+        return Err(AbiError::NotSupported);
+    }
+    // SAFETY: the host retains initialized immutable packet bytes for the
+    // synchronous submission callback and the descriptor is validated above.
+    let first_bytes = unsafe { core::slice::from_raw_parts(first.cpu_ptr(), first.len().get()) };
+    let ether_type = u16::from_be_bytes([first_bytes[12], first_bytes[13]]);
+    let l3_cs = match ether_type {
+        0x0800 => {
+            if first_bytes.len() < 20 {
+                return Err(AbiError::NotSupported);
+            }
+            let ihl = usize::from(first_bytes[14] & 0x0f) * 4;
+            if ihl < 20 || checksum_start != 14 + ihl {
+                return Err(AbiError::InvalidParam);
+            }
+            true
+        }
+        0x86dd => {
+            if checksum_start != 54 {
+                return Err(AbiError::NotSupported);
+            }
+            false
+        }
+        _ => return Err(AbiError::NotSupported),
+    };
+    Ok(TxOptions {
+        l3_cs,
+        l4_cs: true,
+        vlan_tag: if meta.has_vlan_tag { meta.vlan_tag } else { 0 },
+        ..TxOptions::default()
+    })
 }
 
 fn init_slot_ring<T>() -> Vec<Option<T>> {
@@ -544,7 +619,7 @@ fn replenish_rx_slot(state: &mut Mlx5StandaloneState, runtime: AbiNetPortRuntime
     }
 }
 
-fn poll_rx_locked(state: &mut Mlx5StandaloneState) {
+fn poll_rx_locked(state: &mut Mlx5StandaloneState, scratch: &mut Vec<crate::cq::CqeInfo>) {
     let Some(runtime) = state.runtime else {
         return;
     };
@@ -552,11 +627,16 @@ fn poll_rx_locked(state: &mut Mlx5StandaloneState) {
         let Some(rx_cq_index) = state.device.rx_cq_index_for_rq(rq_index) else {
             continue;
         };
-        let batch = state.device.poll_cq(rx_cq_index, MLX5_POLL_BATCH);
-        if let Err(cause) = batch.completion {
+        let completion = state.device.poll_cq_into(
+            rx_cq_index,
+            MLX5_POLL_BATCH,
+            state.interrupts_enabled,
+            scratch,
+        );
+        if let Err(cause) = completion {
             log::error!(target: "mlx5", "RX completion polling failed; consumed entries remain valid: {cause:?}");
         }
-        for cqe in batch.entries {
+        for cqe in scratch.drain(..) {
             let Ok(rx_info) = state
                 .device
                 .process_rx_completion(rq_index, rx_cq_index, &cqe)
@@ -614,7 +694,14 @@ fn poll_rx_locked(state: &mut Mlx5StandaloneState) {
                 replenish_rx_slot(state, runtime, rq_index);
                 continue;
             };
-            let status = completed.submit(AbiNetRxMeta::new(rq_index as u16, layout, 0));
+            let mut flags = 0;
+            if cqe.l3_ok {
+                flags |= NET_RX_FLAG_IP_CSUM_VERIFIED;
+            }
+            if cqe.l4_ok {
+                flags |= NET_RX_FLAG_L4_CSUM_VERIFIED;
+            }
+            let status = completed.submit(AbiNetRxMeta::new(rq_index as u16, layout, flags));
             if status.is_success() {
                 state.rx_packets = state.rx_packets.saturating_add(1);
             } else {
@@ -686,7 +773,7 @@ fn return_stopped_packets(state: &mut Mlx5StandaloneState) -> Result<(), AbiErro
     Ok(())
 }
 
-fn poll_tx_locked(state: &mut Mlx5StandaloneState) {
+fn poll_tx_locked(state: &mut Mlx5StandaloneState, scratch: &mut Vec<crate::cq::CqeInfo>) {
     if let Err(cause) = deliver_tx_completions(state) {
         log::error!(target: "mlx5", "TX completion delivery retained: {cause:?}");
         return;
@@ -695,11 +782,14 @@ fn poll_tx_locked(state: &mut Mlx5StandaloneState) {
         let Some(cq_index) = state.device.tx_cq_index_for_sq(sq_index) else {
             continue;
         };
-        let batch = state.device.poll_cq(cq_index, MLX5_POLL_BATCH);
-        if let Err(cause) = batch.completion {
+        let completion =
+            state
+                .device
+                .poll_cq_into(cq_index, MLX5_POLL_BATCH, state.interrupts_enabled, scratch);
+        if let Err(cause) = completion {
             log::error!(target: "mlx5", "TX polling failed; processing consumed prefix: {cause:?}");
         }
-        for cqe in batch.entries {
+        for cqe in scratch.drain(..) {
             let slot = cqe.wqe_counter as usize % state.tx_slots[sq_index].len();
             if state.tx_slots[sq_index][slot]
                 .as_ref()
@@ -735,8 +825,10 @@ fn poll_device_locked(state: &mut Mlx5StandaloneState) {
     if let Err(cause) = state.device.process_events() {
         log::error!(target: "mlx5", "event processing failed; resources retained: {cause:?}");
     }
-    poll_rx_locked(state);
-    poll_tx_locked(state);
+    let mut scratch = core::mem::take(&mut state.poll_scratch);
+    poll_rx_locked(state, &mut scratch);
+    poll_tx_locked(state, &mut scratch);
+    state.poll_scratch = scratch;
 
     let link_up = state
         .device
@@ -949,10 +1041,15 @@ extern "C" fn mlx5_netdev_submit_tx_chain(
             (state.next_sq.fetch_add(1, Ordering::Relaxed) % sq_count) as usize
         };
 
-        let mut options = TxOptions::default();
-        if meta.has_vlan_tag {
-            options.vlan_tag = meta.vlan_tag;
-        }
+        let options = match tx_options_for_metadata(
+            segments,
+            meta,
+            state.device.hca_caps().is_some_and(|caps| caps.csum_cap),
+            data_len,
+        ) {
+            Ok(options) => options,
+            Err(cause) => return cause as i32,
+        };
 
         let mut dma_segments = [crate::wq::DmaSegment {
             device_addr: 0,
@@ -1133,8 +1230,22 @@ extern "C" fn mlx5_netdev_stop(_opaque: u64) -> i32 {
     })
 }
 
-extern "C" fn mlx5_netdev_set_interrupts_enabled(_opaque: u64, _enabled: bool) -> i32 {
+extern "C" fn mlx5_netdev_set_interrupts_enabled(_opaque: u64, enabled: bool) -> i32 {
     kernel_api::abi::driver::invoke_cell(kernel_api::abi::driver::AbiError::IoError as i32, || {
+        let mut guard = MLX5_STANDALONE_STATE.lock();
+        let Mlx5Slot::Live(state) = &mut *guard else {
+            return AbiError::NotInitialized as i32;
+        };
+        if !matches!(state.lifecycle, Mlx5Lifecycle::Running) {
+            return AbiError::DeviceBusy as i32;
+        }
+        if enabled {
+            if let Err(cause) = state.device.arm_completion_queues() {
+                log::warn!(target: "mlx5", "failed to re-arm completion queues: {cause:?}");
+                return AbiError::IoError as i32;
+            }
+        }
+        state.interrupts_enabled = enabled;
         AbiError::Success as i32
     })
 }
@@ -1273,6 +1384,7 @@ impl AsyncDriver for Mlx5AsyncDriver {
                     poll_generation: 0,
                     poll_task: None,
                     poll_failure: None,
+                    interrupts_enabled: true,
                     next_sq: AtomicU32::new(0),
                     last_link_up: false,
                     tx_packets: 0,
@@ -1281,6 +1393,7 @@ impl AsyncDriver for Mlx5AsyncDriver {
                     rx_errors: 0,
                     tx_slots: Vec::new(),
                     rx_slots: Vec::new(),
+                    poll_scratch: Vec::new(),
                 });
                 return Err(map_driver_error(err));
             }
@@ -1305,6 +1418,7 @@ impl AsyncDriver for Mlx5AsyncDriver {
                 poll_generation: 0,
                 poll_task: None,
                 poll_failure: None,
+                interrupts_enabled: true,
                 next_sq: AtomicU32::new(0),
                 last_link_up,
                 tx_packets: 0,
@@ -1313,6 +1427,7 @@ impl AsyncDriver for Mlx5AsyncDriver {
                 rx_errors: 0,
                 tx_slots,
                 rx_slots,
+                poll_scratch: Vec::with_capacity(MLX5_POLL_BATCH as usize),
             };
             *MLX5_STANDALONE_STATE.lock() = Mlx5Slot::Live(state);
             Ok(())
@@ -1435,4 +1550,76 @@ fn map_driver_error(err: Mlx5Error) -> kernel_api::error::KapiError {
 
 pub fn mlx5_driver_name() -> &'static str {
     "mlx5"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel_api::abi::driver::{AbiNetTxSegment, AbiNetTxSegments};
+    use kernel_api::resource::net::PacketByteCount;
+
+    fn checked_segment(bytes: &[u8]) -> AbiNetTxSegment {
+        AbiNetTxSegment::from_checked_parts(
+            bytes.as_ptr(),
+            1,
+            PacketByteCount::new(bytes.len()).expect("test segment is non-empty"),
+        )
+        .expect("test segment is valid")
+    }
+
+    #[test]
+    fn checksum_metadata_maps_ipv4_l3_and_l4_offload() {
+        let mut bytes = [0u8; 64];
+        bytes[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        bytes[14] = 0x45;
+        let segment = checked_segment(&bytes);
+        let segments = AbiNetTxSegments::new(core::slice::from_ref(&segment))
+            .expect("test segment list is valid");
+        let meta = AbiNetTxMeta {
+            checksum_start: 34,
+            checksum_offset: 16,
+            ..AbiNetTxMeta::default()
+        };
+
+        let options = tx_options_for_metadata(segments, meta, true, bytes.len())
+            .expect("IPv4 checksum metadata should be accepted");
+        assert!(options.l3_cs);
+        assert!(options.l4_cs);
+    }
+
+    #[test]
+    fn checksum_metadata_rejects_out_of_range_field() {
+        let bytes = [0u8; 64];
+        let segment = checked_segment(&bytes);
+        let segments = AbiNetTxSegments::new(core::slice::from_ref(&segment))
+            .expect("test segment list is valid");
+        let meta = AbiNetTxMeta {
+            checksum_start: 63,
+            checksum_offset: 1,
+            ..AbiNetTxMeta::default()
+        };
+
+        assert!(matches!(
+            tx_options_for_metadata(segments, meta, true, bytes.len()),
+            Err(AbiError::InvalidParam)
+        ));
+    }
+
+    #[test]
+    fn gso_metadata_is_rejected_until_descriptor_encoding_is_available() {
+        let bytes = [0u8; 64];
+        let segment = checked_segment(&bytes);
+        let segments = AbiNetTxSegments::new(core::slice::from_ref(&segment))
+            .expect("test segment list is valid");
+        let meta = AbiNetTxMeta {
+            gso_type: 1,
+            gso_size: 1460,
+            ..AbiNetTxMeta::default()
+        };
+
+        assert!(matches!(
+            tx_options_for_metadata(segments, meta, true, bytes.len()),
+            Err(AbiError::NotSupported)
+        ));
+    }
 }

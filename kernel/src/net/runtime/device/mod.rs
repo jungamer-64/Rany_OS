@@ -806,15 +806,20 @@ async fn event_worker(handle: Arc<NetDeviceHandle>) {
                     };
                     let mut result = Ok(());
                     let mut made_progress = false;
+                    let mut previous_counts = last_poll_counts.or_else(|| {
+                        let stats = handle.driver.stats();
+                        Some((stats.rx_packets, stats.tx_packets))
+                    });
                     for _ in 0..rounds {
-                        let before = handle.driver.stats();
                         result = handle.driver.poll(binding.if_id.0);
                         if result.is_err() {
                             break;
                         }
                         let after = handle.driver.stats();
-                        let progress = (after.rx_packets, after.tx_packets)
-                            != (before.rx_packets, before.tx_packets);
+                        let counts = (after.rx_packets, after.tx_packets);
+                        let progress = previous_counts.is_some_and(|before| before != counts);
+                        previous_counts = Some(counts);
+                        last_poll_counts = Some(counts);
                         made_progress |= progress;
                         if !progress {
                             break;
@@ -832,12 +837,7 @@ async fn event_worker(handle: Arc<NetDeviceHandle>) {
                             interrupts_enabled = true;
                         }
                     }
-                    let stats = handle.driver.stats();
-                    let counts = (stats.rx_packets, stats.tx_packets);
-                    interval_ms = if last_poll_counts
-                        .replace(counts)
-                        .is_some_and(|previous| previous != counts)
-                    {
+                    interval_ms = if made_progress {
                         ACTIVE_PORT_POLL_MS
                     } else {
                         IDLE_PORT_POLL_MS
