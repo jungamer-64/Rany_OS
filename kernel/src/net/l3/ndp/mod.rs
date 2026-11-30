@@ -39,7 +39,6 @@ pub const NS_MIN_SIZE: usize = 24;
 pub const NA_MIN_SIZE: usize = 24;
 
 /// Minimum Router Solicitation size: ICMPv6 header (4) + reserved (4) = 8
-
 /// Reachable timeout (30 seconds default, RFC 4861 Section 6.3.2)
 pub const REACHABLE_TIME_MS: u64 = 30_000;
 

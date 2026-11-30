@@ -6,10 +6,8 @@ static EARLY_TSC_INITIALIZED: AtomicBool = AtomicBool::new(false);
 const EARLY_TSC_FALLBACK_HZ: u64 = 3_000_000_000;
 
 /// TSC周波数をキャリブレーション (Channel 2 使用 - Channel 0 を壊さない)
-///
 /// PIT Channel 2 (speaker timer) を使用して TSC 周波数を測定。
 /// Channel 0 は OS の周期 tick 用に予約されているため使用しない。
-
 pub fn calibrate_tsc() -> Option<TscInfo> {
     // 1. Invariant TSC の確認 (CPUID.80000007H:EDX[bit 8])
     let invariant = detect_invariant_tsc();
