@@ -1239,11 +1239,9 @@ extern "C" fn mlx5_netdev_set_interrupts_enabled(_opaque: u64, enabled: bool) ->
         if !matches!(state.lifecycle, Mlx5Lifecycle::Running) {
             return AbiError::DeviceBusy as i32;
         }
-        if enabled {
-            if let Err(cause) = state.device.arm_completion_queues() {
-                log::warn!(target: "mlx5", "failed to re-arm completion queues: {cause:?}");
-                return AbiError::IoError as i32;
-            }
+        if enabled && let Err(cause) = state.device.arm_completion_queues() {
+            log::warn!(target: "mlx5", "failed to re-arm completion queues: {cause:?}");
+            return AbiError::IoError as i32;
         }
         state.interrupts_enabled = enabled;
         AbiError::Success as i32

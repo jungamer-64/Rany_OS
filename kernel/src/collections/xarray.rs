@@ -144,7 +144,7 @@ impl<T> XArray<T> {
         // 必要なビット数を計算
         let bits_needed = INDEX_BITS - index.leading_zeros() as usize;
         // 必要なレベル数
-        ((bits_needed + XA_CHUNK_SHIFT - 1) / XA_CHUNK_SHIFT) as u8
+        bits_needed.div_ceil(XA_CHUNK_SHIFT) as u8
     }
 
     /// エントリを格納

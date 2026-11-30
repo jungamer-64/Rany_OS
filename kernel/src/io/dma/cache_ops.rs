@@ -7,7 +7,7 @@ use super::*;
 /// 指定範囲のキャッシュをフラッシュ（DMA転送開始前 CPU→デバイス）
 pub fn flush_cache_range(addr: *const u8, size: usize) {
     let start = addr as usize;
-    let end = start.checked_add(size).unwrap_or(usize::MAX);
+    let end = start.saturating_add(size);
     let aligned_start = start & !(CACHE_LINE_SIZE - 1);
 
     let mut current = aligned_start;
@@ -30,7 +30,7 @@ pub fn invalidate_cache_range(addr: *const u8, size: usize) {
 /// 指定範囲のキャッシュを書き戻し（永続メモリ用、無効化なし）
 pub fn writeback_cache_range(addr: *const u8, size: usize) {
     let start = addr as usize;
-    let end = start.checked_add(size).unwrap_or(usize::MAX);
+    let end = start.saturating_add(size);
     let aligned_start = start & !(CACHE_LINE_SIZE - 1);
 
     let mut current = aligned_start;

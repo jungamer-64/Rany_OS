@@ -634,7 +634,7 @@ impl Pit {
             return;
         }
         let divisor = pit::BASE_FREQUENCY / frequency;
-        let divisor = divisor.max(1).min(65535) as u16;
+        let divisor = divisor.clamp(1, 65535) as u16;
         let ports = PIT_PORTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut cmd_port = ports[0].first::<u8>().expect("one-byte PIT port");
         let mut data_port = ports[1].first::<u8>().expect("one-byte PIT port");
@@ -661,7 +661,7 @@ impl Pit {
 
     fn delay_us_channel2(&self, microseconds: u64) {
         let ticks = (pit::BASE_FREQUENCY * microseconds) / 1_000_000;
-        let ticks = ticks.max(1).min(65535) as u16;
+        let ticks = ticks.clamp(1, 65535) as u16;
         let max_spins = (u32::from(ticks).saturating_mul(16)).max(1024);
         let ports = PIT_PORTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut cmd_port = ports[0].first::<u8>().expect("one-byte PIT port");

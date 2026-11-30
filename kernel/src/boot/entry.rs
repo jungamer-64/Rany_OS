@@ -107,13 +107,13 @@ pub(super) fn ensure_phys_bar_mapped(base_phys: u64, bar_size: u64) -> Option<u6
                     return None;
                 }
                 // Already mapped as expected
-                return Some(base_virt);
+                Some(base_virt)
             } else {
                 crate::io::log::early_print("[AHCI] PTE not present - attempting to map pages\n");
                 if try_map_bar(base_phys, base_virt, bar_size) {
                     return Some(base_virt);
                 }
-                return None;
+                None
             }
         }
         None => {
@@ -121,7 +121,7 @@ pub(super) fn ensure_phys_bar_mapped(base_phys: u64, bar_size: u64) -> Option<u6
             if try_map_bar(base_phys, base_virt, bar_size) {
                 return Some(base_virt);
             }
-            return None;
+            None
         }
     }
 }
@@ -278,8 +278,7 @@ fn init_iommu_driver(
 
     match catalog.first(drivers::acpi::TableSignature::DMAR) {
         Some(dmar) => {
-            let drv =
-                io::iommu::api::create_intel_vtd_driver(dmar.owned_bytes(), iommu_config.clone());
+            let drv = io::iommu::api::create_intel_vtd_driver(dmar.owned_bytes(), *iommu_config);
             match register_driver(drv) {
                 Ok(handle) => {
                     info!(target: "init", "Registered Intel VT-d driver");
@@ -310,8 +309,7 @@ fn init_iommu_driver(
         }
         None => match catalog.first(drivers::acpi::TableSignature::IVRS) {
             Some(ivrs) => {
-                let drv =
-                    io::iommu::api::create_amd_vi_driver(ivrs.owned_bytes(), iommu_config.clone());
+                let drv = io::iommu::api::create_amd_vi_driver(ivrs.owned_bytes(), *iommu_config);
                 match register_driver(drv) {
                     Ok(handle) => {
                         info!(target: "init", "Registered AMD-Vi driver");

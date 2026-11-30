@@ -511,7 +511,7 @@ fn draw_stack_trace_section(
     y += 30;
 
     if let Some(ref bt) = info.backtrace {
-        let max_frames = ((height as i32 - y - 200) / 18).max(3).min(10) as usize;
+        let max_frames = ((height as i32 - y - 200) / 18).clamp(3, 10) as usize;
         for entry in bt.iter().take(max_frames) {
             let mut buf = [0u8; 64];
             let mut w = StackFmtWriter::new(&mut buf);
