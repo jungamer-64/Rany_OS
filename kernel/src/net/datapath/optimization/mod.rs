@@ -17,6 +17,7 @@ const fn key_bit(key: &[u8; 40], bit: usize) -> u32 {
 const fn key_window(key: &[u8; 40], start: usize) -> u32 {
     let mut value = 0;
     let mut bit = 0;
+    // LOOP_PROOF: mode=bounded; reason=Each iteration appends one bit to the 32-bit window.;
     while bit < 32 {
         value = (value << 1) | key_bit(key, start + bit);
         bit += 1;
@@ -27,11 +28,14 @@ const fn key_window(key: &[u8; 40], start: usize) -> u32 {
 const fn contribution_table() -> [[u32; 256]; 13] {
     let mut table = [[0; 256]; 13];
     let mut position = 0;
+    // LOOP_PROOF: mode=bounded; reason=Each iteration fills one of the 13 input byte positions.;
     while position < 13 {
         let mut byte = 0;
+        // LOOP_PROOF: mode=bounded; reason=Each iteration fills the entry for one of 256 byte values.;
         while byte < 256 {
             let mut hash = 0;
             let mut bit = 0;
+            // LOOP_PROOF: mode=bounded; reason=Each iteration checks one of the eight bits in the byte.;
             while bit < 8 {
                 if byte & (1 << (7 - bit)) != 0 {
                     hash ^= key_window(&RSS_KEY, position * 8 + bit);
