@@ -237,7 +237,7 @@ fn show_backtrace(
         info.with_backtrace(&trace)
     };
     #[cfg(not(any(test, feature = "bench")))]
-    crate::graphics::try_with_framebuffer(|framebuffer| {
+    crate::graphics::global::try_with_framebuffer(|framebuffer| {
         crate::graphics::bsod::display_bsod_direct(framebuffer, &info);
     });
     #[cfg(any(test, feature = "bench"))]
