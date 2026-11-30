@@ -61,7 +61,6 @@ dependencies = [
  "bitflags",
  "exorust_sync",
  "hal",
- "log",
  "x86_64",
 ]
 
