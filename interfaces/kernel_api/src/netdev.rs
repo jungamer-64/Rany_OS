@@ -76,6 +76,63 @@ pub struct NetRxFrameLayout {
     payload_len: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum NetGsoKind {
+    #[default]
+    None = 0,
+    TcpV4 = 1,
+    TcpV6 = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetGso {
+    kind: NetGsoKind,
+    size: NonZeroU16,
+}
+
+impl NetGso {
+    pub const fn new(kind: NetGsoKind, size: NonZeroU16) -> Option<Self> {
+        if matches!(kind, NetGsoKind::None) {
+            None
+        } else {
+            Some(Self { kind, size })
+        }
+    }
+
+    pub const fn kind(self) -> NetGsoKind {
+        self.kind
+    }
+
+    pub const fn size(self) -> NonZeroU16 {
+        self.size
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct NetOffloadCapabilities(u32);
+
+impl NetOffloadCapabilities {
+    pub const TX_CSUM: u32 = 1 << 0;
+    pub const RX_CSUM: u32 = 1 << 1;
+    pub const TX_TSO4: u32 = 1 << 2;
+    pub const TX_TSO6: u32 = 1 << 3;
+    pub const RX_TSO4: u32 = 1 << 4;
+    pub const RX_TSO6: u32 = 1 << 5;
+
+    pub const fn new(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn contains(self, bit: u32) -> bool {
+        self.0 & bit != 0
+    }
+}
+
 impl NetRxFrameLayout {
     pub fn new(frame_len: PacketByteCount, header_len: usize, payload_len: usize) -> Option<Self> {
         if header_len > u16::MAX as usize || payload_len > u16::MAX as usize {
@@ -113,6 +170,7 @@ pub struct NetRxMeta {
     queue_index: u16,
     layout: NetRxFrameLayout,
     flags: u32,
+    gso: Option<NetGso>,
 }
 
 pub const NET_RX_FLAG_IP_CSUM_VERIFIED: u32 = 1 << 0;
@@ -124,6 +182,7 @@ impl NetRxMeta {
             queue_index,
             layout,
             flags,
+            gso: None,
         }
     }
 
@@ -137,6 +196,15 @@ impl NetRxMeta {
 
     pub const fn flags(self) -> u32 {
         self.flags
+    }
+
+    pub const fn gso(self) -> Option<NetGso> {
+        self.gso
+    }
+
+    pub const fn with_gso(mut self, gso: Option<NetGso>) -> Self {
+        self.gso = gso;
+        self
     }
 }
 
@@ -161,6 +229,9 @@ pub struct NetTxMeta {
     pub queue_index: Option<u16>,
     pub flags: u32,
     pub vlan_tag: Option<u16>,
+    pub checksum_start: Option<u16>,
+    pub checksum_offset: Option<u16>,
+    pub gso: Option<NetGso>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -227,6 +298,14 @@ pub const NETDEV_FLAG_BOUND_PORT: u32 = 1 << 1;
 pub const NETDEV_FLAG_HEALTHY: u32 = 1 << 2;
 pub const NETDEV_FLAG_PRIMARY: u32 = 1 << 3;
 pub const NETDEV_FLAG_LINK_UP: u32 = 1 << 4;
+/// The driver can reliably switch queue interrupt delivery on and off.
+pub const NETDEV_FLAG_INTERRUPT_MODERATION: u32 = 1 << 5;
+pub const NETDEV_FLAG_TX_CSUM_OFFLOAD: u32 = 1 << 6;
+pub const NETDEV_FLAG_RX_CSUM_OFFLOAD: u32 = 1 << 7;
+pub const NETDEV_FLAG_TX_TSO4_OFFLOAD: u32 = 1 << 8;
+pub const NETDEV_FLAG_TX_TSO6_OFFLOAD: u32 = 1 << 9;
+pub const NETDEV_FLAG_RX_TSO4_OFFLOAD: u32 = 1 << 10;
+pub const NETDEV_FLAG_RX_TSO6_OFFLOAD: u32 = 1 << 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetDeviceInfo {
@@ -697,6 +776,21 @@ mod tests {
     fn mac_address_helpers_roundtrip() {
         let mac = MacAddress::from_octets(1, 2, 3, 4, 5, 6);
         assert_eq!(mac.as_bytes(), &[1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn gso_metadata_rejects_none_and_round_trips_tcp_kind() {
+        assert!(NetGso::new(NetGsoKind::None, NonZeroU16::new(1460).unwrap()).is_none());
+        let gso = NetGso::new(NetGsoKind::TcpV4, NonZeroU16::new(1460).unwrap()).unwrap();
+        assert_eq!(gso.kind(), NetGsoKind::TcpV4);
+        assert_eq!(gso.size().get(), 1460);
+        let copy = NetRxMeta {
+            queue_index: 0,
+            layout: NetRxFrameLayout::whole_payload(PacketByteCount::new(1).unwrap()).unwrap(),
+            flags: 0,
+            gso: Some(gso),
+        };
+        assert_eq!(copy.gso(), Some(gso));
     }
 
     #[test]

@@ -897,6 +897,9 @@ pub struct AbiNetRxMeta {
     reserved0: u16,
     flags: u32,
     layout: AbiNetRxFrameLayout,
+    gso_type: u8,
+    reserved1: u8,
+    gso_size: u16,
 }
 
 impl AbiNetRxMeta {
@@ -906,6 +909,9 @@ impl AbiNetRxMeta {
             reserved0: 0,
             flags,
             layout,
+            gso_type: 0,
+            reserved1: 0,
+            gso_size: 0,
         }
     }
 
@@ -920,6 +926,33 @@ impl AbiNetRxMeta {
     pub const fn layout(self) -> AbiNetRxFrameLayout {
         self.layout
     }
+
+    pub const fn gso(self) -> Option<crate::service::netdev::NetGso> {
+        let kind = match self.gso_type {
+            1 => crate::service::netdev::NetGsoKind::TcpV4,
+            2 => crate::service::netdev::NetGsoKind::TcpV6,
+            _ => return None,
+        };
+        let size = match core::num::NonZeroU16::new(self.gso_size) {
+            Some(size) => size,
+            None => return None,
+        };
+        crate::service::netdev::NetGso::new(kind, size)
+    }
+
+    pub const fn with_gso(mut self, gso: Option<crate::service::netdev::NetGso>) -> Self {
+        match gso {
+            Some(gso) => {
+                self.gso_type = gso.kind() as u8;
+                self.gso_size = gso.size().get();
+            }
+            None => {
+                self.gso_type = 0;
+                self.gso_size = 0;
+            }
+        }
+        self
+    }
 }
 
 #[repr(C)]
@@ -932,6 +965,11 @@ pub struct AbiNetTxMeta {
     pub flags: u32,
     pub vlan_tag: u16,
     pub reserved1: u16,
+    pub checksum_start: u16,
+    pub checksum_offset: u16,
+    pub gso_type: u8,
+    pub reserved2: u8,
+    pub gso_size: u16,
 }
 
 #[repr(C)]

@@ -34,10 +34,11 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::{Context, Poll};
 use kernel_api::service::netdev::{
     MacAddress, NETDEV_FLAG_ADMIN_UP, NETDEV_FLAG_BOUND_PORT, NETDEV_FLAG_HEALTHY,
-    NETDEV_FLAG_LINK_UP, NETDEV_FLAG_PRIMARY, NetDeviceInfo, NetDevicePort, NetDriverEvent,
-    NetLogLevel, NetPortId, NetPortRegistration, NetPortRuntimeCookie, NetPortRuntimeHandle,
-    NetPortRuntimeOps, NetPortStats, NetTxMeta, PrimaryPortPolicy, ReceivedPacket, RxBuffer,
-    RxSubmitError, TxDeviceOutcome, TxLeaseId, TxPacketSubmission,
+    NETDEV_FLAG_INTERRUPT_MODERATION, NETDEV_FLAG_LINK_UP, NETDEV_FLAG_PRIMARY,
+    NETDEV_FLAG_TX_CSUM_OFFLOAD, NetDeviceInfo, NetDevicePort, NetDriverEvent, NetLogLevel,
+    NetPortId, NetPortRegistration, NetPortRuntimeCookie, NetPortRuntimeHandle, NetPortRuntimeOps,
+    NetPortStats, NetTxMeta, PrimaryPortPolicy, ReceivedPacket, RxBuffer, RxSubmitError,
+    TxDeviceOutcome, TxLeaseId, TxPacketSubmission,
 };
 
 const NET_DEVICE_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -381,6 +382,8 @@ pub struct NetDeviceHandle {
     tx: NetPortTx,
     rx_pool: crate::net::datapath::mempool::PacketPool,
     event_sink: Box<NetEventSink>,
+    interrupt_moderation: bool,
+    tx_checksum_offload: bool,
     /// Driver calls hold it shared; stop holds it exclusively, so stop runs
     /// only after every submission and event call has returned.
     driver_gate: PoisonRwLock<()>,
@@ -423,6 +426,8 @@ impl NetDeviceHandle {
             tx,
             rx_pool,
             event_sink: Box::new(NetEventSink::new()),
+            interrupt_moderation: info.flags & NETDEV_FLAG_INTERRUPT_MODERATION != 0,
+            tx_checksum_offload: info.flags & NETDEV_FLAG_TX_CSUM_OFFLOAD != 0,
             driver_gate: PoisonRwLock::new(()),
             lifecycle: AtomicU8::new(PortLifecycle::Starting as u8),
             link_transition: PoisonLock::new(startup_link),
@@ -466,9 +471,20 @@ impl NetDeviceHandle {
     ///
     /// # Errors
     /// Returns the unchanged frame with the reason it was not admitted.
-    pub(crate) fn transmit(&self, frame: TxFrame, meta: NetTxMeta) -> Result<(), TxAdmissionError> {
+    pub(crate) fn transmit(
+        &self,
+        mut frame: TxFrame,
+        mut meta: NetTxMeta,
+    ) -> Result<(), TxAdmissionError> {
         if self.lifecycle() != PortLifecycle::Running {
             return Err(TxAdmissionError::new(TxAdmissionCause::PortStopped, frame));
+        }
+        if self.tx_checksum_offload
+            && meta.checksum_start.is_none()
+            && let Some(offload) = frame.prepare_checksum_offload()
+        {
+            meta.checksum_start = offload.checksum_start;
+            meta.checksum_offset = offload.checksum_offset;
         }
         self.tx.admit(frame, meta)
     }
@@ -703,12 +719,14 @@ async fn tx_worker(handle: Arc<NetDeviceHandle>, queue: usize) {
 const ACTIVE_PORT_POLL_MS: u64 = 1;
 const IDLE_PORT_POLL_MS: u64 = 50;
 const PORT_EVENT_BATCH: usize = 32;
+const BUSY_POLL_ROUNDS: usize = 8;
 
 async fn event_worker(handle: Arc<NetDeviceHandle>) {
     use crate::task::{self, TimeoutResult};
     let mut interval_ms = IDLE_PORT_POLL_MS;
     let mut last_poll_counts = None;
     let mut pending_event_batch = 0;
+    let mut interrupts_enabled = true;
     // LOOP_PROOF: mode=event; reason=The worker blocks on events or a timer when idle, yields between event bursts, and wakes on shutdown.;
     loop {
         match handle.lifecycle() {
@@ -731,16 +749,27 @@ async fn event_worker(handle: Arc<NetDeviceHandle>) {
             NetDriverEvent::Poll
         } else if let Some(event) = handle.event_sink.pop() {
             event
+        } else if handle.interrupt_moderation && !interrupts_enabled {
+            NetDriverEvent::Poll
         } else {
             pending_event_batch = 0;
             let work = || DeviceQueueWaitFuture {
                 handle: &handle,
                 kind: DeviceQueueKind::Event,
             };
-            match task::with_timeout(work(), interval_ms).await {
-                TimeoutResult::Completed(()) => continue,
-                TimeoutResult::TimedOut => NetDriverEvent::Poll,
-                TimeoutResult::TimerFailed(error) => {
+            let wait = if handle.interrupt_moderation {
+                None
+            } else {
+                Some(task::with_timeout(work(), interval_ms).await)
+            };
+            match wait {
+                None => {
+                    work().await;
+                    continue;
+                }
+                Some(TimeoutResult::Completed(())) => continue,
+                Some(TimeoutResult::TimedOut) => NetDriverEvent::Poll,
+                Some(TimeoutResult::TimerFailed(error)) => {
                     log::warn!(target: "net::device", "device port={} poll timer failed: {error}", handle.binding.port_id.as_u64());
                     work().await;
                     continue;
@@ -759,7 +788,50 @@ async fn event_worker(handle: Arc<NetDeviceHandle>) {
             let binding = handle.binding;
             let result = match event {
                 NetDriverEvent::Poll => {
-                    let polled = handle.driver.poll(binding.if_id.0);
+                    if handle.interrupt_moderation && interrupts_enabled {
+                        match handle.driver.set_interrupts_enabled(false) {
+                            Ok(()) => interrupts_enabled = false,
+                            Err(error) => log::warn!(
+                                target: "net::device",
+                                "device port={} failed to enter polling mode: {}",
+                                binding.port_id.as_u64(),
+                                error
+                            ),
+                        }
+                    }
+                    let rounds = if handle.interrupt_moderation {
+                        BUSY_POLL_ROUNDS
+                    } else {
+                        1
+                    };
+                    let mut result = Ok(());
+                    let mut made_progress = false;
+                    for _ in 0..rounds {
+                        let before = handle.driver.stats();
+                        result = handle.driver.poll(binding.if_id.0);
+                        if result.is_err() {
+                            break;
+                        }
+                        let after = handle.driver.stats();
+                        let progress = (after.rx_packets, after.tx_packets)
+                            != (before.rx_packets, before.tx_packets);
+                        made_progress |= progress;
+                        if !progress {
+                            break;
+                        }
+                    }
+                    if handle.interrupt_moderation && !made_progress {
+                        if let Err(error) = handle.driver.set_interrupts_enabled(true) {
+                            log::warn!(
+                                target: "net::device",
+                                "device port={} failed to return to interrupt mode: {}",
+                                binding.port_id.as_u64(),
+                                error
+                            );
+                        } else {
+                            interrupts_enabled = true;
+                        }
+                    }
                     let stats = handle.driver.stats();
                     let counts = (stats.rx_packets, stats.tx_packets);
                     interval_ms = if last_poll_counts
@@ -771,12 +843,24 @@ async fn event_worker(handle: Arc<NetDeviceHandle>) {
                         IDLE_PORT_POLL_MS
                     };
                     pending_event_batch = 0;
-                    polled
+                    result
                 }
                 NetDriverEvent::Interrupt | NetDriverEvent::QueueWake { .. } => {
                     interval_ms = ACTIVE_PORT_POLL_MS;
                     pending_event_batch += 1;
-                    handle.driver.handle_event(binding.if_id.0, event)
+                    if handle.interrupt_moderation && interrupts_enabled {
+                        match handle.driver.set_interrupts_enabled(false) {
+                            Ok(()) => interrupts_enabled = false,
+                            Err(error) => log::warn!(
+                                target: "net::device",
+                                "device port={} failed to enter polling mode: {}",
+                                binding.port_id.as_u64(),
+                                error
+                            ),
+                        }
+                    }
+                    let result = handle.driver.handle_event(binding.if_id.0, event);
+                    result
                 }
             };
             if let Err(err) = result {

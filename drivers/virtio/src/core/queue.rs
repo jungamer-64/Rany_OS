@@ -122,6 +122,7 @@ impl<T> PreparedSplitVirtQueue<T> {
                 used_index: 0,
                 pending: 0,
                 fault: None,
+                notification_pending: false,
             }),
             Err(failure) => Err(QueueActivationError {
                 cause: failure.cause,
@@ -225,6 +226,7 @@ pub struct SplitVirtQueue<T> {
     // Projection of Head slots, updated with the same exclusive transitions.
     pending: u16,
     fault: Option<QueueFault>,
+    notification_pending: bool,
 }
 
 impl<T> SplitVirtQueue<T> {
@@ -262,6 +264,14 @@ impl<T> SplitVirtQueue<T> {
         Ok(())
     }
 
+    /// Notify the device once after deferred publications have been added.
+    pub fn notify_pending(&mut self) {
+        if self.notification_pending {
+            self.memory.doorbell.notify();
+            self.notification_pending = false;
+        }
+    }
+
     /// Publish one chain after storage is reserved and its DMA owner is activated.
     /// Rejection returns that owner; uncertain publication retains it in the queue.
     ///
@@ -281,6 +291,33 @@ impl<T> SplitVirtQueue<T> {
         segments: &[QueueSegment],
         owner: P,
         activate: impl FnOnce(P) -> Result<T, QueueCommandActivationError<P, E>>,
+    ) -> Result<QueueSubmitOutcome, QueueSubmitError<P, E>> {
+        // SAFETY: this wrapper preserves the admission and activation contract
+        // while requesting an immediate device notification.
+        unsafe { self.publish_with_notification(segments, owner, activate, true) }
+    }
+
+    /// Publish a chain without ringing the device. Call `notify_pending` after
+    /// a group of successful publications.
+    ///
+    /// # Safety
+    /// The caller must satisfy the same requirements as `publish`.
+    pub unsafe fn publish_deferred<P, E>(
+        &mut self,
+        segments: &[QueueSegment],
+        owner: P,
+        activate: impl FnOnce(P) -> Result<T, QueueCommandActivationError<P, E>>,
+    ) -> Result<QueueSubmitOutcome, QueueSubmitError<P, E>> {
+        // SAFETY: only the notification policy differs from `publish`.
+        unsafe { self.publish_with_notification(segments, owner, activate, false) }
+    }
+
+    unsafe fn publish_with_notification<P, E>(
+        &mut self,
+        segments: &[QueueSegment],
+        owner: P,
+        activate: impl FnOnce(P) -> Result<T, QueueCommandActivationError<P, E>>,
+        notify: bool,
     ) -> Result<QueueSubmitOutcome, QueueSubmitError<P, E>> {
         let writable_bytes = match validate_chain(segments, self.capacity(), self.fault) {
             Ok(bytes) => bytes,
@@ -367,7 +404,12 @@ impl<T> SplitVirtQueue<T> {
             return Ok(QueueSubmitOutcome::PublicationUncertain { head, cause });
         }
         self.available_index = self.available_index.wrapping_add(1);
-        self.memory.doorbell.notify();
+        if notify {
+            self.memory.doorbell.notify();
+            self.notification_pending = false;
+        } else {
+            self.notification_pending = true;
+        }
         Ok(QueueSubmitOutcome::Published { head })
     }
 
@@ -481,6 +523,7 @@ impl<T> SplitVirtQueue<T> {
             used_index,
             pending,
             fault,
+            notification_pending,
         } = self;
         let ConfiguredQueueMemory {
             identity,
@@ -509,6 +552,7 @@ impl<T> SplitVirtQueue<T> {
                         used_index,
                         pending,
                         fault,
+                        notification_pending,
                     },
                 })
             }

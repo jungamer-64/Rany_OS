@@ -11,6 +11,7 @@ use kernel_api::abi::driver::{
     AbiNetPortInfo, AbiNetPortOps, AbiNetPortRegistration, AbiNetPortStats, AbiNetTxMeta,
     AbiNetTxSubmission, CpuRxLease,
 };
+use kernel_api::service::netdev::{NETDEV_FLAG_INTERRUPT_MODERATION, NETDEV_FLAG_TX_CSUM_OFFLOAD};
 
 const POLL_BATCH: usize = 32;
 
@@ -27,6 +28,10 @@ pub(super) fn registration(runtime: &Arc<Runtime>) -> KapiResult<AbiNetPortRegis
         .ok_or(KapiError::NotInitialized)?;
     let opaque = u64::try_from(Arc::as_ptr(runtime).expose_provenance())
         .map_err(|_| KapiError::InvalidAddress)?;
+    let mut port_flags = NETDEV_FLAG_INTERRUPT_MODERATION;
+    if network.configuration.has_tx_checksum() {
+        port_flags |= NETDEV_FLAG_TX_CSUM_OFFLOAD;
+    }
     Ok(AbiNetPortRegistration::new(
         AbiNetPortInfo {
             port_id: runtime.device.raw(),
@@ -36,6 +41,7 @@ pub(super) fn registration(runtime: &Arc<Runtime>) -> KapiResult<AbiNetPortRegis
             mac: network.configuration.mac(),
             name_ptr: b"virtio-net".as_ptr(),
             name_len: b"virtio-net".len(),
+            flags: port_flags,
             ..AbiNetPortInfo::default()
         },
         opaque,
@@ -303,25 +309,29 @@ fn poll_runtime(runtime: &Runtime) -> AbiError {
         }
         // Bound refill by pre-admitted descriptors; never allocate queue metadata
         // while polling. The framework supplies packet pool leases separately.
-        for _ in queue.pending_count()..usize::from(queue.capacity()) {
+        let refill_start = queue.pending_count();
+        for _ in refill_start..usize::from(queue.capacity()) {
             // SAFETY: the live port retains this binding/code and owns writable
             // backing until hardware completion or this cell's observed stop.
             let packet = match unsafe { CpuRxLease::acquire(*binding) } {
                 Ok(packet) => packet,
                 Err(cause) => {
+                    queue.notify_pending();
                     request_poll(runtime, *binding);
                     return cause;
                 }
             };
             // SAFETY: this packet belongs to the retained port, DRIVER_OK and
             // MQ ACK preceded Live, and the queue retains accepted DMA owners.
-            match unsafe { queue.post(packet) } {
+            match unsafe { queue.post_deferred(packet) } {
                 Ok(QueueSubmitOutcome::Published { .. }) => {}
                 Ok(QueueSubmitOutcome::PublicationUncertain { .. }) => {
+                    queue.notify_pending();
                     runtime.transport.add_status(status::VIRTIO_STATUS_FAILED);
                     return AbiError::IoError;
                 }
                 Err(failure) => {
+                    queue.notify_pending();
                     let cause = failure.cause;
                     // Pre-publication CPU ownership returns this unused lease;
                     // the framework retains any failed automatic return.
@@ -330,6 +340,7 @@ fn poll_runtime(runtime: &Runtime) -> AbiError {
                 }
             }
         }
+        queue.notify_pending();
     }
     if let Ok(link) = network.configuration.link_up(&runtime.transport) {
         let mut reported = network.reported_link.lock();

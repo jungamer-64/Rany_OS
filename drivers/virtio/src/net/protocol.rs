@@ -5,12 +5,20 @@
 use core::num::NonZeroU16;
 use kernel_api::abi::driver::{AbiError, AbiNetRxFrameLayout, AbiNetTxSegments};
 use kernel_api::resource::net::PacketByteCount;
+use kernel_api::service::netdev::{
+    NET_RX_FLAG_IP_CSUM_VERIFIED, NET_RX_FLAG_L4_CSUM_VERIFIED, NetGso, NetGsoKind,
+};
 
 use super::features::*;
 use crate::defs::{common_features, status};
 use crate::transport::{TransportError, VirtioTransport};
 
 pub const NET_HEADER_BYTES: usize = 12;
+pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+pub const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2;
+pub const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+pub const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
+pub const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
 const ETHERNET_HEADER_BYTES: usize = 14;
 const DEFAULT_MTU: u16 = 1500;
 
@@ -19,6 +27,7 @@ pub const NET_SUPPORTED_FEATURES: u64 = common_features::VIRTIO_F_VERSION_1
     | VIRTIO_NET_F_MAC
     | VIRTIO_NET_F_STATUS
     | VIRTIO_NET_F_MTU
+    | VIRTIO_NET_F_CSUM
     | VIRTIO_NET_F_CTRL_VQ
     | VIRTIO_NET_F_MQ;
 
@@ -137,6 +146,10 @@ impl NetConfiguration {
         self.features & VIRTIO_NET_F_CTRL_VQ != 0
     }
 
+    pub const fn has_tx_checksum(&self) -> bool {
+        self.features & VIRTIO_NET_F_CSUM != 0
+    }
+
     /// The control queue follows all offered pairs, including inactive pairs.
     ///
     /// # Errors
@@ -211,18 +224,60 @@ impl NetConfiguration {
         written: u32,
         capacity: usize,
     ) -> Result<AbiNetRxFrameLayout, AbiError> {
+        self.receive_metadata(header, written, capacity)
+            .map(|metadata| metadata.0)
+    }
+
+    pub fn receive_metadata(
+        &self,
+        header: [u8; NET_HEADER_BYTES],
+        written: u32,
+        capacity: usize,
+    ) -> Result<(AbiNetRxFrameLayout, u32, Option<NetGso>), AbiError> {
         let written = usize::try_from(written).map_err(|_| AbiError::InvalidParam)?;
         if written > capacity || written < NET_HEADER_BYTES + ETHERNET_HEADER_BYTES {
             return Err(AbiError::IoError);
         }
-        if header[0] != 0 || header[1] != 0 {
+        if header[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
             return Err(AbiError::NotSupported);
         }
+        if header[0] & VIRTIO_NET_HDR_F_DATA_VALID != 0
+            && self.features & VIRTIO_NET_F_GUEST_CSUM == 0
+        {
+            return Err(AbiError::NotSupported);
+        }
+        let flags = if header[0] & VIRTIO_NET_HDR_F_DATA_VALID != 0 {
+            NET_RX_FLAG_IP_CSUM_VERIFIED | NET_RX_FLAG_L4_CSUM_VERIFIED
+        } else {
+            0
+        };
+        let gso = match header[1] {
+            VIRTIO_NET_HDR_GSO_NONE => None,
+            VIRTIO_NET_HDR_GSO_TCPV4 => {
+                if self.features & VIRTIO_NET_F_GUEST_TSO4 == 0 {
+                    return Err(AbiError::NotSupported);
+                }
+                let size = core::num::NonZeroU16::new(u16::from_le_bytes([header[4], header[5]]))
+                    .ok_or(AbiError::InvalidParam)?;
+                NetGso::new(NetGsoKind::TcpV4, size)
+            }
+            VIRTIO_NET_HDR_GSO_TCPV6 => {
+                if self.features & VIRTIO_NET_F_GUEST_TSO6 == 0 {
+                    return Err(AbiError::NotSupported);
+                }
+                let size = core::num::NonZeroU16::new(u16::from_le_bytes([header[4], header[5]]))
+                    .ok_or(AbiError::InvalidParam)?;
+                NetGso::new(NetGsoKind::TcpV6, size)
+            }
+            _ => return Err(AbiError::NotSupported),
+        };
         let payload = written - NET_HEADER_BYTES;
         if payload > self.maximum_frame_bytes() {
             return Err(AbiError::IoError);
         }
-        AbiNetRxFrameLayout::new(written, NET_HEADER_BYTES, payload).ok_or(AbiError::InvalidParam)
+        let layout = AbiNetRxFrameLayout::new(written, NET_HEADER_BYTES, payload)
+            .ok_or(AbiError::InvalidParam)?;
+        Ok((layout, flags, gso))
     }
 
     /// # Errors

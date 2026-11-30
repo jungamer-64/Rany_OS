@@ -14,7 +14,9 @@ use crate::core::{
 };
 use crate::transport::VirtioTransport;
 
-use super::{NET_HEADER_BYTES, NetConfiguration};
+use super::{
+    NET_HEADER_BYTES, NetConfiguration, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE,
+};
 
 #[derive(Debug)]
 pub struct NetRxQueue {
@@ -82,6 +84,36 @@ impl NetRxQueue {
         reason = "hardware publication transfers one retained packet lease after split-ring reservation"
     )]
     pub unsafe fn post(&mut self, lease: CpuRxLease) -> Result<QueueSubmitOutcome, NetRxPostError> {
+        // SAFETY: the caller provides the same lease and DMA guarantees for
+        // the immediate-notification path.
+        unsafe { self.post_inner(lease, true) }
+    }
+
+    /// Post one RX lease while deferring the queue notification.
+    ///
+    /// # Safety
+    /// The lease must satisfy the same requirements as [`Self::post`].
+    #[expect(
+        unsafe_code,
+        reason = "deferred RX publication transfers the same validated DMA lease as post"
+    )]
+    pub unsafe fn post_deferred(
+        &mut self,
+        lease: CpuRxLease,
+    ) -> Result<QueueSubmitOutcome, NetRxPostError> {
+        // SAFETY: only the notification policy differs from `post`.
+        unsafe { self.post_inner(lease, false) }
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "RX publication uses the admitted split-ring DMA owner"
+    )]
+    unsafe fn post_inner(
+        &mut self,
+        lease: CpuRxLease,
+        notify: bool,
+    ) -> Result<QueueSubmitOutcome, NetRxPostError> {
         if self.retained.is_some() {
             return Err(NetRxPostError {
                 cause: AbiError::IoError,
@@ -107,12 +139,28 @@ impl NetRxQueue {
         // SAFETY: the caller retains the correct port mapping/backing. Split
         // metadata and descriptors are reserved before this one owner is armed.
         let result = unsafe {
-            self.ring.publish(&[segment], lease, |lease| {
-                Ok::<
-                    _,
-                    crate::core::QueueCommandActivationError<CpuRxLease, core::convert::Infallible>,
-                >(lease.arm())
-            })
+            let publish = if notify {
+                self.ring.publish(&[segment], lease, |lease| {
+                    Ok::<
+                        _,
+                        crate::core::QueueCommandActivationError<
+                            CpuRxLease,
+                            core::convert::Infallible,
+                        >,
+                    >(lease.arm())
+                })
+            } else {
+                self.ring.publish_deferred(&[segment], lease, |lease| {
+                    Ok::<
+                        _,
+                        crate::core::QueueCommandActivationError<
+                            CpuRxLease,
+                            core::convert::Infallible,
+                        >,
+                    >(lease.arm())
+                })
+            };
+            publish
         };
         result.map_err(|failure| NetRxPostError {
             lease: failure.owner,
@@ -163,17 +211,18 @@ impl NetRxQueue {
             .get(..NET_HEADER_BYTES)
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or(NetRxPollError::Frame(AbiError::IoError))?;
-        let layout = self
+        let (layout, flags, gso) = self
             .configuration
-            .receive_layout(header, written_bytes, capacity)
+            .receive_metadata(header, written_bytes, capacity)
             .map_err(NetRxPollError::Frame)?;
         Ok(Some(NetRxFrame {
             lease: completed,
             meta: kernel_api::abi::driver::AbiNetRxMeta::new(
                 self.identity().index() / 2,
                 layout,
-                0,
-            ),
+                flags,
+            )
+            .with_gso(gso),
         }))
     }
 
@@ -181,6 +230,10 @@ impl NetRxQueue {
     /// Preserves shared RAM failure for the caller's polling recovery path.
     pub fn set_interrupts_enabled(&mut self, enabled: bool) -> Result<(), DmaLeaseError> {
         self.ring.set_interrupts_enabled(enabled)
+    }
+
+    pub fn notify_pending(&mut self) {
+        self.ring.notify_pending();
     }
 
     /// # Errors
@@ -452,11 +505,27 @@ impl NetTxQueue {
             return Err(AbiError::NotSupported);
         }
         let lease = input.lease_id().ok_or(AbiError::InvalidParam)?;
+        let checksum_requested = meta.checksum_start != 0 || meta.checksum_offset != 0;
+        if checksum_requested != (meta.checksum_start != 0 && meta.checksum_offset != 0)
+            || (checksum_requested && !self.configuration.has_tx_checksum())
+            || meta.gso_type != VIRTIO_NET_HDR_GSO_NONE
+        {
+            return Err(AbiError::NotSupported);
+        }
         // SAFETY: the host retains every initialized immutable descriptor for
         // this call; only its scalar device address and byte count are copied.
         let segments = unsafe { input.segments() }.ok_or(AbiError::InvalidParam)?;
-        self.configuration
+        let frame_bytes = self
+            .configuration
             .admit_transmit(segments, usize::from(self.maximum_segments()))?;
+        if checksum_requested
+            && (usize::from(meta.checksum_start)
+                .checked_add(usize::from(meta.checksum_offset))
+                .and_then(|end| end.checked_add(2))
+                .is_none_or(|end| end > frame_bytes.get()))
+        {
+            return Err(AbiError::InvalidParam);
+        }
         let slot = self.occupied[..self.queue.layout.slot_count()]
             .iter()
             .position(|used| !used)
@@ -471,8 +540,28 @@ impl NetTxQueue {
             .protocol
             .window(offset, NET_HEADER_BYTES)
             .map_err(|_| AbiError::IoError)?;
-        header.write_u64(0, 0).map_err(|_| AbiError::IoError)?;
-        header.write_u32(8, 0).map_err(|_| AbiError::IoError)?;
+        header
+            .write_u8(
+                0,
+                if checksum_requested {
+                    VIRTIO_NET_HDR_F_NEEDS_CSUM
+                } else {
+                    0
+                },
+            )
+            .map_err(|_| AbiError::IoError)?;
+        header
+            .write_u8(1, VIRTIO_NET_HDR_GSO_NONE)
+            .map_err(|_| AbiError::IoError)?;
+        header.write_u16(2, 0).map_err(|_| AbiError::IoError)?;
+        header.write_u16(4, 0).map_err(|_| AbiError::IoError)?;
+        header
+            .write_u16(6, meta.checksum_start)
+            .map_err(|_| AbiError::IoError)?;
+        header
+            .write_u16(8, meta.checksum_offset)
+            .map_err(|_| AbiError::IoError)?;
+        header.write_u16(10, 0).map_err(|_| AbiError::IoError)?;
         let address = self
             .queue
             .address

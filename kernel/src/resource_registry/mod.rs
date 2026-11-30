@@ -883,7 +883,7 @@ extern "C" fn runtime_submit_rx_buffer(
     else {
         return AbiErrorCode::InvalidParam as i32;
     };
-    let rx_meta = NetRxMeta::new(meta.queue_index(), rx_layout, meta.flags());
+    let rx_meta = NetRxMeta::new(meta.queue_index(), rx_layout, meta.flags()).with_gso(meta.gso());
     // SAFETY: the driver transfers this exact generation after observing its
     // hardware completion. Claiming the lease excludes duplicate publication;
     // the driver ABI requires DMA writes to have ceased before this callback.
@@ -1138,6 +1138,11 @@ unsafe impl NetDevicePort for NetdevPortAdapter {
             flags: meta.flags,
             vlan_tag: meta.vlan_tag.unwrap_or(0),
             reserved1: 0,
+            checksum_start: meta.checksum_start.unwrap_or(0),
+            checksum_offset: meta.checksum_offset.unwrap_or(0),
+            gso_type: meta.gso.map_or(0, |gso| gso.kind() as u8),
+            reserved2: 0,
+            gso_size: meta.gso.map_or(0, |gso| gso.size().get()),
         };
         // SAFETY: the callback admission/code guard retains the registered
         // opaque instance and every synchronous input/output borrow.

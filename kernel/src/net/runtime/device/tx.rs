@@ -103,7 +103,7 @@ impl TxBody {
         }
     }
 
-    fn push_dma_regions(self, regions: &mut Vec<PacketDmaRegion>) {
+    fn push_dma_regions(self, regions: &mut ArrayVec<PacketDmaRegion, TX_FRAME_MAX_SEGMENTS>) {
         match self {
             Self::Owned(payload) => regions.extend(payload.into_dma_regions()),
             Self::Retained(retained) => regions.extend(retained.into_dma_regions()),
@@ -211,6 +211,60 @@ impl TxFrame {
         (self.header, self.body)
     }
 
+    /// Prepare a single-buffer IPv4/IPv6 TCP or UDP frame for device checksum
+    /// offload. Frames with a generated header or retained body stay on the
+    /// software checksum path because their bytes are not safely mutable here.
+    pub(crate) fn prepare_checksum_offload(&mut self) -> Option<NetTxMeta> {
+        if self.header.is_some() {
+            return None;
+        }
+        let TxBody::Owned(payload) = &mut self.body else {
+            return None;
+        };
+        let [segment] = payload.segments() else {
+            return None;
+        };
+        let bytes = segment.data();
+        let (l4_offset, checksum_offset) =
+            if bytes.len() >= 34 && u16::from_be_bytes([bytes[12], bytes[13]]) == 0x0800 {
+                let ihl = usize::from(bytes[14] & 0x0f) * 4;
+                if ihl < 20 || 14 + ihl + 8 > bytes.len() {
+                    return None;
+                }
+                let protocol = bytes[23];
+                let checksum_offset = match protocol {
+                    6 => 16,
+                    17 => 6,
+                    _ => return None,
+                };
+                (14 + ihl, checksum_offset)
+            } else if bytes.len() >= 62 && u16::from_be_bytes([bytes[12], bytes[13]]) == 0x86dd {
+                let checksum_offset = match bytes[20] {
+                    6 => 16,
+                    17 => 6,
+                    _ => return None,
+                };
+                (54, checksum_offset)
+            } else {
+                return None;
+            };
+        if l4_offset
+            .checked_add(checksum_offset)
+            .and_then(|offset| offset.checked_add(2))
+            .is_none_or(|end| end > bytes.len())
+        {
+            return None;
+        }
+        let mut chunks = payload.chunks_mut();
+        let bytes = chunks.next()?;
+        bytes[l4_offset + checksum_offset..l4_offset + checksum_offset + 2].fill(0);
+        Some(NetTxMeta {
+            checksum_start: u16::try_from(l4_offset).ok(),
+            checksum_offset: u16::try_from(checksum_offset).ok(),
+            ..NetTxMeta::default()
+        })
+    }
+
     fn segment_count(&self) -> usize {
         usize::from(self.header.is_some()) + self.body.segment_count()
     }
@@ -263,7 +317,7 @@ impl TxFrame {
         Ok(self)
     }
 
-    fn push_dma_regions(self, regions: &mut Vec<PacketDmaRegion>) {
+    fn push_dma_regions(self, regions: &mut ArrayVec<PacketDmaRegion, TX_FRAME_MAX_SEGMENTS>) {
         if let Some(header) = self.header
             && let Ok(region) = header.into_dma_region()
         {
@@ -364,7 +418,7 @@ struct TxCompletion {
 
 struct SubmittingLease {
     id: TxLeaseId,
-    regions: Vec<PacketDmaRegion>,
+    regions: ArrayVec<PacketDmaRegion, TX_FRAME_MAX_SEGMENTS>,
 }
 
 pub(crate) enum TxSubmissionOutcome {
@@ -376,7 +430,7 @@ pub(crate) enum TxSubmissionOutcome {
 struct TxSlot {
     generation: u32,
     state: TxSlotState,
-    regions: Vec<PacketDmaRegion>,
+    regions: ArrayVec<PacketDmaRegion, TX_FRAME_MAX_SEGMENTS>,
     meta: NetTxMeta,
     completion: Option<TxReporter>,
 }
@@ -495,7 +549,7 @@ impl NetPortTx {
             slots.push(TxSlot {
                 generation: 0,
                 state: TxSlotState::Free,
-                regions: Vec::new(),
+                regions: ArrayVec::new(),
                 meta: NetTxMeta::default(),
                 completion: None,
             });
@@ -553,17 +607,6 @@ impl NetPortTx {
             return Err(TxAdmissionError::new(TxAdmissionCause::QueueFull, frame));
         };
         let slot = &mut slab.slots[index as usize];
-        if slot.regions.capacity() < self.max_segments
-            && slot
-                .regions
-                .try_reserve_exact(self.max_segments - slot.regions.len())
-                .is_err()
-        {
-            return Err(TxAdmissionError::new(
-                TxAdmissionCause::ResourceExhausted,
-                frame,
-            ));
-        }
         let mut frame = frame
             .fit_segments(self.max_segments)
             .map_err(|frame| TxAdmissionError::new(TxAdmissionCause::TooManySegments, frame))?;
