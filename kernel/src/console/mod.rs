@@ -338,14 +338,14 @@ impl TerminalBuffer {
         match mode {
             ClearMode::ToEnd => {
                 let start = self.cursor_y * self.cols + self.cursor_x;
-                for i in start..self.screen.len() {
-                    self.screen[i] = CharCell::default();
+                for cell in self.screen.iter_mut().skip(start) {
+                    *cell = CharCell::default();
                 }
             }
             ClearMode::ToBeginning => {
                 let end = self.cursor_y * self.cols + self.cursor_x;
-                for i in 0..=end {
-                    self.screen[i] = CharCell::default();
+                for cell in self.screen.iter_mut().take(end + 1) {
+                    *cell = CharCell::default();
                 }
             }
             ClearMode::All => {

@@ -502,7 +502,7 @@ async fn finalize_runtime_boot(context: KernelBootContext, coordinator: &AsyncBo
     }
 
     let apic_timer_runtime = crate::interrupts::transition_to_runtime_local_timers();
-    let online = crate::cpu::snapshot().online().clone();
+    let online = *crate::cpu::snapshot().online();
     if allow_interrupts && online.len() > 1 {
         let current_cpu = current_boot_cpu();
         for cpu_id in &online {
@@ -960,7 +960,7 @@ pub(crate) fn spawn_core_runtime_tasks() {
     let net_runtime = crate::net::runtime::default_runtime();
     crate::net::runtime::command_handler::init_network_event_handler();
 
-    let online = crate::cpu::snapshot().online().clone();
+    let online = *crate::cpu::snapshot().online();
     for cpu_id in &online {
         crate::services::start_network_commands(net_runtime, cpu_id).unwrap_or_else(|error| {
             panic!("network command consumer admission for CPU {cpu_id}: {error:?}")

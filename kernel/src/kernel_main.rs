@@ -848,7 +848,7 @@ fn schedule_runtime_tests_if_requested(context: &KernelBootContext) {
         ),
     }
 
-    let online = crate::cpu::snapshot().online().clone();
+    let online = *crate::cpu::snapshot().online();
     let Some(target_cpu) = online.member_at(online.len().saturating_sub(1)) else {
         panic!("runtime tests requested without an online CPU");
     };
