@@ -292,23 +292,12 @@ impl TaskTable {
         self.0.iter().flatten()
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&TaskId, &TaskEntry)> {
-        self.values().map(|entry| (&entry.record.id, entry))
-    }
-
     fn len(&self) -> usize {
         self.values().count()
     }
 
     fn get(&self, id: &TaskId) -> Option<&TaskEntry> {
         self.values().find(|entry| entry.record.id == *id)
-    }
-
-    fn get_mut(&mut self, id: &TaskId) -> Option<&mut TaskEntry> {
-        self.0
-            .iter_mut()
-            .flatten()
-            .find(|entry| entry.record.id == *id)
     }
 
     fn at_slot(&self, slot: usize) -> Option<&TaskEntry> {
@@ -333,8 +322,7 @@ impl TaskTable {
         self.0[slot] = Some(entry);
     }
 
-    fn remove(&mut self, id: &TaskId) -> Option<TaskEntry> {
-        let slot = self.get(id)?.record.stack.slot();
+    fn remove_at_slot(&mut self, slot: usize) -> Option<TaskEntry> {
         self.0[slot].take()
     }
 }
@@ -498,24 +486,31 @@ impl SchedulerState {
     /// Selection and publication hold the same state lock. Offline/placement
     /// admission must finish before publication; updating this derived index
     /// is then infallible and cannot report spawn failure after admission.
-    fn enqueue(&mut self, id: TaskId, cpu: CpuId) {
+    fn enqueue(&mut self, slot: usize, cpu: CpuId) {
         assert!(self.online.contains(cpu), "queue target is offline");
         let entry = self
             .tasks
-            .get(&id)
+            .at_slot(slot)
             .expect("queue index references unpublished task");
         assert!(matches!(entry.state,
             TaskRunState::Ready { cpu: owner } | TaskRunState::Interrupted { cpu: owner, .. }
             if owner == cpu));
-        let slot = entry.record.stack.slot();
         self.queues[cpu.as_usize()].insert(slot);
     }
 
-    fn account_fragment(&mut self, id: TaskId, cpu: CpuId, elapsed_ns: u64, weight: u64) -> bool {
-        let Some(entry) = self.tasks.get_mut(&id) else {
+    fn account_fragment(
+        &mut self,
+        record: &TaskRecord,
+        cpu: CpuId,
+        elapsed_ns: u64,
+        weight: u64,
+    ) -> bool {
+        let Some(entry) = self.tasks.at_slot_mut(record.stack.slot()) else {
             return false;
         };
-        if !matches!(entry.state, TaskRunState::Running { cpu: owner, .. } if owner == cpu) {
+        if entry.record.id != record.id
+            || !matches!(entry.state, TaskRunState::Running { cpu: owner, .. } if owner == cpu)
+        {
             return false;
         }
         let scaled = u128::from(elapsed_ns).saturating_mul(64) / u128::from(weight);
@@ -539,15 +534,34 @@ impl SchedulerState {
         true
     }
 
-    fn has_ready(&self, cpu: CpuId) -> bool {
-        self.tasks.values().any(|entry| match entry.state {
+    fn queued_tasks(&self, cpu: CpuId) -> impl Iterator<Item = (usize, &TaskEntry)> + '_ {
+        self.queues[cpu.as_usize()].slots().map(|slot| {
+            let entry = self
+                .tasks
+                .at_slot(slot)
+                .expect("run queue references an unpublished task slot");
+            (slot, entry)
+        })
+    }
+
+    fn can_run_on(entry: &TaskEntry, cpu: CpuId) -> bool {
+        match entry.state {
             TaskRunState::Interrupted { cpu: owner, .. } => owner == cpu,
-            TaskRunState::Ready { .. } => {
-                entry.record.options.placement.allowed_cpus().contains(cpu)
+            TaskRunState::Ready { cpu: owner } => {
+                (owner == cpu || entry.record.options.placement.allowed_cpus().contains(cpu))
                     && entry.record.can_begin_poll()
             }
-            _ => false,
-        })
+            _ => panic!("run queue contains a task outside Ready and Interrupted"),
+        }
+    }
+
+    fn has_ready(&self, cpu: CpuId) -> bool {
+        core::iter::once(cpu)
+            .chain(self.online.iter().filter(|&donor| donor != cpu))
+            .any(|donor| {
+                self.queued_tasks(donor)
+                    .any(|(_, entry)| Self::can_run_on(entry, cpu))
+            })
     }
 
     fn has_pending_wake(&self) -> bool {
@@ -558,8 +572,8 @@ impl SchedulerState {
 
     /// Returns the CPU to notify after publishing the ready state. A wake
     /// during poll is deferred to finish_poll so a future is never polled twice.
-    fn apply_wake(&mut self, id: TaskId) -> Option<CpuId> {
-        let entry = self.tasks.get_mut(&id)?;
+    fn apply_wake(&mut self, slot: usize) -> Option<CpuId> {
+        let entry = self.tasks.at_slot_mut(slot)?;
         match &mut entry.state {
             TaskRunState::Ready { .. } | TaskRunState::Finished => None,
             TaskRunState::Running { wake, .. } | TaskRunState::Interrupted { wake, .. } => {
@@ -578,12 +592,12 @@ impl SchedulerState {
                 let cpu = self
                     .select_target(placement, PlacementOrigin::PollBoundary(last_cpu))
                     .ok()?;
-                let entry = self.tasks.get_mut(&id)?;
+                let entry = self.tasks.at_slot_mut(slot)?;
                 // Sleeping grants no unlimited runtime credit. Preserve charged
                 // progress ahead of the floor and the stable task-order tie.
                 entry.virtual_runtime = entry.virtual_runtime.max(self.min_virtual_runtime);
                 entry.state = TaskRunState::Ready { cpu };
-                self.enqueue(id, cpu);
+                self.enqueue(slot, cpu);
                 Some(cpu)
             }
         }
@@ -592,15 +606,15 @@ impl SchedulerState {
     fn apply_pending_wakes(&mut self) -> CpuSet {
         let mut pending = [None; super::config::SCHEDULER_CONFIG.max_tasks];
         let mut count = 0;
-        for (&id, entry) in self.tasks.iter() {
+        for entry in self.tasks.values() {
             if entry.record.wake.take_pending() {
-                pending[count] = Some(id);
+                pending[count] = Some(entry.record.stack.slot());
                 count += 1;
             }
         }
         let mut notified = CpuSet::empty_possible();
-        for id in pending.into_iter().take(count).flatten() {
-            if let Some(cpu) = self.apply_wake(id) {
+        for slot in pending.into_iter().take(count).flatten() {
+            if let Some(cpu) = self.apply_wake(slot) {
                 notified
                     .insert(cpu)
                     .unwrap_or_else(|_| panic!("wake target exceeds CPU capacity"));
@@ -610,13 +624,9 @@ impl SchedulerState {
     }
 
     fn take_ready(&mut self, cpu: CpuId) -> Option<ScheduledTask> {
-        let (slot, _) = self.queues[cpu.as_usize()]
-            .slots()
-            .filter_map(|slot| self.tasks.at_slot(slot).map(|entry| (slot, entry)))
-            .filter(|(_, entry)| {
-                matches!(entry.state, TaskRunState::Interrupted { .. })
-                    || entry.record.can_begin_poll()
-            })
+        let (slot, _) = self
+            .queued_tasks(cpu)
+            .filter(|(_, entry)| Self::can_run_on(entry, cpu))
             .min_by_key(|(_, entry)| (entry.virtual_runtime, entry.record.id))?;
         self.queues[cpu.as_usize()].remove(slot);
         self.dispatch(slot, cpu)
@@ -655,38 +665,36 @@ impl SchedulerState {
             return Some(record);
         }
         let node = cpu_node(cpu);
-        let (slot, donor) = self
-            .tasks
+        let (slot, donor, _, _) = self
+            .online
             .iter()
-            .filter_map(|(&id, entry)| {
-                let TaskRunState::Ready { cpu: donor } = entry.state else {
-                    return None;
-                };
-                if donor == cpu || !entry.record.options.placement.allowed_cpus().contains(cpu) {
-                    return None;
-                }
-                if !entry.record.can_begin_poll() {
-                    return None;
-                }
-                let remote_node = cpu_node(donor);
-                let locality_rank = u8::from(node.is_none() || remote_node != node);
-                Some((
-                    (locality_rank, entry.virtual_runtime, id),
-                    (entry.record.stack.slot(), donor),
-                ))
+            .filter(|&donor| donor != cpu)
+            .filter_map(|donor| {
+                let (slot, entry) = self
+                    .queued_tasks(donor)
+                    .filter(|(_, entry)| Self::can_run_on(entry, cpu))
+                    .min_by_key(|(_, entry)| (entry.virtual_runtime, entry.record.id))?;
+                let locality_rank = u8::from(node.is_none() || cpu_node(donor) != node);
+                Some((slot, donor, locality_rank, entry))
             })
-            .min_by_key(|(key, _)| *key)
-            .map(|(_, pair)| pair)?;
-        assert!(self.queues[donor.as_usize()].contains(slot));
+            .min_by_key(|(_, _, rank, entry)| (*rank, entry.virtual_runtime, entry.record.id))?;
         self.queues[donor.as_usize()].remove(slot);
         self.dispatch(slot, cpu)
     }
 
-    fn suspend_poll(&mut self, id: TaskId, cpu: CpuId, execution: ExecutionContext, fuel: u64) {
+    fn suspend_poll(
+        &mut self,
+        record: &TaskRecord,
+        cpu: CpuId,
+        execution: ExecutionContext,
+        fuel: u64,
+    ) {
+        let slot = record.stack.slot();
         let entry = self
             .tasks
-            .get_mut(&id)
+            .at_slot_mut(slot)
             .expect("suspended task was unpublished");
+        assert_eq!(entry.record.id, record.id);
         let TaskRunState::Running { cpu: owner, wake } = entry.state else {
             panic!("timer suspended a task without running authority");
         };
@@ -696,7 +704,7 @@ impl SchedulerState {
             wake,
             continuation: PollContinuation { execution, fuel },
         };
-        self.enqueue(id, cpu);
+        self.enqueue(slot, cpu);
     }
 
     /// Quota waiting has no run-queue entry. Expired periods are reconsidered
@@ -790,43 +798,45 @@ impl SchedulerState {
         }
     }
 
-    fn finish_poll(&mut self, id: TaskId, cpu: CpuId, poll: Poll<()>) -> Option<PollFinalization> {
-        let (running_cpu, mut wake) = match &self.tasks.get(&id)?.state {
-            TaskRunState::Running { cpu, wake } => (*cpu, *wake),
+    fn finish_poll(
+        &mut self,
+        record: &TaskRecord,
+        cpu: CpuId,
+        poll: Poll<()>,
+    ) -> Option<PollFinalization> {
+        let slot = record.stack.slot();
+        let entry = self.tasks.at_slot_mut(slot)?;
+        let mut wake = match entry.state {
+            TaskRunState::Running { cpu: owner, wake }
+                if owner == cpu && entry.record.id == record.id =>
+            {
+                wake
+            }
             _ => return None,
         };
-        if running_cpu != cpu {
-            return None;
-        }
-        if self.tasks.get(&id)?.record.wake.take_pending() {
+        if entry.record.wake.take_pending() {
             wake = PollWakeState::Woken;
         }
 
         match poll {
             Poll::Ready(()) => {
-                let entry = self.tasks.get_mut(&id)?;
                 entry.state = TaskRunState::Finished;
                 self.tasks
-                    .remove(&id)
+                    .remove_at_slot(slot)
                     .map(|entry| PollFinalization::Completed(entry.record.domain))
             }
             Poll::Pending => {
                 if wake == PollWakeState::Woken {
-                    let placement = self.tasks.get(&id)?.record.options.placement;
+                    let placement = entry.record.options.placement;
                     if let Ok(target) =
                         self.select_target(placement, PlacementOrigin::PollBoundary(cpu))
                     {
-                        if let Some(entry) = self.tasks.get_mut(&id) {
-                            entry.state = TaskRunState::Ready { cpu: target };
-                        }
-                        self.enqueue(id, target);
+                        self.tasks.at_slot_mut(slot)?.state = TaskRunState::Ready { cpu: target };
+                        self.enqueue(slot, target);
                         return Some(PollFinalization::Requeued(target));
-                    } else if let Some(entry) = self.tasks.get_mut(&id) {
-                        entry.state = TaskRunState::EventWaiting { last_cpu: cpu };
                     }
-                } else if let Some(entry) = self.tasks.get_mut(&id) {
-                    entry.state = TaskRunState::EventWaiting { last_cpu: cpu };
                 }
+                self.tasks.at_slot_mut(slot)?.state = TaskRunState::EventWaiting { last_cpu: cpu };
                 None
             }
         }
@@ -873,17 +883,8 @@ impl SchedulerState {
         self.online.remove(cpu);
         let queued = self.queues[cpu.as_usize()];
         self.queues[cpu.as_usize()] = RunQueue::new();
-        let mut moved = [None; super::config::SCHEDULER_CONFIG.max_tasks];
-        for (index, entry) in self
-            .tasks
-            .values()
-            .filter(|entry| queued.contains(entry.record.stack.slot()))
-            .enumerate()
-        {
-            moved[index] = Some(entry.record.id);
-        }
-        for id in moved.into_iter().flatten() {
-            let placement = match self.tasks.get(&id) {
+        for slot in queued.slots() {
+            let placement = match self.tasks.at_slot(slot) {
                 Some(entry) => entry.record.options.placement,
                 None => continue,
             };
@@ -891,10 +892,10 @@ impl SchedulerState {
             else {
                 continue;
             };
-            if let Some(entry) = self.tasks.get_mut(&id) {
+            if let Some(entry) = self.tasks.at_slot_mut(slot) {
                 entry.state = TaskRunState::Ready { cpu: target };
             }
-            self.enqueue(id, target);
+            self.enqueue(slot, target);
         }
         Ok(())
     }
@@ -1029,16 +1030,16 @@ impl TaskRuntime {
         self.runtime_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
         let finalization = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            assert!(state.account_fragment(record.id, cpu, elapsed_ns, weight));
+            assert!(state.account_fragment(record, cpu, elapsed_ns, weight));
             match outcome {
                 0 => {
                     self.poll_count.fetch_add(1, Ordering::Relaxed);
-                    state.finish_poll(record.id, cpu, Poll::Ready(()))
+                    state.finish_poll(record, cpu, Poll::Ready(()))
                 }
                 1 => {
                     self.forced_switches.fetch_add(1, Ordering::Relaxed);
                     state.suspend_poll(
-                        record.id,
+                        record,
                         cpu,
                         suspended_execution.expect("interrupted poll lost execution context"),
                         remaining_fuel,
@@ -1047,7 +1048,7 @@ impl TaskRuntime {
                 }
                 2 => {
                     self.poll_count.fetch_add(1, Ordering::Relaxed);
-                    state.finish_poll(record.id, cpu, Poll::Pending)
+                    state.finish_poll(record, cpu, Poll::Pending)
                 }
                 _ => panic!("task stack returned an unknown outcome"),
             }
@@ -1079,7 +1080,8 @@ impl TaskRuntime {
         let stack = TaskStack::allocate()?;
         let identity = AssignedTaskId::reserve(&self.last_task_identity)?;
         let id = identity.observed();
-        let wake = WakeLease::activate(stack.slot(), identity);
+        let slot = stack.slot();
+        let wake = WakeLease::activate(slot, identity);
         let record = Arc::try_new(TaskRecord {
             id,
             domain,
@@ -1111,7 +1113,7 @@ impl TaskRuntime {
                     runtime_ns: 0,
                 },
             );
-            state.enqueue(id, target);
+            state.enqueue(slot, target);
             target
         };
         notify_target(target);
