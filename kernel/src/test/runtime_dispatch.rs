@@ -325,6 +325,13 @@ static CASES: &[RuntimeTestCase] = &[
     },
     #[cfg(feature = "qemu-test-export")]
     RuntimeTestCase {
+        id: "scheduler.direct_call_performance",
+        body: RuntimeTestBody::Performance(super::performance::Case::DirectCall),
+        tier: RuntimeTier::NightlyRequired,
+        group: RuntimeGroup::Scheduler,
+    },
+    #[cfg(feature = "qemu-test-export")]
+    RuntimeTestCase {
         id: "scheduler.performance",
         body: RuntimeTestBody::Performance(super::performance::Case::Scheduler),
         tier: RuntimeTier::NightlyRequired,

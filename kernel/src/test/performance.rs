@@ -25,6 +25,7 @@ const PEER_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Clone, Copy)]
 pub(super) enum Case {
+    DirectCall,
     Scheduler,
     Memory,
     Ipc,
@@ -34,6 +35,7 @@ pub(super) enum Case {
 
 pub(super) async fn run(case: Case) -> RuntimeTestResult {
     let result = match case {
+        Case::DirectCall => direct_call(),
         Case::Scheduler => scheduler().await,
         Case::Memory => memory().await,
         Case::Ipc => ipc(),
@@ -44,6 +46,14 @@ pub(super) async fn run(case: Case) -> RuntimeTestResult {
         Ok(()) => RuntimeTestResult::pass(),
         Err(reason) => RuntimeTestResult::fail(reason),
     }
+}
+
+fn direct_call() -> Result<(), &'static str> {
+    let service = kernel_api::service::kernel::instance();
+    measure("direct_call_current_tick", WARMUP, SAMPLES, 0, || {
+        black_box(service.current_tick());
+        Ok(())
+    })
 }
 
 struct Samples {

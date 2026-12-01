@@ -14,6 +14,7 @@ SCHEDULER = (("scheduler", "scheduler.performance", 1), ("scheduler", "scheduler
 ALL_CASES = (
     ("boot-smoke", "boot.smoke_cmdline_dispatch", 1),
     *SCHEDULER,
+    ("scheduler", "scheduler.direct_call_performance", 1),
     ("mm", "mm.performance", 4),
     ("scheduler", "scheduler.ipc_performance", 1),
     ("storage", "storage.performance", 4),
