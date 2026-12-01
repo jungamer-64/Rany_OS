@@ -14,13 +14,14 @@ SCHEDULER = (("scheduler", "scheduler.performance", 1), ("scheduler", "scheduler
 ALL_CASES = (
     ("boot-smoke", "boot.smoke_cmdline_dispatch", 1),
     *SCHEDULER,
-    ("scheduler", "scheduler.direct_call_performance", 1),
     ("mm", "mm.performance", 4),
     ("scheduler", "scheduler.ipc_performance", 1),
     ("storage", "storage.performance", 4),
     ("network", "network.zero_copy_benchmark", 4),
     ("iommu", "iommu.performance", 1),
 )
+ADDITIONAL_CASES = (("scheduler", "scheduler.direct_call_performance", 1),)
+CASE_CHOICES = ALL_CASES + ADDITIONAL_CASES
 
 
 def read_metrics(output, serial):
@@ -111,7 +112,7 @@ def main():
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--suite", choices=("scheduler", "all"), default="all")
-    parser.add_argument("--case", action="append", choices=sorted({case for _, case, _ in ALL_CASES}))
+    parser.add_argument("--case", action="append", choices=sorted({case for _, case, _ in CASE_CHOICES}))
     parser.add_argument("--pairs", type=int, default=5)
     parser.add_argument("--noise-pairs", type=int, default=2)
     args = parser.parse_args()
@@ -121,8 +122,14 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     report = {}
-    cases = SCHEDULER if args.suite == "scheduler" else ALL_CASES
-    selected = [case for case in cases if not args.case or case[1] in args.case]
+    if args.case:
+        selected = [
+            case
+            for case in CASE_CHOICES
+            if case[1] in args.case and (args.suite == "all" or case[0] == "scheduler")
+        ]
+    else:
+        selected = list(SCHEDULER if args.suite == "scheduler" else ALL_CASES)
     if not selected:
         parser.error("--case did not select any case in the requested suite")
     for case in selected:
