@@ -233,6 +233,29 @@ pub(super) fn mapping_ranges(_: Option<&str>) -> RuntimeTestResult {
         {
             return Err("partial huge request removed neighbouring mappings");
         }
+        let prefix = pmm::alloc_frame().map_err(|_| "prefix backing failed")?;
+        let prefix_addr = VirtAddr::new(huge_address.as_u64() - 8192);
+        // SAFETY: the prefix lies in the reserved extent and its owner is
+        // retained through unmap; the next 4 KiB page remains absent.
+        unsafe { vm::global_map_page(prefix_addr, PhysAddr::new(prefix.as_u64()), flags) }
+            .map_err(|_| "prefix mapping failed")?;
+        // SAFETY: the fixture holds both RAM owners and no CPU or device uses
+        // the mapping. Only the prefix can be retired by this request.
+        let error = match unsafe { vm::global_unmap_range(prefix_addr, 3 * 4096) } {
+            Err(error) => error,
+            Ok(()) => return Err("partial huge unmap after a hole was accepted"),
+        };
+        if error.cause != MapError::AlignmentError
+            || error.modified_start != prefix_addr
+            || error.modified_size != 8192
+            || error.tlb_sync != TlbSyncState::Complete
+            || vm::global_translate(prefix_addr).is_some()
+            || vm::global_translate(huge_address) != Some(PhysAddr::new(huge.as_u64()))
+        {
+            return Err("unmap lost its synchronized prefix or changed the huge leaf");
+        }
+        prefix.release();
+
         // SAFETY: this whole owned leaf has no payload/DMA borrower and both
         // the original and updated permissions retain its RAM cache type.
         unsafe {

@@ -193,6 +193,20 @@ pub struct RangeUpdateError {
 }
 
 impl RangeUpdateError {
+    fn at_cursor(cause: MapError, start: VirtAddr, cursor: VirtAddr) -> Self {
+        let modified_size = cursor.as_u64() - start.as_u64();
+        Self {
+            cause,
+            modified_start: start,
+            modified_size,
+            tlb_sync: if modified_size == 0 {
+                TlbSyncState::Complete
+            } else {
+                TlbSyncState::Pending
+            },
+        }
+    }
+
     fn unchanged(cause: MapError, start: VirtAddr) -> Self {
         Self {
             cause,
@@ -249,6 +263,48 @@ pub struct UnmappedPage {
     pub physical: PhysAddr,
     pub virtual_start: VirtAddr,
     pub size: PageSize,
+}
+
+struct MappedLeaf<'a> {
+    entry: &'a mut PageTableEntry,
+    size: PageSize,
+}
+
+impl MappedLeaf<'_> {
+    fn physical_base(&self) -> PhysAddr {
+        PhysAddr::new(self.entry.phys_addr().as_u64() & !(self.size.as_bytes() - 1))
+    }
+
+    fn require_whole_leaf(&self, virt: VirtAddr, end: u64) -> Result<(), MapError> {
+        let size = self.size.as_bytes();
+        if !virt.as_u64().is_multiple_of(size) || size > end - virt.as_u64() {
+            return Err(MapError::AlignmentError);
+        }
+        Ok(())
+    }
+
+    fn unmap(self, virt: VirtAddr) -> UnmappedPage {
+        let physical = self.physical_base();
+        self.entry.clear();
+        UnmappedPage {
+            physical,
+            virtual_start: VirtAddr::new(virt.as_u64() & !(self.size.as_bytes() - 1)),
+            size: self.size,
+        }
+    }
+
+    fn update_flags(self, flags: PageFlags) {
+        let flags = flags.set(PageFlags::PRESENT);
+        match self.size {
+            PageSize::Size4KiB => self.entry.set_flags(flags),
+            PageSize::Size2MiB | PageSize::Size1GiB => {
+                *self.entry = PageTableEntry::huge(
+                    self.physical_base(),
+                    PageTableManager::adjust_pat_for_huge(flags),
+                );
+            }
+        }
+    }
 }
 
 /// x86 paging intersects writable/user permissions at every level and inherits
@@ -457,6 +513,42 @@ impl PageTableManager {
         Ok(())
     }
 
+    /// The NUMA fault path also needs non-present 4 KiB entries carrying a
+    /// hint. Other mutations acquire a present leaf through `mapped_leaf_mut`.
+    fn leaf_slot_mut(&mut self, virt: VirtAddr) -> Option<(&mut PageTableEntry, PageSize)> {
+        let [pml4_index, pdpt_index, pd_index, pt_index] = virt.page_table_indices();
+        let pml4e = *self.get_table_mut(self.pml4_phys).entry(pml4_index);
+        if !pml4e.is_present() {
+            return None;
+        }
+
+        let pdpte = self.get_table_mut(pml4e.phys_addr()).entry_mut(pdpt_index);
+        if !pdpte.is_present() {
+            return None;
+        }
+        if pdpte.is_huge() {
+            return Some((pdpte, PageSize::Size1GiB));
+        }
+        let pd_phys = pdpte.phys_addr();
+
+        let pde = self.get_table_mut(pd_phys).entry_mut(pd_index);
+        if !pde.is_present() {
+            return None;
+        }
+        if pde.is_huge() {
+            return Some((pde, PageSize::Size2MiB));
+        }
+        let pt_phys = pde.phys_addr();
+
+        let entry = self.get_table_mut(pt_phys).entry_mut(pt_index);
+        Some((entry, PageSize::Size4KiB))
+    }
+
+    fn mapped_leaf_mut(&mut self, virt: VirtAddr) -> Option<MappedLeaf<'_>> {
+        let (entry, size) = self.leaf_slot_mut(virt)?;
+        entry.is_present().then_some(MappedLeaf { entry, size })
+    }
+
     /// ページをアンマップ
     ///
     /// 4KiB, 2MiB, 1GiBページを自動検出してアンマップする。
@@ -465,69 +557,8 @@ impl PageTableManager {
             return Err(MapError::AlignmentError);
         }
 
-        let indices = virt.page_table_indices();
-
-        // PML4
-        let pml4 = self.get_table_mut(self.pml4_phys);
-        let pml4e = pml4.entry(indices[0]);
-        if !pml4e.is_present() {
-            return Err(MapError::NotMapped);
-        }
-
-        // PDPT
-        let pdpt = self.get_table_mut(pml4e.phys_addr());
-        let pdpte = pdpt.entry_mut(indices[1]);
-        if !pdpte.is_present() {
-            return Err(MapError::NotMapped);
-        }
-        if pdpte.is_huge() {
-            // 1GiBページ
-            let phys =
-                PhysAddr::new(pdpte.phys_addr().as_u64() & !(PageSize::Size1GiB.as_bytes() - 1));
-            pdpte.clear();
-
-            return Ok(UnmappedPage {
-                physical: phys,
-                virtual_start: VirtAddr::new(virt.as_u64() & !(PageSize::Size1GiB.as_bytes() - 1)),
-                size: PageSize::Size1GiB,
-            });
-        }
-
-        // PD
-        let pd = self.get_table_mut(pdpte.phys_addr());
-        let pde = pd.entry_mut(indices[2]);
-        if !pde.is_present() {
-            return Err(MapError::NotMapped);
-        }
-        if pde.is_huge() {
-            // 2MiBページ
-            let phys =
-                PhysAddr::new(pde.phys_addr().as_u64() & !(PageSize::Size2MiB.as_bytes() - 1));
-            pde.clear();
-
-            return Ok(UnmappedPage {
-                physical: phys,
-                virtual_start: VirtAddr::new(virt.as_u64() & !(PageSize::Size2MiB.as_bytes() - 1)),
-                size: PageSize::Size2MiB,
-            });
-        }
-
-        // PT
-        let pt = self.get_table_mut(pde.phys_addr());
-        let pte = pt.entry_mut(indices[3]);
-        if !pte.is_present() {
-            return Err(MapError::NotMapped);
-        }
-
-        // 4KiBページ
-        let phys = pte.phys_addr();
-        pte.clear();
-
-        Ok(UnmappedPage {
-            physical: phys,
-            virtual_start: virt,
-            size: PageSize::Size4KiB,
-        })
+        let leaf = self.mapped_leaf_mut(virt).ok_or(MapError::NotMapped)?;
+        Ok(leaf.unmap(virt))
     }
 
     /// 仮想アドレスを物理アドレスに変換
@@ -546,53 +577,8 @@ impl PageTableManager {
             return Err(MapError::AlignmentError);
         }
 
-        let indices = virt.page_table_indices();
-
-        // テーブルをウォーク
-        let pml4 = self.get_table_mut(self.pml4_phys);
-        let pml4e = pml4.entry(indices[0]);
-        if !pml4e.is_present() {
-            return Err(MapError::NotMapped);
-        }
-
-        let pdpt = self.get_table_mut(pml4e.phys_addr());
-        let pdpte = pdpt.entry_mut(indices[1]);
-        if !pdpte.is_present() {
-            return Err(MapError::NotMapped);
-        }
-        if pdpte.is_huge() {
-            let phys =
-                PhysAddr::new(pdpte.phys_addr().as_u64() & !(PageSize::Size1GiB.as_bytes() - 1));
-            *pdpte = PageTableEntry::huge(
-                phys,
-                Self::adjust_pat_for_huge(flags).set(PageFlags::PRESENT),
-            );
-            return Ok(());
-        }
-
-        let pd = self.get_table_mut(pdpte.phys_addr());
-        let pde = pd.entry_mut(indices[2]);
-        if !pde.is_present() {
-            return Err(MapError::NotMapped);
-        }
-        if pde.is_huge() {
-            let phys =
-                PhysAddr::new(pde.phys_addr().as_u64() & !(PageSize::Size2MiB.as_bytes() - 1));
-            *pde = PageTableEntry::huge(
-                phys,
-                Self::adjust_pat_for_huge(flags).set(PageFlags::PRESENT),
-            );
-            return Ok(());
-        }
-
-        let pt = self.get_table_mut(pde.phys_addr());
-        let pte = pt.entry_mut(indices[3]);
-        if !pte.is_present() {
-            return Err(MapError::NotMapped);
-        }
-
-        pte.set_flags(flags.set(PageFlags::PRESENT));
-
+        let leaf = self.mapped_leaf_mut(virt).ok_or(MapError::NotMapped)?;
+        leaf.update_flags(flags);
         Ok(())
     }
 
@@ -673,37 +659,13 @@ impl PageTableManager {
         // LOOP_PROOF: mode=condition; reason=Cursor advances by the actual leaf size or one absent 4KiB page.;
         while cursor < end {
             let virt = VirtAddr::new(cursor);
-            let walker = PageTableWalker::new(self.pml4_phys, &self.mapper);
-            let Some((_, page_size)) = walker.walk_mapping(virt) else {
-                cursor += 4096;
+            let Some(leaf) = self.mapped_leaf_mut(virt) else {
+                cursor += PageSize::Size4KiB.as_bytes();
                 continue;
             };
-            let step = page_size.as_bytes();
-            if !cursor.is_multiple_of(step) || step > end - cursor {
-                return Err(RangeUpdateError {
-                    cause: MapError::AlignmentError,
-                    modified_start: start,
-                    modified_size: cursor - start.as_u64(),
-                    tlb_sync: if cursor == start.as_u64() {
-                        TlbSyncState::Complete
-                    } else {
-                        TlbSyncState::Pending
-                    },
-                });
-            }
-            if let Err(cause) = unsafe { self.unmap_page(virt) } {
-                return Err(RangeUpdateError {
-                    cause,
-                    modified_start: start,
-                    modified_size: cursor - start.as_u64(),
-                    tlb_sync: if cursor == start.as_u64() {
-                        TlbSyncState::Complete
-                    } else {
-                        TlbSyncState::Pending
-                    },
-                });
-            }
-            cursor += step;
+            leaf.require_whole_leaf(virt, end)
+                .map_err(|cause| RangeUpdateError::at_cursor(cause, start, virt))?;
+            cursor += leaf.unmap(virt).size.as_bytes();
         }
         Ok(())
     }
@@ -722,34 +684,14 @@ impl PageTableManager {
         // LOOP_PROOF: mode=condition; reason=Each permission update advances by a validated whole leaf toward the finite end.;
         while cursor < end {
             let virt = VirtAddr::new(cursor);
-            let leaf = PageTableWalker::new(self.pml4_phys, &self.mapper).walk_mapping(virt);
-            let result = match leaf {
-                None => Err(MapError::NotMapped),
-                Some((_, page_size))
-                    if !cursor.is_multiple_of(page_size.as_bytes())
-                        || page_size.as_bytes() > end - cursor =>
-                {
-                    Err(MapError::AlignmentError)
-                }
-                Some((_, page_size)) => {
-                    unsafe { self.update_flags(virt, flags) }.map(|()| page_size.as_bytes())
-                }
-            };
-            match result {
-                Ok(step) => cursor += step,
-                Err(cause) => {
-                    return Err(RangeUpdateError {
-                        cause,
-                        modified_start: start,
-                        modified_size: cursor - start.as_u64(),
-                        tlb_sync: if cursor == start.as_u64() {
-                            TlbSyncState::Complete
-                        } else {
-                            TlbSyncState::Pending
-                        },
-                    });
-                }
-            }
+            let leaf = self
+                .mapped_leaf_mut(virt)
+                .ok_or_else(|| RangeUpdateError::at_cursor(MapError::NotMapped, start, virt))?;
+            leaf.require_whole_leaf(virt, end)
+                .map_err(|cause| RangeUpdateError::at_cursor(cause, start, virt))?;
+            let step = leaf.size.as_bytes();
+            leaf.update_flags(flags);
+            cursor += step;
         }
         Ok(())
     }
@@ -769,18 +711,14 @@ impl PageTableManager {
         if source.page_count() != 1 || destination.page_count() != 1 {
             return Err(MapError::InvalidAddress);
         }
-        let walker = PageTableWalker::new(self.pml4_phys, &self.mapper);
-        let (entry, size) = walker.walk_mapping(virt).ok_or(MapError::NotMapped)?;
-        if size != PageSize::Size4KiB {
+        let leaf = self.mapped_leaf_mut(virt).ok_or(MapError::NotMapped)?;
+        if leaf.size != PageSize::Size4KiB {
             return Err(MapError::ParentEntryHugePage);
         }
-        if entry.phys_addr().as_u64() != source.as_u64() {
+        if leaf.physical_base().as_u64() != source.as_u64() {
             return Err(MapError::MappingChanged);
         }
-        // SAFETY: the exclusive manager borrow excludes concurrent mutation;
-        // the present 4KiB leaf was validated without releasing that authority.
-        let target = unsafe { walker.walk_mut(virt) }.ok_or(MapError::NotMapped)?;
-        *target = PageTableEntry::new(PhysAddr::new(destination.as_u64()), entry.flags());
+        *leaf.entry = PageTableEntry::new(PhysAddr::new(destination.as_u64()), leaf.entry.flags());
         Ok(())
     }
 
@@ -1329,7 +1267,7 @@ pub(crate) fn try_restore_fault_page(
     virt: VirtAddr,
 ) -> Result<Option<crate::mm::types::FrameIndex>, FaultPageError> {
     use crate::sync::poison_lock::TryLockError;
-    let guard = (0..PAGE_FAULT_LOCK_ATTEMPTS)
+    let mut guard = (0..PAGE_FAULT_LOCK_ATTEMPTS)
         .find_map(|_| match PAGE_TABLE_MANAGER.try_lock() {
             Err(TryLockError::WouldBlock) => {
                 core::hint::spin_loop();
@@ -1339,10 +1277,11 @@ pub(crate) fn try_restore_fault_page(
         })
         .ok_or(FaultPageError::Busy)?
         .map_err(|_| FaultPageError::Unavailable)?;
-    let manager = guard.as_ref().ok_or(FaultPageError::Unavailable)?;
-    let walker = PageTableWalker::new(get_cr3(), &manager.mapper);
-    // SAFETY: the guard retains exclusive software mutation authority.
-    let entry = unsafe { walker.walk_mut(virt) }.ok_or(FaultPageError::Unmapped)?;
+    let manager = guard.as_mut().ok_or(FaultPageError::Unavailable)?;
+    manager.set_pml4_phys(get_cr3());
+    let (entry, _) = manager
+        .leaf_slot_mut(virt)
+        .ok_or(FaultPageError::Unmapped)?;
     let flags = entry.flags();
     if flags.contains(PageFlags::PRESENT) {
         return Ok(None);
@@ -1365,10 +1304,10 @@ where
     // 他の CPU が同じロックを待機して割り込み禁止状態でスピンしている場合に
     // デッドロックが発生する可能性がある。ロック解除後にシュートダウンを行うように変更。
     let (res, changed) = match PAGE_TABLE_MANAGER.lock() {
-        Ok(guard) => {
-            if let Some(manager) = guard.as_ref() {
-                let walker = PageTableWalker::new(get_cr3(), &manager.mapper);
-                let r = unsafe { walker.walk_mut(virt).map(|pte| f(pte)) };
+        Ok(mut guard) => {
+            if let Some(manager) = guard.as_mut() {
+                manager.set_pml4_phys(get_cr3());
+                let r = manager.leaf_slot_mut(virt).map(|(entry, _)| f(entry));
                 let changed = r.is_some();
                 (r, changed)
             } else {

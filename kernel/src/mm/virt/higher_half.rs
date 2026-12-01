@@ -647,12 +647,6 @@ impl PhysicalMemoryMapper {
     pub fn phys_as_ptr<T>(&self, phys: PhysAddr) -> *const T {
         self.phys_to_virt(phys).as_ptr()
     }
-
-    /// 物理アドレスを可変ポインタとして取得
-    #[inline]
-    pub fn phys_as_mut_ptr<T>(&self, phys: PhysAddr) -> *mut T {
-        self.phys_to_virt(phys).as_mut_ptr()
-    }
 }
 
 // ============================================================================
@@ -789,46 +783,5 @@ impl<'a> PageTableWalker<'a> {
         let pt: &PageTable = unsafe { &*self.mapper.phys_as_ptr(pde.phys_addr()) };
         let entry = *pt.entry(indices[3]);
         entry.is_present().then_some((entry, PageSize::Size4KiB))
-    }
-
-    /// Borrow the mapped leaf entry at its actual page size.
-    ///
-    /// # Safety
-    /// The caller holds exclusive mutation authority over this hierarchy for
-    /// the entire returned borrow. All traversed tables remain allocated and
-    /// mapped, and no concurrent walker or hardware update aliases this entry.
-    pub unsafe fn walk_mut(&self, virt: VirtAddr) -> Option<&mut PageTableEntry> {
-        let indices = virt.page_table_indices();
-
-        // PML4
-        let pml4: &mut PageTable = unsafe { &mut *self.mapper.phys_as_mut_ptr(self.pml4_phys) };
-        let pml4e = pml4.entry_mut(indices[0]);
-        if !pml4e.is_present() {
-            return None;
-        }
-
-        // PDPT
-        let pdpt: &mut PageTable = unsafe { &mut *self.mapper.phys_as_mut_ptr(pml4e.phys_addr()) };
-        let pdpte = pdpt.entry_mut(indices[1]);
-        if !pdpte.is_present() {
-            return None;
-        }
-        if pdpte.is_huge() {
-            return Some(pdpte);
-        }
-
-        // PD
-        let pd: &mut PageTable = unsafe { &mut *self.mapper.phys_as_mut_ptr(pdpte.phys_addr()) };
-        let pde = pd.entry_mut(indices[2]);
-        if !pde.is_present() {
-            return None;
-        }
-        if pde.is_huge() {
-            return Some(pde);
-        }
-
-        // PT
-        let pt: &mut PageTable = unsafe { &mut *self.mapper.phys_as_mut_ptr(pde.phys_addr()) };
-        return Some(pt.entry_mut(indices[3]));
     }
 }

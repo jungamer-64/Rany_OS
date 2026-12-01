@@ -269,6 +269,7 @@ async fn memory() -> Result<(), &'static str> {
     // On failure the physical owner is never returned: a translation may remain.
     result?;
     owner.release();
+    local_page_table_updates()?;
     let cpu = CurrentCpu::acquire()
         .ok_or("memory benchmark needs a CPU")?
         .id();
@@ -282,6 +283,83 @@ async fn memory() -> Result<(), &'static str> {
         log::info!("[kernel-perf] workload=cross_cpu_frame_return status=requires_smp");
     }
     Ok(())
+}
+
+fn local_page_table_updates() -> Result<(), &'static str> {
+    const PAGES: usize = 64;
+    const PAGE_BYTES: u64 = vm::PageSize::Size4KiB.as_bytes();
+
+    let data = pmm::alloc_contiguous_frames(PAGES).map_err(|_| "private data allocation failed")?;
+    let tables = match pmm::alloc_contiguous_frames(4) {
+        Ok(tables) => tables,
+        Err(_) => {
+            data.release();
+            return Err("private table allocation failed");
+        }
+    };
+    let root = crate::mm::virt::mapping::phys_to_virt(tables.start_address())
+        .as_mut_ptr::<vm::PageTable>();
+    let parent_flags = vm::PageFlags::new(vm::PageFlags::PRESENT | vm::PageFlags::WRITABLE);
+    // SAFETY: this owner retains four aligned, contiguous tables. The tree
+    // stays private throughout measurement and is never installed in CR3.
+    unsafe {
+        root.write_bytes(0, 4);
+        for level in 0..3 {
+            let child = vm::PhysAddr::new(tables.as_u64() + (level as u64 + 1) * PAGE_BYTES);
+            *(*root.add(level)).entry_mut(0) = vm::PageTableEntry::new(child, parent_flags);
+        }
+    }
+    let result = (|| {
+        // SAFETY: all backing belongs to the two retained physical owners,
+        // and the tree has no hardware or concurrent software observer.
+        let mut manager = unsafe {
+            vm::PageTableManager::new(
+                vm::PhysAddr::new(tables.as_u64()),
+                crate::heap::physical_memory_offset(),
+            )
+        };
+        let address = vm::VirtAddr::new(PAGE_BYTES);
+        let physical = vm::PhysAddr::new(data.as_u64());
+        let bytes = data.size_bytes();
+        let writable = vm::PageFlags::kernel_data();
+        measure(
+            "map_unmap_64_pages_local",
+            WARMUP,
+            SAMPLES,
+            bytes as usize,
+            || {
+                // SAFETY: the linked tables already cover this range, and no
+                // translation escapes the private hierarchy during either call.
+                unsafe {
+                    manager
+                        .map_range(address, physical, bytes, writable)
+                        .map_err(|_| "private range map failed")?;
+                    manager
+                        .unmap_range(address, bytes)
+                        .map_err(|_| "private range unmap failed")
+                }
+            },
+        )?;
+        // SAFETY: the private root and its leaf backing remain retained.
+        unsafe { manager.map_range(address, physical, bytes, writable) }
+            .map_err(|_| "private permission fixture failed")?;
+        let read_only = writable.clear(vm::PageFlags::WRITABLE);
+        measure(
+            "update_flags_64_pages_local",
+            WARMUP,
+            SAMPLES,
+            bytes as usize,
+            || {
+                // SAFETY: all leaves are mapped and no observer uses this root.
+                unsafe { manager.update_flags_range(address, bytes, black_box(read_only)) }
+                    .map_err(|_| "private permission update failed")
+            },
+        )
+    })();
+    // No live address space can retain a translation from this private tree.
+    tables.release();
+    data.release();
+    result
 }
 
 async fn cross_cpu_return(peer_cpu: crate::cpu::CpuId) -> Result<(), &'static str> {
