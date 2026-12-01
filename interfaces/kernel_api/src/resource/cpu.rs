@@ -253,7 +253,9 @@ impl CpuSet {
     pub fn iter(&self) -> CpuSetIter<'_> {
         CpuSetIter {
             set: self,
-            next_index: 0,
+            word_index: 0,
+            word: self.words.first().copied().unwrap_or(0),
+            remaining: self.len(),
         }
     }
 
@@ -281,29 +283,42 @@ impl<'a> IntoIterator for &'a CpuSet {
 
 pub struct CpuSetIter<'a> {
     set: &'a CpuSet,
-    next_index: usize,
+    word_index: usize,
+    word: u64,
+    remaining: usize,
 }
 
 impl Iterator for CpuSetIter<'_> {
     type Item = CpuId;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // LOOP_PROOF: mode=condition; reason=Each examined CPU increments next_index toward the constructor-bounded set capacity of at most 256.;
-        while self.next_index < self.set.capacity() {
-            let index = self.next_index;
-            self.next_index += 1;
-            let id = CpuId::from_valid_index(index);
-            if self.set.contains(id) {
-                return Some(id);
+        // LOOP_PROOF: mode=condition; reason=Each iteration clears one set bit or advances to the next of the fixed CPU-set words.;
+        while self.word_index < WORD_COUNT {
+            if self.word == 0 {
+                self.word_index += 1;
+                self.word = self.set.words.get(self.word_index).copied().unwrap_or(0);
+                continue;
             }
+
+            let bit = self.word.trailing_zeros() as usize;
+            self.word &= self.word - 1;
+            let index = self.word_index * WORD_BITS + bit;
+            if index >= self.set.capacity() {
+                self.word = 0;
+                continue;
+            }
+            self.remaining -= 1;
+            return Some(CpuId::from_valid_index(index));
         }
         None
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(self.set.len()))
+        (self.remaining, Some(self.remaining))
     }
 }
+
+impl ExactSizeIterator for CpuSetIter<'_> {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuSetError {
@@ -343,5 +358,17 @@ mod tests {
             CpuSet::new(257),
             Err(CpuSetError::CapacityOutOfRange { capacity: 257 })
         );
+    }
+
+    #[test]
+    fn iterator_handles_members_in_the_final_partial_word() {
+        let mut set = CpuSet::new(65).unwrap();
+        set.insert(CpuId::try_from(64usize).unwrap()).unwrap();
+
+        let mut iter = set.iter();
+        assert_eq!(iter.len(), 1);
+        assert_eq!(iter.next().map(CpuId::as_u16), Some(64));
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.len(), 0);
     }
 }
