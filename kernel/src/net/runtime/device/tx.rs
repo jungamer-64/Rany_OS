@@ -635,6 +635,7 @@ impl NetPortTx {
         if queue >= slab.queued.len() {
             return pending;
         }
+        // LOOP_PROOF: mode=condition; reason=The fixed submission batch bounds the number of queued leases removed from the FIFO.;
         while pending.len() < TX_SUBMISSION_BATCH {
             let Some(index) = slab.queued[queue].pop_front() else {
                 break;
@@ -658,6 +659,7 @@ impl NetPortTx {
         }
         let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
         let mut leases = pending;
+        // LOOP_PROOF: mode=condition; reason=Each iteration consumes one lease from the fixed pending batch.;
         while let Some((lease, meta)) = leases.pop() {
             let index = slab
                 .slot_index(lease.id)
@@ -683,6 +685,7 @@ impl NetPortTx {
         let mut submitted = ArrayVec::<_, TX_SUBMISSION_BATCH>::new();
         let mut unsubmitted = ArrayVec::<_, TX_SUBMISSION_BATCH>::new();
         let mut pending = pending.into_iter();
+        // LOOP_PROOF: mode=condition; reason=The iterator owns at most one fixed submission batch and each iteration consumes one lease.;
         while let Some((lease, meta)) = pending.next() {
             let outcome = submit(lease.id, &lease.regions, meta);
             let stopping = matches!(outcome, TxSubmissionOutcome::PortStopping);
