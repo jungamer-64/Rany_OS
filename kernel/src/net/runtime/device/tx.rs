@@ -399,6 +399,9 @@ impl TxCompletionError {
 enum TxSlotState {
     Free,
     Queued,
+    /// The worker has removed the lease from the FIFO but has not offered it
+    /// to the driver yet. Completion is still rejected in this state.
+    Batching,
     /// The worker holds the regions. A completion before the batch publishes
     /// the driver's decision is recorded here.
     Submitting {
@@ -508,6 +511,7 @@ pub(crate) struct NetPortTx {
     slab: PoisonLock<TxSlab>,
     /// One per TX queue, woken when that queue gains a lease or the port closes.
     wakers: Vec<AtomicWaker>,
+    active_submissions: [AtomicU64; TX_SUBMISSION_BATCH],
     max_segments: usize,
     counters: TxLeaseCounters,
 }
@@ -560,6 +564,7 @@ impl NetPortTx {
                 closed: false,
             }),
             wakers,
+            active_submissions: [const { AtomicU64::new(0) }; TX_SUBMISSION_BATCH],
             max_segments: device_max_segments.clamp(1, TX_FRAME_MAX_SEGMENTS),
             counters: TxLeaseCounters::default(),
         })
@@ -571,6 +576,30 @@ impl NetPortTx {
 
     pub(crate) fn queue_count(&self) -> usize {
         self.wakers.len()
+    }
+
+    fn activate_submission(&self, lease: TxLeaseId) {
+        let raw = lease.get();
+        if self.active_submissions.iter().any(|slot| {
+            slot.compare_exchange(0, raw, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        }) {
+            return;
+        }
+        unreachable!("TX submission batch has a fixed active lease capacity");
+    }
+
+    fn active_submission(&self, lease: TxLeaseId) -> bool {
+        let raw = lease.get();
+        self.active_submissions
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == raw)
+    }
+
+    fn clear_active_submissions(&self) {
+        for slot in &self.active_submissions {
+            slot.store(0, Ordering::Release);
+        }
     }
 
     pub(crate) fn stats(&self) -> TxLeaseStats {
@@ -642,7 +671,7 @@ impl NetPortTx {
             };
             let id = slab.lease_id(index);
             let slot = &mut slab.slots[index as usize];
-            slot.state = TxSlotState::Submitting { completed: None };
+            slot.state = TxSlotState::Batching;
             let regions = core::mem::take(&mut slot.regions);
             pending.push((SubmittingLease { id, regions }, slot.meta));
         }
@@ -687,6 +716,7 @@ impl NetPortTx {
         let mut pending = pending.into_iter();
         // LOOP_PROOF: mode=condition; reason=The iterator owns at most one fixed submission batch and each iteration consumes one lease.;
         while let Some((lease, meta)) = pending.next() {
+            self.activate_submission(lease.id);
             let outcome = submit(lease.id, &lease.regions, meta);
             let stopping = matches!(outcome, TxSubmissionOutcome::PortStopping);
             submitted.push((lease, outcome));
@@ -705,6 +735,7 @@ impl NetPortTx {
                 self.publish_submission(&mut slab, lease, outcome);
             }
         }
+        self.clear_active_submissions();
         count
     }
 
@@ -718,10 +749,12 @@ impl NetPortTx {
             .slot_index(lease.id)
             .expect("only the submitting worker can retire its lease");
         let slot = &mut slab.slots[index as usize];
-        let TxSlotState::Submitting { completed } = slot.state else {
-            unreachable!(
+        let completed = match slot.state {
+            TxSlotState::Batching => None,
+            TxSlotState::Submitting { completed } => completed,
+            _ => unreachable!(
                 "completion during submission records an outcome without retiring the lease"
-            );
+            ),
         };
         slot.regions = lease.regions;
         match outcome {
@@ -777,6 +810,16 @@ impl NetPortTx {
             TxSlotState::Submitting { completed: Some(_) } => {
                 Err(TxCompletionError::AlreadyCompleted)
             }
+            TxSlotState::Batching if self.active_submission(lease_id) => {
+                slab.slots[index as usize].state = TxSlotState::Submitting {
+                    completed: Some(TxCompletion {
+                        outcome,
+                        at: crate::task::current_tick(),
+                    }),
+                };
+                Ok(())
+            }
+            TxSlotState::Batching => Err(TxCompletionError::NotSubmitted),
             TxSlotState::DeviceOwned => {
                 self.counters.record_outcome(outcome);
                 if let Some(completion) = slab.slots[index as usize].completion.take() {
