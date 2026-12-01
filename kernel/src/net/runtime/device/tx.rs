@@ -626,14 +626,48 @@ impl NetPortTx {
         Ok(())
     }
 
-    fn take_queued_lease(&self, queue: usize) -> Option<(SubmittingLease, NetTxMeta)> {
+    fn take_queued_batch(
+        &self,
+        queue: usize,
+    ) -> ArrayVec<(SubmittingLease, NetTxMeta), TX_SUBMISSION_BATCH> {
         let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
-        let index = slab.queued.get_mut(queue)?.pop_front()?;
-        let id = slab.lease_id(index);
-        let slot = &mut slab.slots[index as usize];
-        slot.state = TxSlotState::Submitting { completed: None };
-        let regions = core::mem::take(&mut slot.regions);
-        Some((SubmittingLease { id, regions }, slot.meta))
+        let mut pending = ArrayVec::new();
+        if queue >= slab.queued.len() {
+            return pending;
+        }
+        while pending.len() < TX_SUBMISSION_BATCH {
+            let Some(index) = slab.queued[queue].pop_front() else {
+                break;
+            };
+            let id = slab.lease_id(index);
+            let slot = &mut slab.slots[index as usize];
+            slot.state = TxSlotState::Submitting { completed: None };
+            let regions = core::mem::take(&mut slot.regions);
+            pending.push((SubmittingLease { id, regions }, slot.meta));
+        }
+        pending
+    }
+
+    fn requeue_submitting(
+        &self,
+        queue: usize,
+        pending: ArrayVec<(SubmittingLease, NetTxMeta), TX_SUBMISSION_BATCH>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
+        let mut leases = pending;
+        while let Some((lease, meta)) = leases.pop() {
+            let index = slab
+                .slot_index(lease.id)
+                .expect("requeued submission must remain outstanding");
+            let slot = &mut slab.slots[index as usize];
+            slot.regions = lease.regions;
+            slot.meta = meta;
+            slot.state = TxSlotState::Queued;
+            slab.queued[queue].push_front(index);
+        }
     }
 
     /// Offer up to one batch in queue order and publish the outcomes together.
@@ -645,17 +679,21 @@ impl NetPortTx {
         queue: usize,
         mut submit: impl FnMut(TxLeaseId, &[PacketDmaRegion], NetTxMeta) -> TxSubmissionOutcome,
     ) -> usize {
+        let pending = self.take_queued_batch(queue);
         let mut submitted = ArrayVec::<_, TX_SUBMISSION_BATCH>::new();
-        for _ in 0..TX_SUBMISSION_BATCH {
-            let Some((lease, meta)) = self.take_queued_lease(queue) else {
-                break;
-            };
+        let mut unsubmitted = ArrayVec::<_, TX_SUBMISSION_BATCH>::new();
+        let mut pending = pending.into_iter();
+        while let Some((lease, meta)) = pending.next() {
             let outcome = submit(lease.id, &lease.regions, meta);
             let stopping = matches!(outcome, TxSubmissionOutcome::PortStopping);
             submitted.push((lease, outcome));
             if stopping {
+                unsubmitted.extend(&mut pending);
                 break;
             }
+        }
+        if !unsubmitted.is_empty() {
+            self.requeue_submitting(queue, unsubmitted);
         }
         let count = submitted.len();
         if count != 0 {
