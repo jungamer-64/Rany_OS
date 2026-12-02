@@ -712,15 +712,17 @@ async fn init_durability_and_kgdb(context: &KernelBootContext) {
             .unwrap_or("serial");
         if transport_mode != "serial" {
             warn!(target: "init", "Unsupported KGDB transport {transport_mode}; use serial");
-        } else if let Some(port) = serial::reserve_for_debugger() {
-            let server = debug::gdb_stub::init_gdb_stub();
-            server.register_transport(alloc::sync::Arc::new(
-                debug::gdb_stub::SerialCom1Transport::new(port),
-            ));
-            server.set_enabled(true);
-            info!(target: "init", "KGDB owns COM1");
         } else {
-            warn!(target: "init", "KGDB could not acquire COM1");
+            match serial::reserve_for_debugger() {
+                Ok(port) => {
+                    let server = debug::gdb_stub::init_gdb_stub();
+                    server.register_transport(alloc::sync::Arc::new(
+                        debug::gdb_stub::SerialCom1Transport::new(port),
+                    ));
+                    server.set_enabled(true);
+                }
+                Err(error) => warn!(target: "init", "KGDB could not acquire COM1: {error:?}"),
+            }
         }
     }
     info!(target: "init", "Durability + kgdb subsystems initialized");

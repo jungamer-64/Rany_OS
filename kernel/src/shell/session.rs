@@ -69,7 +69,7 @@ pub fn adjust_shell_launch_mode_for_console_availability(
 }
 
 /// A unified shell session that runs the REPL loop
-pub struct ShellSession<F: ShellFrontend> {
+pub(crate) struct ShellSession<F: ShellFrontend> {
     shell: ExoShell,
     frontend: F,
 }
@@ -84,63 +84,50 @@ impl<F: ShellFrontend> ShellSession<F> {
     }
 
     /// Run the shell loop (async)
-    pub async fn run(&mut self) {
-        // Initial Greeting
-        self.print_welcome();
+    pub async fn run(&mut self) -> Result<(), F::OutputError> {
+        self.print_welcome().await?;
 
-        // Initial Prompt
-        self.frontend.print_prompt(self.shell.cwd.as_str());
-
-        // LOOP_PROOF: mode=event; reason=Loop progress is controlled by explicit break or return on state transitions/events.;
+        // LOOP_PROOF: mode=event; reason=Each session iteration waits for a complete command or closes on end of input.;
         loop {
-            // 1. Read Line
-            match self.frontend.read_line(&mut self.shell).await {
-                Some(line) => {
-                    // 2. Evaluate
-                    let result = self.shell.eval(&line).await;
-
-                    // 3. Check for Exit
-                    if let ExoValue::Exit = result {
-                        self.frontend.print_message("\nGoodbye!");
-                        break;
-                    }
-
-                    // 4. Print Result
-                    self.frontend.print_result(&Ok(result));
-                }
-                None => {
-                    // End of stream
-                    break;
-                }
+            self.frontend.print_prompt(self.shell.cwd.as_str()).await?;
+            let Some(line) = self.frontend.read_line(&mut self.shell).await? else {
+                return Ok(());
+            };
+            let result = self.shell.eval(&line).await;
+            if let ExoValue::Exit = result {
+                return self.frontend.print_message("\nGoodbye!").await;
             }
-
-            // 5. Next Prompt
-            self.frontend.print_prompt(self.shell.cwd.as_str());
+            self.frontend.print_result(&Ok(result)).await?;
         }
     }
 
-    fn print_welcome(&mut self) {
-        self.frontend.print_message("\n");
-        // Using ANSI colors if the frontend supports them (most do)
-        // Hardcoding ANSI here might be slightly leaky but it's consistent with previous async_shell
+    async fn print_welcome(&mut self) -> Result<(), F::OutputError> {
         let cyan = "\x1b[36m";
         let white = "\x1b[37m";
         let reset = "\x1b[0m";
 
-        self.frontend.print_message(&format!("{}{}", cyan, reset));
-        self.frontend.print_message(&format!(
-            "{}{}  RanyOS ExoShell v0.3                            {}{}",
-            cyan, white, cyan, reset
-        ));
-        self.frontend.print_message(&format!(
-            "{}{}  Type 'help' for available commands              {}{}",
-            cyan, white, cyan, reset
-        ));
-        self.frontend.print_message(&format!(
-            "{}{}  Use / for history, Tab for completion         {}{}",
-            cyan, white, cyan, reset
-        ));
-        self.frontend.print_message(&format!("{}{}\n", cyan, reset));
+        self.frontend.print_message("\n").await?;
+        self.frontend
+            .print_message(&format!("{cyan}{reset}"))
+            .await?;
+        self.frontend
+            .print_message(&format!(
+                "{cyan}{white}  RanyOS ExoShell v0.3                            {cyan}{reset}"
+            ))
+            .await?;
+        self.frontend
+            .print_message(&format!(
+                "{cyan}{white}  Type 'help' for available commands              {cyan}{reset}"
+            ))
+            .await?;
+        self.frontend
+            .print_message(&format!(
+                "{cyan}{white}  Use / for history, Tab for completion         {cyan}{reset}"
+            ))
+            .await?;
+        self.frontend
+            .print_message(&format!("{cyan}{reset}\n"))
+            .await
     }
 }
 
@@ -157,7 +144,7 @@ pub fn spawn_console_shell() {
             let mut session = ShellSession::new(ConsoleFrontend::new());
             crate::task::yield_now().await;
             crate::io::log::set_console_mirror_enabled(false);
-            session.run().await;
+            let Ok(()) = session.run().await;
             crate::io::log::set_console_mirror_enabled(true);
             #[cfg(feature = "qemu-test-export")]
             crate::io::log::early_print("[SHELL] console shell task exit\n");
@@ -178,7 +165,13 @@ pub fn spawn_serial_shell() {
             crate::io::log::early_print("[SHELL] serial shell task start\n");
             crate::task::yield_now().await;
             let mut session = ShellSession::new(SerialFrontend::new());
-            session.run().await;
+            if let Err(error) = session.run().await {
+                log::warn!(
+                    "serial shell output stopped after {} bytes: {:?}",
+                    error.written,
+                    error.failure
+                );
+            }
             #[cfg(feature = "qemu-test-export")]
             crate::io::log::early_print("[SHELL] serial shell task exit\n");
         },

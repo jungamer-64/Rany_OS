@@ -3,6 +3,7 @@ use super::super::byte_queue::RingBuffer;
 const LOG_CAPACITY: usize = 16 * 1024;
 const CONSOLE_CAPACITY: usize = 4096;
 const LENGTH_BYTES: usize = size_of::<u16>();
+pub(super) const CONSOLE_FRAME_BYTES: usize = CONSOLE_CAPACITY - LENGTH_BYTES;
 
 pub(super) struct FrameQueue<const N: usize> {
     bytes: RingBuffer<N>,

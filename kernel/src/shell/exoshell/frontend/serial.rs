@@ -5,7 +5,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 
-use crate::drivers::serial;
+use crate::drivers::serial::{self, ConsoleReadError, ConsoleWriteError};
 use crate::shell::exoshell::display;
 use crate::shell::exoshell::error::ExoResult;
 use crate::shell::exoshell::history::HistoryNavigator;
@@ -25,9 +25,35 @@ mod ansi {
 /// Serial Port Frontend
 ///
 /// Handles input from the serial port with line editing capabilities.
-pub struct SerialFrontend {
+pub(crate) struct SerialFrontend {
     line_buffer: LineBuffer,
     navigator: HistoryNavigator,
+}
+
+#[derive(Clone, Copy)]
+enum InputState {
+    Text,
+    Escape,
+    Csi,
+    Delete,
+    DiscardLine,
+}
+
+async fn write_str(text: &str) -> Result<(), ConsoleWriteError> {
+    serial::write_shell(text).await
+}
+
+fn prompt(cwd: &str) -> String {
+    format!(
+        "{}exo{}:{}{}{} {}>{} ",
+        ansi::MAGENTA,
+        ansi::RESET,
+        ansi::CYAN,
+        cwd,
+        ansi::RESET,
+        ansi::MAGENTA,
+        ansi::RESET
+    )
 }
 
 impl SerialFrontend {
@@ -38,136 +64,157 @@ impl SerialFrontend {
         }
     }
 
-    fn write_str(&self, s: &str) {
-        let _ = crate::drivers::serial::write_console(s.as_bytes());
-    }
-
-    fn redraw_line(&mut self, shell: &ExoShell) {
-        self.write_str("\r\x1b[2K");
-        self.print_prompt(&shell.cwd);
-        self.write_str(self.line_buffer.as_str());
-
+    async fn redraw_line(&self, shell: &ExoShell) -> Result<(), ConsoleWriteError> {
+        let mut text = String::from("\r\x1b[2K");
+        text.push_str(&prompt(&shell.cwd));
+        text.push_str(self.line_buffer.as_str());
         let diff = self
             .line_buffer
             .len()
             .saturating_sub(self.line_buffer.cursor);
-        if diff > 0 {
-            self.write_str(&format!("\x1b[{}D", diff));
+        if diff != 0 {
+            text.push_str(&format!("\x1b[{diff}D"));
         }
+        write_str(&text).await
     }
 }
 
 impl ShellFrontend for SerialFrontend {
-    fn print_message(&mut self, msg: &str) {
-        self.write_str(msg);
+    type OutputError = ConsoleWriteError;
+
+    async fn print_message(&mut self, msg: &str) -> Result<(), ConsoleWriteError> {
+        write_str(msg).await?;
         if !msg.ends_with('\n') {
-            self.write_str("\n");
+            write_str("\n").await?;
         }
+        Ok(())
     }
 
-    fn print_prompt(&mut self, cwd: &str) {
-        self.write_str(&format!(
-            "{}exo{}:{}{}{} {}>{} ",
-            ansi::MAGENTA,
-            ansi::RESET,
-            ansi::CYAN,
-            cwd,
-            ansi::RESET,
-            ansi::MAGENTA,
-            ansi::RESET
-        ));
+    async fn print_prompt(&mut self, cwd: &str) -> Result<(), ConsoleWriteError> {
+        write_str(&prompt(cwd)).await
     }
 
-    fn print_result(&mut self, result: &ExoResult<ExoValue<'static>>) {
-        match result {
-            Ok(val) => {
-                if let ExoValue::Exit = val {
-                    return;
-                }
-                if let ExoValue::Error(e) = val {
-                    self.write_str(&format!("{}Error: {}{}\n", ansi::RED, e, ansi::RESET));
-                    return;
-                }
-                if let Some(text) = display::format_shell_output(val) {
-                    self.write_str(&text);
-                    if !text.ends_with('\n') {
-                        self.write_str("\n");
-                    }
-                }
+    async fn print_result(
+        &mut self,
+        result: &ExoResult<ExoValue<'static>>,
+    ) -> Result<(), ConsoleWriteError> {
+        let output = match result {
+            Ok(ExoValue::Error(error)) => {
+                Some(format!("{}Error: {}{}", ansi::RED, error, ansi::RESET))
             }
-            Err(e) => {
-                self.write_str(&format!("{}Error: {}{}\n", ansi::RED, e, ansi::RESET));
-            }
+            Ok(value) => display::format_shell_output(value),
+            Err(error) => Some(format!("{}Error: {}{}", ansi::RED, error, ansi::RESET)),
+        };
+        if let Some(text) = output {
+            self.print_message(&text).await?;
         }
+        Ok(())
     }
 
-    async fn read_line(&mut self, shell: &mut ExoShell) -> Option<String> {
+    async fn read_line(
+        &mut self,
+        shell: &mut ExoShell,
+    ) -> Result<Option<String>, ConsoleWriteError> {
         self.line_buffer.clear();
         self.navigator.reset_navigation();
+        let mut state = InputState::Text;
 
-        // LOOP_PROOF: mode=event; reason=Each shell input step awaits one UART byte and returns a completed line on newline, preserving partial input between notifications.;
+        // LOOP_PROOF: mode=event; reason=Each step awaits input, and a complete line or closed UART ends the read.;
         loop {
-            let byte = serial::read_byte_for_shell().await;
-
-            match byte {
-                b'\r' | b'\n' => {
-                    self.write_str("\r\n");
+            let byte = match serial::read_byte_for_shell().await {
+                Ok(byte) => byte,
+                Err(ConsoleReadError::Closed) => return Ok(None),
+                Err(_) => {
+                    if !matches!(state, InputState::DiscardLine) {
+                        state = InputState::DiscardLine;
+                        self.line_buffer.clear();
+                        self.navigator.reset_navigation();
+                        write_str(
+                            "\r\nSerial input lost. Press Enter, then retype the command.\r\n",
+                        )
+                        .await?;
+                    }
+                    continue;
+                }
+            };
+            state = match (state, byte) {
+                (InputState::DiscardLine, b'\r' | b'\n') => {
+                    self.print_prompt(&shell.cwd).await?;
+                    InputState::Text
+                }
+                (InputState::DiscardLine, _) => InputState::DiscardLine,
+                (InputState::Escape, b'[') => InputState::Csi,
+                (InputState::Csi, b'3') => InputState::Delete,
+                (InputState::Csi, byte) => {
+                    self.handle_escape_csi(byte, shell).await?;
+                    InputState::Text
+                }
+                (InputState::Delete, b'~') => {
+                    if self.line_buffer.cursor < self.line_buffer.len() {
+                        self.line_buffer.delete();
+                        self.redraw_line(shell).await?;
+                    }
+                    InputState::Text
+                }
+                (InputState::Text, 0x1b) => InputState::Escape,
+                (InputState::Text, b'\r' | b'\n') => {
+                    write_str("\r\n").await?;
                     let line = self.line_buffer.as_str().to_string();
                     if !line.trim().is_empty() {
                         shell.add_history(line.clone());
                     }
-                    return Some(line);
+                    return Ok(Some(line));
                 }
-                0x08 | 0x7F => {
-                    if !self.line_buffer.is_empty() && self.line_buffer.cursor > 0 {
+                (InputState::Text, 0x08 | 0x7f) => {
+                    if self.line_buffer.cursor > 0 {
                         self.line_buffer.backspace();
-                        self.redraw_line(shell);
+                        self.redraw_line(shell).await?;
                     }
+                    InputState::Text
                 }
-                b'\t' => self.handle_tab(shell),
-                0x03 => {
-                    self.write_str("^C\n");
+                (InputState::Text, b'\t') => {
+                    self.handle_tab(shell).await?;
+                    InputState::Text
+                }
+                (InputState::Text, 0x03) => {
+                    write_str("^C\n").await?;
                     self.line_buffer.clear();
                     self.navigator.reset_navigation();
-                    self.print_prompt(&shell.cwd);
+                    self.print_prompt(&shell.cwd).await?;
+                    InputState::Text
                 }
-                0x1B => {
-                    let b2 = serial::read_byte_for_shell().await;
-                    if b2 == b'[' {
-                        let b3 = serial::read_byte_for_shell().await;
-                        if b3 == b'3' {
-                            let tilde = serial::read_byte_for_shell().await;
-                            if tilde == b'~' {
-                                self.handle_delete_key(shell);
-                            }
-                        } else {
-                            self.handle_escape_csi(b3, shell);
-                        }
-                    }
+                (InputState::Text, 0x20..=0x7e) => {
+                    self.line_buffer.insert(char::from(byte));
+                    self.redraw_line(shell).await?;
+                    InputState::Text
                 }
-                0x20..=0x7E => self.handle_printable(byte, shell),
-                _ => {}
-            }
+                _ => InputState::Text,
+            };
         }
     }
 }
 
 impl SerialFrontend {
-    fn handle_tab(&mut self, shell: &ExoShell) {
+    async fn handle_tab(&mut self, shell: &ExoShell) -> Result<(), ConsoleWriteError> {
         let completions = shell.complete(self.line_buffer.as_str());
         if completions.len() == 1 {
             self.line_buffer.set(&completions[0]);
-            self.redraw_line(shell);
+            self.redraw_line(shell).await?;
         } else if completions.len() > 1 {
-            self.write_str("\r\n");
+            write_str("\r\n").await?;
             for c in &completions {
-                self.write_str(&format!("  {}\n", c));
+                write_str(&format!("  {}\n", c)).await?;
             }
-            self.redraw_line(shell);
+            self.redraw_line(shell).await?;
         }
+        Ok(())
     }
 
-    fn handle_escape_csi(&mut self, b3: u8, shell: &mut ExoShell) {
+    async fn handle_escape_csi(
+        &mut self,
+        b3: u8,
+        shell: &ExoShell,
+    ) -> Result<(), ConsoleWriteError> {
         match b3 {
             b'A' => {
                 // Up
@@ -176,58 +223,46 @@ impl SerialFrontend {
                     .prev(shell.history(), self.line_buffer.as_str())
                 {
                     self.line_buffer.set(&prev);
-                    self.redraw_line(shell);
+                    self.redraw_line(shell).await?;
                 }
             }
             b'B' => {
                 // Down
                 if let Some(next) = self.navigator.next(shell.history()) {
                     self.line_buffer.set(&next);
-                    self.redraw_line(shell);
+                    self.redraw_line(shell).await?;
                 }
             }
             b'C' => {
                 // Right
                 if self.line_buffer.cursor < self.line_buffer.len() {
                     self.line_buffer.move_right();
-                    self.redraw_line(shell);
+                    self.redraw_line(shell).await?;
                 }
             }
             b'D' => {
                 // Left
                 if self.line_buffer.cursor > 0 {
                     self.line_buffer.move_left();
-                    self.redraw_line(shell);
+                    self.redraw_line(shell).await?;
                 }
             }
             b'H' => {
                 // Home
                 if self.line_buffer.cursor > 0 {
                     self.line_buffer.move_home();
-                    self.redraw_line(shell);
+                    self.redraw_line(shell).await?;
                 }
             }
             b'F' => {
                 // End
                 if self.line_buffer.cursor < self.line_buffer.len() {
                     self.line_buffer.move_end();
-                    self.redraw_line(shell);
+                    self.redraw_line(shell).await?;
                 }
             }
             _ => {}
         }
-    }
-
-    fn handle_delete_key(&mut self, shell: &ExoShell) {
-        if self.line_buffer.cursor < self.line_buffer.len() {
-            self.line_buffer.delete();
-            self.redraw_line(shell);
-        }
-    }
-
-    fn handle_printable(&mut self, byte: u8, shell: &ExoShell) {
-        let c = byte as char;
-        self.line_buffer.insert(c);
-        self.redraw_line(shell);
+        Ok(())
     }
 }

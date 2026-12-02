@@ -1,14 +1,20 @@
-pub(super) struct RingBuffer<const N: usize> {
-    bytes: [u8; N],
+pub(super) struct RingBuffer<const N: usize, T: Copy = u8> {
+    bytes: [T; N],
     head: usize,
     len: usize,
 }
 
 impl<const N: usize> RingBuffer<N> {
     pub(super) const fn new() -> Self {
+        Self::filled(0)
+    }
+}
+
+impl<const N: usize, T: Copy> RingBuffer<N, T> {
+    pub(super) const fn filled(value: T) -> Self {
         assert!(N > 0);
         Self {
-            bytes: [0; N],
+            bytes: [value; N],
             head: 0,
             len: 0,
         }
@@ -22,11 +28,11 @@ impl<const N: usize> RingBuffer<N> {
         N - self.len
     }
 
-    pub(super) fn get(&self, index: usize) -> Option<u8> {
+    pub(super) fn get(&self, index: usize) -> Option<T> {
         (index < self.len).then(|| self.bytes[(self.head + index) % N])
     }
 
-    pub(super) fn push(&mut self, bytes: &[u8]) -> bool {
+    pub(super) fn push(&mut self, bytes: &[T]) -> bool {
         if bytes.len() > self.spare() {
             return false;
         }
@@ -38,7 +44,7 @@ impl<const N: usize> RingBuffer<N> {
         true
     }
 
-    pub(super) fn copy_at(&self, offset: usize, dst: &mut [u8]) {
+    pub(super) fn copy_at(&self, offset: usize, dst: &mut [T]) {
         assert!(offset <= self.len && dst.len() <= self.len - offset);
         let start = (self.head + offset) % N;
         let first = dst.len().min(N - start);
@@ -53,7 +59,7 @@ impl<const N: usize> RingBuffer<N> {
         self.len -= len;
     }
 
-    pub(super) fn pop(&mut self) -> Option<u8> {
+    pub(super) fn pop(&mut self) -> Option<T> {
         let byte = self.get(0)?;
         self.discard(1);
         Some(byte)

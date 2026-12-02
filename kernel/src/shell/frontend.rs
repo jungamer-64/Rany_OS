@@ -90,29 +90,36 @@ impl ConsoleFrontend {
 }
 
 impl ShellFrontend for ConsoleFrontend {
-    fn print_message(&mut self, msg: &str) {
+    type OutputError = core::convert::Infallible;
+
+    async fn print_message(&mut self, msg: &str) -> Result<(), Self::OutputError> {
         self.console_write(msg);
         if !msg.ends_with('\n') {
             self.console_write("\n");
         }
+        Ok(())
     }
 
-    fn print_prompt(&mut self, cwd: &str) {
+    async fn print_prompt(&mut self, cwd: &str) -> Result<(), Self::OutputError> {
         self.console_write(&Self::format_prompt(cwd));
+        Ok(())
     }
 
-    fn print_result(&mut self, result: &ExoResult<ExoValue<'static>>) {
+    async fn print_result(
+        &mut self,
+        result: &ExoResult<ExoValue<'static>>,
+    ) -> Result<(), Self::OutputError> {
         let red = "\x1b[31m";
         let reset = "\x1b[0m";
 
         match result {
             Ok(val) => {
                 if let ExoValue::Exit = val {
-                    return;
+                    return Ok(());
                 }
                 if let ExoValue::Error(e) = val {
                     self.console_write(&format!("{}Error: {}{}\n", red, e, reset));
-                    return;
+                    return Ok(());
                 }
                 if let Some(text) = display::format_shell_output(val) {
                     self.console_write(&text);
@@ -125,10 +132,16 @@ impl ShellFrontend for ConsoleFrontend {
                 self.console_write(&format!("{}Error: {}{}\n", red, e, reset));
             }
         }
+        Ok(())
     }
 
-    async fn read_line(&mut self, shell: &mut ExoShell) -> Option<String> {
-        let mut stream = self.input_stream.take()?;
+    async fn read_line(
+        &mut self,
+        shell: &mut ExoShell,
+    ) -> Result<Option<String>, Self::OutputError> {
+        let Some(mut stream) = self.input_stream.take() else {
+            return Ok(None);
+        };
 
         self.line_buffer.clear();
         self.navigator.reset_navigation();
@@ -155,7 +168,7 @@ impl ShellFrontend for ConsoleFrontend {
                     }
                     // Restore stream
                     self.input_stream = Some(stream);
-                    return Some(line);
+                    return Ok(Some(line));
                 }
                 KeyCode::Backspace | KeyCode::Delete => {
                     self.handle_delete_key(&event.key, shell);
@@ -269,7 +282,7 @@ impl ConsoleFrontend {
             self.console_write("^C\n");
             self.line_buffer.clear();
             self.navigator.reset_navigation();
-            self.print_prompt(&shell.cwd);
+            self.console_write(&Self::format_prompt(&shell.cwd));
             return;
         } else if c == '\x0c' {
             // Ctrl+L (Form Feed) -> Clear Screen

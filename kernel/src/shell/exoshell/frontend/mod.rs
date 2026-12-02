@@ -17,21 +17,26 @@ use super::types::ExoValue;
 /// - Reading input lines (including line editing if applicable)
 /// - Displaying prompts
 /// - Displaying command outputs
-pub trait ShellFrontend {
-    /// Read a line of input
-    ///
-    /// This method is responsible for blocking/awaiting until a full line is ready.
+pub(crate) trait ShellFrontend {
+    type OutputError: core::fmt::Debug;
+
     fn read_line(
         &mut self,
         shell: &mut ExoShell,
-    ) -> impl core::future::Future<Output = Option<String>> + Send;
+    ) -> impl core::future::Future<Output = Result<Option<String>, Self::OutputError>> + Send;
 
-    /// Display the command prompt
-    fn print_prompt(&mut self, cwd: &str);
+    fn print_prompt(
+        &mut self,
+        cwd: &str,
+    ) -> impl core::future::Future<Output = Result<(), Self::OutputError>> + Send;
 
-    /// Display the result of a command execution
-    fn print_result(&mut self, result: &ExoResult<ExoValue<'static>>);
+    fn print_result(
+        &mut self,
+        result: &ExoResult<ExoValue<'static>>,
+    ) -> impl core::future::Future<Output = Result<(), Self::OutputError>> + Send;
 
-    /// Display a generic message (e.g. welcome message)
-    fn print_message(&mut self, msg: &str);
+    fn print_message(
+        &mut self,
+        msg: &str,
+    ) -> impl core::future::Future<Output = Result<(), Self::OutputError>> + Send;
 }

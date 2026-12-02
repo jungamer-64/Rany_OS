@@ -5,8 +5,8 @@ mod tx;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use hal::IoPortRange;
 use serial_driver::{
-    BaudRate, DataBits, Parity, SerialError, SerialInterruptBudget, SerialInterruptMode,
-    SerialPort, StopBits,
+    BaudRate, DataBits, InterruptWork, Parity, ReceiveEvent, ReceiveFault, SerialError,
+    SerialInterruptBudget, SerialInterruptMode, SerialPort, StopBits,
 };
 
 use super::byte_queue::RingBuffer;
@@ -33,7 +33,7 @@ static PORT: SerialPort = {
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static INTERRUPTS_ROUTED: AtomicBool = AtomicBool::new(false);
-static INPUT: IrqPoisonLock<RingBuffer<1024>> = IrqPoisonLock::new(RingBuffer::new());
+static INPUT: IrqPoisonLock<ConsoleInput> = IrqPoisonLock::new(ConsoleInput::new());
 static TRANSMIT: IrqPoisonLock<tx::TransmitQueues> = IrqPoisonLock::new(tx::TransmitQueues::new());
 static DIRECT_OUTPUT: crate::sync::PoisonLock<()> = crate::sync::PoisonLock::new(());
 
@@ -78,6 +78,44 @@ impl Channel {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConsoleReadError {
+    Uart(ReceiveFault),
+    QueueOverflow,
+    Closed,
+}
+
+struct ConsoleInput {
+    events: RingBuffer<1024, Result<u8, ConsoleReadError>>,
+    overflow: bool,
+}
+
+impl ConsoleInput {
+    const fn new() -> Self {
+        Self {
+            events: RingBuffer::filled(Ok(0)),
+            overflow: false,
+        }
+    }
+
+    fn push(&mut self, event: ReceiveEvent) {
+        if !self.overflow && !self.events.push(&[event.map_err(ConsoleReadError::Uart)]) {
+            self.overflow = true;
+        }
+    }
+
+    fn pop(&mut self) -> Option<Result<u8, ConsoleReadError>> {
+        self.events.pop().or_else(|| {
+            core::mem::take(&mut self.overflow).then_some(Err(ConsoleReadError::QueueOverflow))
+        })
+    }
+
+    fn clear(&mut self) {
+        self.events.clear();
+        self.overflow = false;
+    }
+}
+
 pub(crate) fn init() -> Result<(), SerialError> {
     PORT.init(
         BaudRate::Baud115200,
@@ -109,28 +147,27 @@ pub(super) fn interrupts_routed() -> bool {
     INTERRUPTS_ROUTED.load(Ordering::Acquire)
 }
 
-pub(crate) fn handle_interrupt() {
-    if Session::load() != Session::Console {
-        return;
-    }
-    PORT.service_interrupt(
-        INTERRUPT_BUDGET,
-        |byte| {
-            INPUT
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(&[byte])
-        },
-        || {
-            if !log_channel_available() {
-                return None;
-            }
-            TRANSMIT
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .next_byte()
-        },
-    );
+/// Returns true when the IRQ owner owes another bounded pass.
+pub(crate) fn handle_interrupt() -> bool {
+    matches!(
+        PORT.service(
+            INTERRUPT_BUDGET,
+            || Session::load() == Session::Console,
+            |event| {
+                INPUT
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(event);
+            },
+            || {
+                TRANSMIT
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .next_byte()
+            },
+        ),
+        InterruptWork::Repoll
+    )
 }
 
 #[cfg(feature = "bench")]
@@ -172,14 +209,11 @@ pub(super) fn bench_pop_logs(dst: &mut [u8]) -> usize {
 /// Exclusive polled access to COM1 for the registered debugger.
 pub(crate) struct DebuggerSerial(());
 
-pub(crate) fn reserve_for_debugger() -> Option<DebuggerSerial> {
-    // Finish the current polled console write. Under the UART lock, closing
-    // the console session then masking its interrupts orders the handoff
-    // against both the ISR and a producer trying to arm transmit.
+pub(crate) fn reserve_for_debugger() -> Result<DebuggerSerial, SerialError> {
     let _direct = DIRECT_OUTPUT
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let acquired = PORT.update_interrupt_mode(|| {
+    PORT.handoff_to_polled(TRANSMIT_POLLS, || {
         SESSION
             .compare_exchange(
                 Session::Console as u8,
@@ -187,12 +221,8 @@ pub(crate) fn reserve_for_debugger() -> Option<DebuggerSerial> {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .ok()
-            .map(|_| SerialInterruptMode::Disabled)
-    });
-    if !acquired {
-        return None;
-    }
+            .is_ok()
+    })?;
     TRANSMIT
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -201,7 +231,7 @@ pub(crate) fn reserve_for_debugger() -> Option<DebuggerSerial> {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
-    Some(DebuggerSerial(()))
+    Ok(DebuggerSerial(()))
 }
 
 pub(super) fn log_channel_available() -> bool {
@@ -295,20 +325,22 @@ pub(super) fn write(channel: Channel, bytes: &[u8]) -> usize {
                     }
                     _ => TRANSMIT.lock().unwrap_or_else(|error| error.into_inner()),
                 };
-                channel.allowed()
-                    && match channel {
-                        Channel::Log => queue.log.push(bytes),
-                        _ => queue.console.push(bytes),
-                    }
+                match channel {
+                    _ if !channel.allowed() => 0,
+                    Channel::Log if queue.log.push(bytes) => bytes.len(),
+                    Channel::Log => 0,
+                    _ if queue.console.push(bytes) => bytes.len(),
+                    _ => 0,
+                }
             };
-            if admitted {
+            if admitted != 0 {
                 PORT.update_interrupt_mode(|| {
                     channel
                         .allowed()
                         .then_some(SerialInterruptMode::ReceiveAndTransmit)
                 });
             }
-            return if admitted { bytes.len() } else { 0 };
+            return admitted;
         }
         let Ok(_direct) = DIRECT_OUTPUT.try_lock() else {
             return 0;
@@ -320,15 +352,21 @@ pub(super) fn write(channel: Channel, bytes: &[u8]) -> usize {
     }
 }
 
-fn read(channel: Channel) -> Option<u8> {
-    if !channel.allowed() {
-        return None;
-    }
-    let queued = INPUT
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .pop();
-    queued.or_else(|| PORT.try_receive(|| channel.allowed()).ok())
+fn read_console() -> Option<Result<u8, ConsoleReadError>> {
+    PORT.read_with(|hardware| {
+        if !Channel::Console.allowed() {
+            return Some(Err(ConsoleReadError::Closed));
+        }
+        let queued = INPUT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pop();
+        queued.or_else(|| {
+            hardware
+                .read()
+                .map(|event| event.map_err(ConsoleReadError::Uart))
+        })
+    })
 }
 
 /// Best-effort drain before a terminal test runner shuts down the virtual UART.
@@ -360,6 +398,73 @@ pub(crate) fn write_console(bytes: &[u8]) -> usize {
     write(Channel::Console, bytes)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConsoleWriteFailure {
+    Closed,
+    Stalled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ConsoleWriteError {
+    pub written: usize,
+    pub failure: ConsoleWriteFailure,
+}
+
+/// Accepts the entire output in order, yielding while the UART backs up.
+///
+/// # Errors
+/// Reports the accepted prefix if the console closes or stops making progress.
+pub(crate) async fn write_shell(text: &str) -> Result<(), ConsoleWriteError> {
+    let mut written = 0;
+    let mut stalled_since = crate::time::best_effort_time_nanos();
+    let mut stalled_attempts = 0;
+    let mut use_timer = true;
+    // LOOP_PROOF: mode=bounded; reason=Every successful pass advances the accepted prefix and consecutive stalled attempts terminate at their count or time limit.;
+    while written < text.len() {
+        if !console_available() {
+            return Err(ConsoleWriteError {
+                written,
+                failure: ConsoleWriteFailure::Closed,
+            });
+        }
+        let routed = interrupts_routed();
+        let limit = if routed { tx::CONSOLE_FRAME_BYTES } else { 32 };
+        let end = text.floor_char_boundary(written.saturating_add(limit).min(text.len()));
+        // Prefer line boundaries when a display spans multiple frames, so
+        // asynchronous logs can be inserted without splitting a line.
+        let span = &text.as_bytes()[written..end];
+        let length = if end < text.len() && routed {
+            span.iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(span.len(), |index| index + 1)
+        } else {
+            span.len()
+        };
+        let accepted = write_console(&span[..length]);
+        written += accepted;
+        if accepted != 0 {
+            stalled_since = crate::time::best_effort_time_nanos();
+            stalled_attempts = 0;
+            if !routed && written < text.len() {
+                crate::task::yield_now().await;
+            }
+            continue;
+        }
+        stalled_attempts += 1;
+        if stalled_attempts == 65_536
+            || crate::time::best_effort_time_nanos().saturating_sub(stalled_since)
+                >= 2 * crate::time::NANOS_PER_SEC
+        {
+            return Err(ConsoleWriteError {
+                written,
+                failure: ConsoleWriteFailure::Stalled,
+            });
+        }
+        wait_for_input_or_space(&mut use_timer).await;
+    }
+    Ok(())
+}
+
 pub(crate) fn console_available() -> bool {
     Channel::Console.allowed()
 }
@@ -369,38 +474,64 @@ impl DebuggerSerial {
         write(Channel::Debugger, bytes)
     }
 
-    pub(crate) fn read(&self) -> Option<u8> {
-        PORT.try_receive(|| Channel::Debugger.allowed()).ok()
+    pub(crate) fn read(&self) -> Option<ReceiveEvent> {
+        PORT.read_with(|hardware| {
+            if Channel::Debugger.allowed() {
+                hardware.read()
+            } else {
+                None
+            }
+        })
     }
 }
 
-/// Read one byte from COM1 for interactive shell input.
+/// Reads from the same serialized stream in interrupt and polling modes.
 ///
-/// Uses polling fallback so serial shell stays usable even when COM1 IRQ
-/// delivery is unavailable in specific QEMU/host configurations.
-pub async fn read_byte_for_shell() -> u8 {
+/// # Errors
+/// Returns when the console closes or a receive gap requires resynchronization.
+pub(crate) async fn read_byte_for_shell() -> Result<u8, ConsoleReadError> {
     let mut use_timer = true;
-    // LOOP_PROOF: mode=event; reason=Receiving a byte returns to the shell, and an empty receive awaits a timer or scheduler yield before retrying.;
+    // LOOP_PROOF: mode=event; reason=An input event returns to the shell and an empty receive awaits the timer or scheduler before retrying.;
     loop {
-        if let Some(byte) = read(Channel::Console) {
-            return byte;
+        if let Some(event) = read_console() {
+            return event;
         }
-
-        if use_timer && crate::interrupts::are_interrupts_enabled() {
-            if let Err(cause) = crate::task::sleep_ms(1).await {
-                log::warn!("serial timer unavailable, continuing scheduled polling: {cause}");
-                use_timer = false;
-                crate::task::yield_now().await;
-            }
-        } else {
-            crate::task::yield_now().await;
-        }
+        wait_for_input_or_space(&mut use_timer).await;
     }
+}
+
+async fn wait_for_input_or_space(use_timer: &mut bool) {
+    if *use_timer && crate::interrupts::are_interrupts_enabled() {
+        if crate::task::sleep_ms(1).await.is_ok() {
+            return;
+        }
+        *use_timer = false;
+    }
+    crate::task::yield_now().await;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Channel, Session};
+    use super::{Channel, ConsoleInput, ConsoleReadError, Session};
+
+    #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+    #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+    fn receive_overflow_is_delivered_between_the_retained_prefix_and_new_input() {
+        let mut input = ConsoleInput::new();
+        for _ in 0..1024 {
+            input.push(Ok(b'a'));
+        }
+        input.push(Ok(b'b'));
+        assert_eq!(input.pop(), Some(Ok(b'a')));
+        input.push(Ok(b'c'));
+        for _ in 1..1024 {
+            assert_eq!(input.pop(), Some(Ok(b'a')));
+        }
+        assert_eq!(input.pop(), Some(Err(ConsoleReadError::QueueOverflow)));
+        input.push(Ok(b'd'));
+        assert_eq!(input.pop(), Some(Ok(b'd')));
+        assert_eq!(input.pop(), None);
+    }
 
     #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
     #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]

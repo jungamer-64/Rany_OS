@@ -44,8 +44,13 @@ pub trait GdbTarget {
     }
 }
 
+pub enum GdbInput {
+    Byte(u8),
+    Interrupted,
+}
+
 pub trait GdbTransport: Send + Sync {
-    fn try_read_byte(&self) -> Option<u8>;
+    fn try_read(&self) -> Option<GdbInput>;
 
     /// # Errors
     /// `TransportWrite` reports the prefix accepted before transmission
@@ -286,12 +291,23 @@ impl GdbServer {
         idx: usize,
         slot: &mut TransportSlot,
     ) -> Result<bool, GdbStubError> {
-        // LOOP_PROOF: mode=condition; reason=Loop termination is governed by the while condition and exits when it becomes false.;
-        while let Some(b) = slot.transport.try_read_byte() {
-            slot.rx.push(b);
-            if slot.rx.len() > MAX_PACKET_BUFFER {
-                let drop_len = slot.rx.len() - MAX_PACKET_BUFFER;
-                slot.rx.drain(..drop_len);
+        // LOOP_PROOF: mode=bounded; reason=At most one packet buffer's worth of transport input is consumed in a poll.;
+        for _ in 0..MAX_PACKET_BUFFER {
+            match slot.transport.try_read() {
+                Some(GdbInput::Byte(byte)) => {
+                    slot.rx.push(byte);
+                    if slot.rx.len() > MAX_PACKET_BUFFER {
+                        slot.rx.clear();
+                        slot.transport.write_bytes(b"-")?;
+                        return Ok(false);
+                    }
+                }
+                Some(GdbInput::Interrupted) => {
+                    slot.rx.clear();
+                    slot.transport.write_bytes(b"-")?;
+                    return Ok(false);
+                }
+                None => break,
             }
         }
 
@@ -382,8 +398,11 @@ impl SerialCom1Transport {
 }
 
 impl GdbTransport for SerialCom1Transport {
-    fn try_read_byte(&self) -> Option<u8> {
-        self.0.read()
+    fn try_read(&self) -> Option<GdbInput> {
+        self.0.read().map(|event| match event {
+            Ok(byte) => GdbInput::Byte(byte),
+            Err(_) => GdbInput::Interrupted,
+        })
     }
 
     fn write_bytes(&self, bytes: &[u8]) -> Result<(), GdbStubError> {
@@ -735,7 +754,7 @@ mod tests {
 
     #[derive(Default)]
     struct DummyTransport {
-        rx: PoisonLock<VecDeque<u8>>,
+        rx: PoisonLock<VecDeque<GdbInput>>,
         tx: PoisonLock<Vec<u8>>,
     }
 
@@ -743,7 +762,7 @@ mod tests {
         fn push_packet(&self, packet: &[u8]) {
             let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
             for b in packet {
-                rx.push_back(*b);
+                rx.push_back(GdbInput::Byte(*b));
             }
         }
 
@@ -756,7 +775,7 @@ mod tests {
     }
 
     impl GdbTransport for DummyTransport {
-        fn try_read_byte(&self) -> Option<u8> {
+        fn try_read(&self) -> Option<GdbInput> {
             self.rx
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -770,6 +789,30 @@ mod tests {
                 .extend_from_slice(bytes);
             Ok(())
         }
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn serial_input_gap_discards_partial_packet_and_accepts_retransmission() {
+        let server = GdbServer::new();
+        let transport = Arc::new(DummyTransport::new());
+        server.register_transport(transport.clone());
+        server.set_enabled(true);
+
+        transport.push_packet(b"$?");
+        assert!(!server.poll_once());
+        transport
+            .rx
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push_back(GdbInput::Interrupted);
+        transport.push_packet(b"#3f");
+        assert!(!server.poll_once());
+        assert_eq!(transport.take_tx(), b"-");
+
+        transport.push_packet(b"$?#3f");
+        assert!(server.poll_once());
+        assert_eq!(transport.take_tx(), b"+$S00#b3");
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]

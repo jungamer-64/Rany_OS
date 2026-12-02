@@ -81,6 +81,7 @@ pub const PIC1_OFFSET: u8 = 32;
 pub const PIC2_OFFSET: u8 = 40;
 pub const APIC_TIMER_VECTOR: u8 = 0xEF;
 pub const EXECUTOR_WAKE_VECTOR: u8 = 0xF0;
+const COM1_CONTINUATION_VECTOR: u8 = 0x5F;
 
 /// 割り込みベクタ番号
 #[derive(Debug, Clone, Copy)]
@@ -151,6 +152,10 @@ fn build_idt() -> InterruptDescriptorTable {
     ));
     idt[InterruptVector::Com1 as u8].set_handler_fn(handler_to_x86!(
         com1_interrupt_handler as extern "x86-interrupt" fn(InterruptStackFrame)
+    ));
+
+    idt[COM1_CONTINUATION_VECTOR].set_handler_fn(handler_to_x86!(
+        com1_continuation_handler as extern "x86-interrupt" fn(InterruptStackFrame)
     ));
 
     // IOMMU Fault Handler
@@ -886,26 +891,39 @@ define_interrupt!(
     }
 );
 
-// COM1 (Serial) 割り込みハンドラ
-// シリアルポートからのデータ受信時に呼ばれる
 define_interrupt!(
-    fn com1_interrupt_handler(_stack_frame: InterruptStackFrame) {
-        record_interrupt_frame(InterruptVector::Com1 as u8, &_stack_frame);
-        crate::drivers::serial::handle_interrupt();
-
-        // Interrupt-Wakerブリッジに通知
-        crate::task::interrupt_waker::wake_from_interrupt(
-            crate::task::interrupt_waker::InterruptSource::Serial,
-        );
-
-        // Interrupt-Waker Bridge（設計書 4.2: 2段階Wake方式）
-        crate::io::interrupt_manager::push_interrupt_event(InterruptVector::Com1 as u8);
-
-        crate::drivers::apic::local_apic()
-            .expect("COM1 routing requires a local APIC")
-            .send_eoi();
+    fn com1_interrupt_handler(stack_frame: InterruptStackFrame) {
+        record_interrupt_frame(InterruptVector::Com1 as u8, &stack_frame);
+        service_com1();
     }
 );
+
+define_interrupt!(
+    fn com1_continuation_handler(stack_frame: InterruptStackFrame) {
+        record_interrupt_frame(COM1_CONTINUATION_VECTOR, &stack_frame);
+        service_com1();
+    }
+);
+
+fn service_com1() {
+    let repoll = crate::drivers::serial::handle_interrupt();
+    crate::task::interrupt_waker::wake_from_interrupt(
+        crate::task::interrupt_waker::InterruptSource::Serial,
+    );
+    crate::io::interrupt_manager::push_interrupt_event(InterruptVector::Com1 as u8);
+
+    let apic = crate::drivers::apic::local_apic().expect("COM1 routing requires a local APIC");
+    apic.send_eoi();
+    if repoll {
+        // Use a separate vector so an edge-triggered local continuation never
+        // changes the trigger state of a firmware-routed level IRQ4.
+        apic.send_ipi(
+            crate::drivers::apic::ApicDestination::new(apic.id()),
+            COM1_CONTINUATION_VECTOR,
+        )
+        .expect("the COM1 interrupt budget requires a local continuation");
+    }
+}
 
 // IOMMU Fault Handler
 //
