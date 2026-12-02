@@ -41,8 +41,8 @@ pub mod nvme {
 pub mod pci {
     pub use crate::io::pci::*;
 }
-pub mod serial {
-    pub use crate::io::serial::*;
+pub(crate) mod serial {
+    pub(crate) use crate::io::serial::*;
 }
 pub mod usb {
     pub use crate::io::usb::*;
