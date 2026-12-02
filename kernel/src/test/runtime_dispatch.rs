@@ -634,8 +634,20 @@ fn fatal_general_protection(_case_filter: Option<&str>) -> RuntimeTestResult {
         if crate::drivers::serial::start_interrupts().is_err() {
             return RuntimeTestResult::fail("could not route the runtime UART interrupts");
         }
-        let Some(_interrupted_uart) = crate::drivers::serial::FatalSerial::try_open() else {
-            return RuntimeTestResult::fail("could not retain the UART transaction");
+        // The AP can reach the fixture while COM1 is still draining boot
+        // output on the BSP. Acquire the transaction before injecting #GP.
+        let uart_deadline = crate::time::precise_time_nanos().saturating_add(100_000_000);
+        // LOOP_PROOF: mode=condition; reason=Each unsuccessful try releases its interrupt guard and checks the monotonic UART acquisition deadline.;
+        let mut interrupted_uart = None;
+        // LOOP_PROOF: mode=condition; reason=The bounded deadline or a successful UART transaction terminates acquisition, and every failed attempt yields with a monotonic time check.;
+        while interrupted_uart.is_none() && crate::time::precise_time_nanos() < uart_deadline {
+            interrupted_uart = crate::drivers::serial::FatalSerial::try_open();
+            if interrupted_uart.is_none() {
+                core::hint::spin_loop();
+            }
+        }
+        let Some(_interrupted_uart) = interrupted_uart else {
+            return RuntimeTestResult::fail("timed out acquiring the UART transaction");
         };
         // SAFETY: the selector names a GDT entry beyond this guest's table.
         // The failed load leaves DS unchanged and enters the real #GP gate.
