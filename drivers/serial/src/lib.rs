@@ -247,25 +247,6 @@ impl SerialRegisters {
 }
 
 impl SerialPort {
-    /// # Errors
-    ///
-    /// Returns `ReceiveUnavailable` if the admission check under the UART
-    /// lock fails and `NoData` if no byte is ready.
-    pub fn try_receive(&self, can_receive: impl FnOnce() -> bool) -> Result<u8, SerialError> {
-        let _transaction = self
-            .transaction
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !can_receive() {
-            return Err(SerialError::ReceiveUnavailable);
-        }
-        let registers = &self.registers;
-        if registers.line_status().is_data_ready() {
-            Ok(registers.port_at(reg::DATA).read())
-        } else {
-            Err(SerialError::NoData)
-        }
-    }
     /// Checks whether both the transmit FIFO and shift register are empty.
     ///
     /// Returns false if a concurrent UART transaction prevents the observation.
@@ -338,89 +319,7 @@ impl SerialPort {
         }
     }
 
-    /// Services UART interrupt causes while holding the sole register
-    /// transaction lock. Received bytes and pending transmit bytes cross the
-    /// driver boundary only through the supplied callbacks.
-    pub fn service_interrupt(
-        &self,
-        budget: SerialInterruptBudget,
-        mut receive: impl FnMut(u8) -> bool,
-        mut next_transmit: impl FnMut() -> Option<u8>,
-    ) -> SerialInterruptReport {
-        let _transaction = self
-            .transaction
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let registers = &self.registers;
-        let mut report = SerialInterruptReport::default();
-        let mut causes = 0usize;
 
-        // LOOP_PROOF: mode=bounded; reason=Each handled cause increments the counter and an empty interrupt status ends this admitted ISR budget.;
-        while causes < budget.causes {
-            // Reading a TX-empty IIR acknowledges that cause. A frame still
-            // waiting after the TX budget must retain its next notification.
-            if report.transmitted_bytes == budget.transmitted_bytes {
-                break;
-            }
-            let interrupt_id = registers.port_at(reg::IIR).read();
-            if (interrupt_id & 1) != 0 {
-                break;
-            }
-            causes += 1;
-
-            match interrupt_id & 0x0e {
-                0x02 => {
-                    // LOOP_PROOF: mode=bounded; reason=Each write consumes one byte of the admitted transmit budget and an empty source or nonready UART ends the batch.;
-                    while report.transmitted_bytes < budget.transmitted_bytes
-                        && registers.line_status().is_tx_ready()
-                    {
-                        let Some(byte) = next_transmit() else {
-                            registers
-                                .port_at(reg::IER)
-                                .write(SerialInterruptMode::Receive.register_value());
-                            break;
-                        };
-                        registers.port_at(reg::DATA).write(byte);
-                        report.transmitted_bytes += 1;
-                    }
-                }
-                0x04 | 0x0c => {
-                    // LOOP_PROOF: mode=bounded; reason=Every UART read increments delivered or dropped bytes toward the admitted receive budget and empty hardware ends the batch.;
-                    while report.received_bytes + report.dropped_bytes < budget.received_bytes {
-                        let status = registers.line_status();
-                        if !status.is_data_ready() {
-                            break;
-                        }
-                        let byte = registers.port_at(reg::DATA).read();
-                        if receive(byte) {
-                            report.received_bytes += 1;
-                        } else {
-                            report.dropped_bytes += 1;
-                        }
-                    }
-                }
-                0x06 => {
-                    let status = registers.line_status();
-                    if status.0
-                        & (LineStatus::OVERRUN_ERROR
-                            | LineStatus::PARITY_ERROR
-                            | LineStatus::FRAMING_ERROR
-                            | LineStatus::BREAK_INTERRUPT
-                            | LineStatus::FIFO_ERROR)
-                        != 0
-                    {
-                        report.line_errors += 1;
-                    }
-                }
-                _ => break,
-            }
-        }
-
-        report.budget_exhausted = causes == budget.causes
-            || report.received_bytes + report.dropped_bytes == budget.received_bytes
-            || report.transmitted_bytes == budget.transmitted_bytes;
-        report
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -481,21 +380,6 @@ impl SerialInterruptBudget {
             transmitted_bytes,
         })
     }
-}
-
-/// Observable progress made by one bounded interrupt service pass.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SerialInterruptReport {
-    /// Bytes accepted by the receive callback.
-    pub received_bytes: usize,
-    /// Bytes consumed from hardware but rejected by the receive callback.
-    pub dropped_bytes: usize,
-    /// Bytes obtained from the transmit callback and published to hardware.
-    pub transmitted_bytes: usize,
-    /// Line-status causes that reported one or more receive errors.
-    pub line_errors: usize,
-    /// At least one finite work dimension was fully consumed.
-    pub budget_exhausted: bool,
 }
 
 #[cfg(test)]
