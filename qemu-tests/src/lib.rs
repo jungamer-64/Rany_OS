@@ -142,6 +142,7 @@ fn fullboot_pr_required() {
     // Each profile owns its interrupt and topology requirements.
     for profile in [
         "boot-smoke",
+        "serial-shell",
         "fatal",
         "scheduler",
         "storage",
@@ -186,7 +187,7 @@ fn fullboot_nightly_cpu_hotplug() {
 }
 
 #[test]
-#[ignore = "manual/nightly heavy profile for Step9 power-cut + dual-transport kgdb checks"]
+#[ignore = "manual/nightly heavy profile for Step9 power-cut and serial KGDB checks"]
 fn fullboot_step9_heavy() {
     run_required_profile("step9-heavy");
 }

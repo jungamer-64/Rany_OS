@@ -61,6 +61,7 @@ pub enum RuntimeGroup {
 
 enum RuntimeTestBody {
     Sync(fn(Option<&str>) -> RuntimeTestResult),
+    KgdbSerial,
     FatalPageFault,
     StorageIntegration,
     IommuIntegration,
@@ -218,8 +219,28 @@ fn nightly_powercut_replay_smoke(_case_filter: Option<&str>) -> RuntimeTestResul
     RuntimeTestResult::pass()
 }
 
-fn nightly_dual_transport_kgdb_smoke(_case_filter: Option<&str>) -> RuntimeTestResult {
-    RuntimeTestResult::pass()
+async fn kgdb_serial_smoke() -> RuntimeTestResult {
+    if crate::drivers::serial::console_available() || crate::debug::gdb_stub::gdb_server().is_none()
+    {
+        return RuntimeTestResult::fail("KGDB did not take exclusive ownership of COM1");
+    }
+
+    let started = crate::time::best_effort_time_nanos();
+    // LOOP_PROOF: mode=bounded; reason=The peer must send an RSP packet within the timeout and attempt cap.;
+    for _ in 0..20_000 {
+        if crate::debug::gdb_stub::poll_once() {
+            return RuntimeTestResult::pass();
+        }
+        if crate::time::best_effort_time_nanos().saturating_sub(started)
+            >= 20 * crate::time::NANOS_PER_SEC
+        {
+            break;
+        }
+        if crate::task::sleep_ms(1).await.is_err() {
+            return RuntimeTestResult::fail("KGDB serial probe needs a running timer");
+        }
+    }
+    RuntimeTestResult::fail("no GDB request arrived over COM1")
 }
 
 async fn storage_integration_suite(_case_filter: Option<&str>) -> RuntimeTestResult {
@@ -479,8 +500,8 @@ static CASES: &[RuntimeTestCase] = &[
         group: RuntimeGroup::Step9Heavy,
     },
     RuntimeTestCase {
-        id: "nightly.step9.kgdb_dual_transport_smoke",
-        body: RuntimeTestBody::Sync(nightly_dual_transport_kgdb_smoke),
+        id: "nightly.step9.kgdb_serial_smoke",
+        body: RuntimeTestBody::KgdbSerial,
         tier: RuntimeTier::NightlyRequired,
         group: RuntimeGroup::Step9Heavy,
     },
@@ -708,6 +729,7 @@ fn profile_selects_case(profile: &str, case: &RuntimeTestCase) -> bool {
     } else if str_eq(profile, "nightly-required") {
         matches!(case.tier, RuntimeTier::NightlyRequired)
             && !matches!(case.group, RuntimeGroup::CpuHotplug)
+            && !matches!(case.body, RuntimeTestBody::KgdbSerial)
     } else if str_eq(profile, "boot-smoke") {
         matches!(case.group, RuntimeGroup::Boot)
     } else if str_eq(profile, "fatal") {
@@ -810,6 +832,7 @@ pub async fn run(profile: &str, case_filter: Option<&str>) -> RuntimeRunSummary 
 
         selected_any = true;
         let result = match case.body {
+            RuntimeTestBody::KgdbSerial => kgdb_serial_smoke().await,
             RuntimeTestBody::Sync(run) => run(nested_case_filter),
             #[cfg(feature = "qemu-test-export")]
             RuntimeTestBody::Performance(workload) => super::performance::run(workload).await,

@@ -91,6 +91,15 @@ exact = false
 serial = false
 
 [[package]]
+name = "serial_driver"
+tier = "pr-required"
+root_default = false
+run_ignored = false
+test_filter = ""
+exact = false
+serial = false
+
+[[package]]
 name = "ide_driver"
 tier = "pr-required"
 root_default = false

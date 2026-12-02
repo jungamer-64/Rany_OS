@@ -1,4 +1,5 @@
 mod qmp;
+mod serial_probe;
 
 pub use qmp::QmpError;
 
@@ -11,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use qmp::{DeviceDeleteOutcome, HotpluggedCpu, QmpClient};
+use serial_probe::{SerialExchange, SerialProbe};
 
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -215,6 +217,7 @@ pub enum RunError {
         memory_mb: u64,
     },
     QemuLaunch(std::io::Error),
+    SerialProbe(std::io::Error, Box<PathBuf>),
     Qmp {
         source: Box<QmpError>,
         log_path: Box<PathBuf>,
@@ -252,6 +255,11 @@ impl fmt::Display for RunError {
                 "MM profile needs two balanced CPU nodes with all slots online and at least 2MiB RAM (got initial={initial_cpus}, max={max_cpus}, RAM={memory_mb}MiB)"
             ),
             Self::QemuLaunch(err) => write!(f, "failed to launch qemu-system-x86_64: {err}"),
+            Self::SerialProbe(err, log) => write!(
+                f,
+                "COM1 exchange failed: {err} (serial log: {})",
+                log.display()
+            ),
             Self::Qmp {
                 source,
                 log_path,
@@ -484,6 +492,9 @@ fn fullboot_label(config: &RunConfig) -> String {
 
 fn kernel_cmdline(config: &RunConfig) -> String {
     let profile = config.profile.as_str();
+    if profile == "serial-shell" {
+        return String::from("shell=serial");
+    }
     let guest_profile = guest_profile(profile);
     let mut parts = vec![
         format!("run_integration={guest_profile}"),
@@ -494,8 +505,7 @@ fn kernel_cmdline(config: &RunConfig) -> String {
     }
     if profile == "step9-heavy" {
         parts.push(String::from("kgdb=on"));
-        parts.push(String::from("kgdb_transport=both"));
-        parts.push(String::from("kgdb_serial_exclusive=1"));
+        parts.push(String::from("kgdb_transport=serial"));
     }
     if let Some(case) = &config.case_filter {
         parts.push(format!("run_case={case}"));
@@ -1324,6 +1334,7 @@ fn poll_qemu(
     qemu_stderr_path: PathBuf,
     mut child: std::process::Child,
     qmp_client: Option<QmpClient>,
+    mut serial_probe: Option<SerialProbe>,
     mut boot_started: Option<Instant>,
 ) -> Result<RunReport, RunError> {
     let start = Instant::now();
@@ -1361,6 +1372,14 @@ fn poll_qemu(
             });
         }
 
+        if let Some(probe) = serial_probe.as_mut()
+            && let Err(error) = probe.advance(&log_path)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RunError::SerialProbe(error, Box::new(log_path)));
+        }
+        let serial_complete = serial_probe.as_ref().is_some_and(SerialProbe::is_complete);
         let fatal_complete = observed_fatal_report(config, &log_path);
         let status = child.try_wait();
         if let Some(started) = boot_started
@@ -1400,11 +1419,17 @@ fn poll_qemu(
                         qemu_stderr_path: Box::new(report.qemu_stderr_path),
                     });
                 }
+                if serial_probe.is_some() && !serial_complete {
+                    return Err(RunError::SerialProbe(
+                        std::io::Error::other("guest exited before the expected COM1 reply"),
+                        Box::new(report.log_path),
+                    ));
+                }
                 return Ok(report);
             }
-            Ok(None) if fatal_complete => {
-                // A terminal guest cannot complete through isa-debug-exit.
-                // The host owns teardown after observing its finished report.
+            Ok(None) if fatal_complete || config.profile == "serial-shell" && serial_complete => {
+                // The host owns teardown after observing the terminal report
+                // or the final response of an interactive shell session.
                 child.kill().map_err(RunError::QemuLaunch)?;
                 let status = child.wait().map_err(RunError::QemuLaunch)?;
                 return Ok(make_report(
@@ -1458,7 +1483,22 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
         .join(format!("fullboot-{label}-OVMF_VARS.fd"));
     std::fs::copy(&ovmf_vars_template, &vars_copy_path).map_err(RunError::QemuLaunch)?;
 
-    let serial_arg = format!("file:{}", log_path.display());
+    let serial_exchange = match config.profile.as_str() {
+        "serial-shell" => Some(SerialExchange::ShellHelp),
+        "step9-heavy"
+            if config
+                .case_filter
+                .as_deref()
+                .is_none_or(|case| case == "nightly.step9.kgdb_serial_smoke") =>
+        {
+            Some(SerialExchange::Kgdb)
+        }
+        _ => None,
+    };
+    let serial_probe = serial_exchange
+        .map(SerialProbe::bind)
+        .transpose()
+        .map_err(|error| RunError::SerialProbe(error, Box::new(log_path.clone())))?;
     let ovmf_code_arg = format!(
         "if=pflash,format=raw,readonly=on,file={}",
         ovmf_code.display()
@@ -1513,8 +1553,6 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
         .arg("none")
         .arg("-display")
         .arg("none")
-        .arg("-serial")
-        .arg(serial_arg)
         .arg("-device")
         .arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
         // The guest may reserve COM1 for KGDB. The debug-exit device must be
@@ -1528,6 +1566,17 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
         .arg(fat_arg)
         .stdout(Stdio::null())
         .stderr(Stdio::from(qemu_stderr_file));
+
+    if let Some(probe) = serial_probe.as_ref() {
+        let chardev = probe
+            .chardev_arg(&log_path)
+            .map_err(|error| RunError::SerialProbe(error, Box::new(log_path.clone())))?;
+        qemu_cmd.args(["-chardev", &chardev, "-serial", "chardev:com1"]);
+    } else {
+        qemu_cmd
+            .arg("-serial")
+            .arg(format!("file:{}", log_path.display()));
+    }
 
     qemu_cmd.args(&memory_args);
 
@@ -1604,6 +1653,7 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
         qemu_stderr_path,
         child,
         qmp_client,
+        serial_probe,
         boot_started,
     )
 }
