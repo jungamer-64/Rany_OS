@@ -1682,6 +1682,7 @@ mod tests {
             child.unwrap(),
             None,
             None,
+            None,
         );
 
         std::fs::remove_file(log_path).unwrap();
