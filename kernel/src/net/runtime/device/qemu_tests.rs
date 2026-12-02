@@ -1097,6 +1097,7 @@ fn tx_batch_preserves_queue_order_and_individual_outcomes(_runtime: NetRuntimeHa
 }
 
 fn stop_during_tx_batch_releases_only_unsubmitted_leases(runtime: NetRuntimeHandle) {
+    const FRAMES: usize = TX_SUBMISSION_BATCH + 1;
     let (_, driver) = fake_driver();
     let handle = unpublished_handle(
         runtime,
@@ -1107,8 +1108,8 @@ fn stop_during_tx_batch_releases_only_unsubmitted_leases(runtime: NetRuntimeHand
         },
     );
     let releases = Arc::new(AtomicUsize::new(0));
-    for index in 0..3 {
-        let packet = counted_packet_fixture(8, 0xb000 + index * 64, &releases);
+    for index in 0..FRAMES {
+        let packet = counted_packet_fixture(8, 0xb000 + index as u64 * 64, &releases);
         let frame = TxFrame::whole(PacketPayload::try_single(packet).expect("non-empty frame"));
         assert!(handle.transmit(frame, NetTxMeta::default()).is_ok());
     }
@@ -1136,14 +1137,17 @@ fn stop_during_tx_batch_releases_only_unsubmitted_leases(runtime: NetRuntimeHand
             2
         );
     }
-    assert_eq!(releases.load(Ordering::SeqCst), 2);
-    assert_eq!(handle.tx_stats().released_unsubmitted, 2);
-    assert_eq!(handle.tx_stats().driver_rejected, 0);
+    assert!(!handle.tx.has_queued(0));
+    assert_eq!(releases.load(Ordering::SeqCst), FRAMES - 1);
+    let stats = handle.tx_stats();
+    assert_eq!(stats.released_unsubmitted, (FRAMES - 1) as u64);
+    assert_eq!(stats.driver_rejected, 0);
+    assert_eq!(stats.released_by_stop, 0);
     shutdown
         .expect("shutdown began during submission")
         .finish()
         .expect("device quiesces");
-    assert_eq!(releases.load(Ordering::SeqCst), 3);
+    assert_eq!(releases.load(Ordering::SeqCst), FRAMES);
     assert_eq!(handle.tx_stats().released_by_stop, 1);
 }
 

@@ -678,29 +678,6 @@ impl NetPortTx {
         pending
     }
 
-    fn requeue_submitting(
-        &self,
-        queue: usize,
-        pending: ArrayVec<(SubmittingLease, NetTxMeta), TX_SUBMISSION_BATCH>,
-    ) {
-        if pending.is_empty() {
-            return;
-        }
-        let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
-        let mut leases = pending;
-        // LOOP_PROOF: mode=condition; reason=Each iteration consumes one lease from the fixed pending batch.;
-        while let Some((lease, meta)) = leases.pop() {
-            let index = slab
-                .slot_index(lease.id)
-                .expect("requeued submission must remain outstanding");
-            let slot = &mut slab.slots[index as usize];
-            slot.regions = lease.regions;
-            slot.meta = meta;
-            slot.state = TxSlotState::Queued;
-            slab.queued[queue].push_front(index);
-        }
-    }
-
     /// Offer up to one batch in queue order and publish the outcomes together.
     /// The port worker holds the driver gate from the first offer through
     /// publication. No lease-table lock is held during a driver call, which
@@ -712,7 +689,6 @@ impl NetPortTx {
     ) -> usize {
         let pending = self.take_queued_batch(queue);
         let mut submitted = ArrayVec::<_, TX_SUBMISSION_BATCH>::new();
-        let mut unsubmitted = ArrayVec::<_, TX_SUBMISSION_BATCH>::new();
         let mut pending = pending.into_iter();
         // LOOP_PROOF: mode=condition; reason=The iterator owns at most one fixed submission batch and each iteration consumes one lease.;
         while let Some((lease, meta)) = pending.next() {
@@ -721,18 +697,19 @@ impl NetPortTx {
             let stopping = matches!(outcome, TxSubmissionOutcome::PortStopping);
             submitted.push((lease, outcome));
             if stopping {
-                unsubmitted.extend(&mut pending);
                 break;
             }
-        }
-        if !unsubmitted.is_empty() {
-            self.requeue_submitting(queue, unsubmitted);
         }
         let count = submitted.len();
         if count != 0 {
             let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
             for (lease, outcome) in submitted {
                 self.publish_submission(&mut slab, lease, outcome);
+            }
+            // Shutdown drains the FIFOs. The worker retires the remaining
+            // leases it already removed from its FIFO before the stop.
+            for (lease, _) in pending {
+                self.publish_submission(&mut slab, lease, TxSubmissionOutcome::PortStopping);
             }
         }
         self.clear_active_submissions();
@@ -833,8 +810,8 @@ impl NetPortTx {
         }
     }
 
-    /// Stop admitting frames and release every lease not yet handed to the
-    /// driver. Leases the driver may access are kept.
+    /// Stop admitting frames and drain the FIFOs. A worker that already took a
+    /// batch releases its unsubmitted leases before leaving the driver gate.
     pub(crate) fn close_and_release_queued(&self) {
         let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
         slab.closed = true;
