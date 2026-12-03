@@ -20,7 +20,11 @@ ALL_CASES = (
     ("network", "network.zero_copy_benchmark", 4),
     ("iommu", "iommu.performance", 1),
 )
-ADDITIONAL_CASES = (("scheduler", "scheduler.direct_call_performance", 1),)
+ADDITIONAL_CASES = (
+    ("scheduler", "scheduler.direct_call_performance", 1),
+    ("scheduler", "scheduler.remote_handoff_performance", 4),
+    ("mm", "mm.heap_performance", 4),
+)
 CASE_CHOICES = ALL_CASES + ADDITIONAL_CASES
 
 

@@ -27,7 +27,9 @@ const PEER_TIMEOUT_MS: u64 = 30_000;
 pub(super) enum Case {
     DirectCall,
     Scheduler,
+    RemoteHandoff,
     Memory,
+    Heap,
     Ipc,
     Storage,
     Iommu,
@@ -37,7 +39,9 @@ pub(super) async fn run(case: Case) -> RuntimeTestResult {
     let result = match case {
         Case::DirectCall => direct_call(),
         Case::Scheduler => scheduler().await,
+        Case::RemoteHandoff => remote_handoff().await,
         Case::Memory => memory().await,
+        Case::Heap => heap(),
         Case::Ipc => ipc(),
         Case::Storage => storage().await,
         Case::Iommu => iommu(),
@@ -224,6 +228,78 @@ async fn scheduler_handoff(cpu: crate::cpu::CpuId) -> Result<(), &'static str> {
     }
     samples.report("scheduler_wake_resume", 1, 0);
     Ok(())
+}
+
+async fn remote_handoff() -> Result<(), &'static str> {
+    // The runtime test task stays pinned to its launch CPU for every sample.
+    let source = CurrentCpu::acquire()
+        .ok_or("remote handoff requires a bound source CPU")?
+        .id();
+    let topology = crate::cpu::snapshot();
+    let destination = topology
+        .online()
+        .iter()
+        .find(|&cpu| cpu != source)
+        .ok_or("remote handoff requires a second online CPU")?;
+
+    let signals = Arc::new((Signal::default(), Signal::default()));
+    let peer = Arc::clone(&signals);
+    task::spawn(
+        async move {
+            let mut previous = 0;
+            for _ in 0..WARMUP + SAMPLES {
+                let request = peer.0.changed(previous).await;
+                if request == u64::MAX {
+                    return;
+                }
+                previous = request;
+                peer.1.notify(request);
+            }
+        },
+        TaskOptions::pinned(destination),
+    )
+    .map_err(|_| "remote handoff peer admission failed")?;
+
+    let measurement = async {
+        let mut samples = Samples::new(SAMPLES);
+        for index in 0..WARMUP + SAMPLES {
+            let previous = index as u64;
+            let start = clock();
+            signals.0.notify(previous + 1);
+            if signals.1.changed(previous).await != previous + 1 {
+                return Err("remote handoff reply did not match the request");
+            }
+            if index >= WARMUP {
+                samples.record(clock().wrapping_sub(start));
+            }
+        }
+        samples.report("scheduler_remote_wake_roundtrip", 1, 0);
+        Ok(())
+    };
+    let result = task::with_timeout(measurement, PEER_TIMEOUT_MS).await;
+    signals.0.notify(u64::MAX);
+    match result {
+        TimeoutResult::Completed(result) => result,
+        _ => Err("remote handoff peer timed out"),
+    }
+}
+
+fn heap() -> Result<(), &'static str> {
+    const ALLOCATION_BYTES: usize = 64;
+    measure(
+        "heap_alloc_free_64b",
+        ALLOC_WARMUP,
+        ALLOC_SAMPLES,
+        ALLOCATION_BYTES,
+        || {
+            let mut allocation = Vec::<u8>::new();
+            allocation
+                .try_reserve_exact(ALLOCATION_BYTES)
+                .map_err(|_| "small heap allocation failed")?;
+            black_box(allocation.as_mut_ptr());
+            Ok(())
+        },
+    )
 }
 
 async fn memory() -> Result<(), &'static str> {

@@ -360,6 +360,20 @@ static CASES: &[RuntimeTestCase] = &[
     },
     #[cfg(feature = "qemu-test-export")]
     RuntimeTestCase {
+        id: "scheduler.remote_handoff_performance",
+        body: RuntimeTestBody::Performance(super::performance::Case::RemoteHandoff),
+        tier: RuntimeTier::NightlyRequired,
+        group: RuntimeGroup::Scheduler,
+    },
+    #[cfg(feature = "qemu-test-export")]
+    RuntimeTestCase {
+        id: "mm.heap_performance",
+        body: RuntimeTestBody::Performance(super::performance::Case::Heap),
+        tier: RuntimeTier::NightlyRequired,
+        group: RuntimeGroup::Memory,
+    },
+    #[cfg(feature = "qemu-test-export")]
+    RuntimeTestCase {
         id: "mm.performance",
         body: RuntimeTestBody::Performance(super::performance::Case::Memory),
         tier: RuntimeTier::NightlyRequired,
