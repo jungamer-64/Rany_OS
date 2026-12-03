@@ -1029,9 +1029,8 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "std")]
-    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
-    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    #[cfg(all(feature = "std", panic = "unwind"))]
+    #[test]
     fn handler_unwind_reports_unknown_execution_and_closes_pending_commands() {
         let queue = CommandQueue::new(None).expect("queue admission");
         let running = queue

@@ -46,6 +46,18 @@ features = ["std"]
 panic = "unwind"
 
 [[package]]
+name = "rany_kernel"
+tier = "pr-required"
+root_default = false
+run_ignored = false
+test_filter = "io::iommu::runtime::command::queue::tests::handler_unwind_reports_unknown_execution_and_closes_pending_commands"
+exact = true
+serial = false
+mode = "hybrid"
+features = ["std"]
+panic = "unwind"
+
+[[package]]
 name = "qemu_runner"
 tier = "pr-required"
 root_default = false
