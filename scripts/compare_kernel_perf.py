@@ -2,6 +2,7 @@
 """Collect interleaved release full-boot measurements from two worktrees."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -59,29 +60,75 @@ def read_metrics(output, serial):
     return metrics
 
 
-def collect(root, case, log_base):
-    profile, case_id, cpus = case
+@contextmanager
+def open_runner(root, log_path):
     env = os.environ | {
         "QEMU_TEST_ACCEL": os.environ.get("QEMU_TEST_ACCEL", "tcg"),
         "QEMU_TEST_KERNEL_RELEASE": "1",
-        "QEMU_TEST_SMP": str(cpus),
-        "QEMU_TEST_MAX_CPUS": str(cpus),
-        "QEMU_TEST_TIMEOUT_SECS": "600" if profile == "network" else "240",
     }
-    command = ["cargo", "run", "--locked", "-p", "qemu_runner", "--", profile, case_id]
-    run = subprocess.run(
-        command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        encoding="utf-8", errors="replace",
-    )
-    log_base.with_suffix(".runner.log").write_text(run.stdout, encoding="utf-8")
-    if run.returncode:
-        raise RuntimeError(f"{case_id} SMP={cpus} failed, see {log_base.with_suffix('.runner.log')}")
-    serial_path = re.search(r"\(log: ([^\r\n]+)\)\s*$", run.stdout)
+    command = ["cargo", "run", "--locked", "-p", "qemu_runner", "--", "--benchmark-session"]
+    with subprocess.Popen(
+        command, cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+    ) as process:
+        try:
+            startup = []
+            for line in process.stdout:
+                if line.strip() == "[benchmark-session] ready":
+                    break
+                startup.append(line)
+            else:
+                log_path.write_text("".join(startup), encoding="utf-8")
+                raise RuntimeError(f"benchmark runner failed to start, see {log_path}")
+            log_path.write_text("".join(startup), encoding="utf-8")
+
+            def run_case(profile, case_id, cpus, timeout, trial_log):
+                with trial_log.open("w", encoding="utf-8", buffering=1) as log:
+                    process.stdin.write(f"{profile}\t{case_id}\t{cpus}\t{timeout}\n")
+                    process.stdin.flush()
+                    for line in process.stdout:
+                        if line.strip() == "[benchmark-session] passed":
+                            return 0
+                        if line.strip() == "[benchmark-session] failed":
+                            break
+                        log.write(line)
+                return 1
+
+            yield run_case
+        finally:
+            process.stdin.close()
+
+
+def collect(root, case, log_base, runner=None):
+    profile, case_id, cpus = case
+    timeout = 600 if profile == "network" else 240
+    trial_log = log_base.with_suffix(".runner.log")
+    if runner is None:
+        env = os.environ | {
+            "QEMU_TEST_ACCEL": os.environ.get("QEMU_TEST_ACCEL", "tcg"),
+            "QEMU_TEST_KERNEL_RELEASE": "1",
+            "QEMU_TEST_SMP": str(cpus),
+            "QEMU_TEST_MAX_CPUS": str(cpus),
+            "QEMU_TEST_TIMEOUT_SECS": str(timeout),
+        }
+        command = ["cargo", "run", "--locked", "-p", "qemu_runner", "--", profile, case_id]
+        run = subprocess.run(
+            command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding="utf-8", errors="replace",
+        )
+        returncode, output = run.returncode, run.stdout
+        trial_log.write_text(output, encoding="utf-8")
+    else:
+        returncode = runner(profile, case_id, cpus, timeout, trial_log)
+        output = trial_log.read_text(encoding="utf-8")
+    if returncode:
+        raise RuntimeError(f"{case_id} SMP={cpus} failed, see {trial_log}")
+    serial_path = re.search(r"\(log: ([^\r\n]+)\)\s*$", output)
     if not serial_path:
         raise RuntimeError(f"{case_id}: runner did not report its serial log")
     serial = Path(serial_path[1]).read_text(encoding="utf-8", errors="replace")
     log_base.with_suffix(".serial.log").write_text(serial, encoding="utf-8")
-    metrics = read_metrics(run.stdout, serial)
+    metrics = read_metrics(output, serial)
     if not metrics:
         raise RuntimeError(f"{case_id}: no performance results in {log_base.with_suffix('.serial.log')}")
     elf = root / "target" / "x86_64-exorust" / "release" / "exorust_kernel"
@@ -119,6 +166,10 @@ def main():
     parser.add_argument("--case", action="append", choices=sorted({case for _, case, _ in CASE_CHOICES}))
     parser.add_argument("--pairs", type=int, default=5)
     parser.add_argument("--noise-pairs", type=int, default=2)
+    parser.add_argument(
+        "--reuse-runner", action="store_true",
+        help="reuse a full-boot runner per worktree and boot a fresh guest for each trial",
+    )
     args = parser.parse_args()
     if args.pairs < 1 or args.noise_pairs < 0:
         parser.error("require at least one comparison pair and nonnegative noise-pairs")
@@ -129,13 +180,23 @@ def main():
     if args.case:
         selected = [
             case
+            for requested in dict.fromkeys(args.case)
             for case in CASE_CHOICES
-            if case[1] in args.case and (args.suite == "all" or case[0] == "scheduler")
+            if case[1] == requested and (args.suite == "all" or case[0] == "scheduler")
         ]
     else:
         selected = list(SCHEDULER if args.suite == "scheduler" else ALL_CASES)
     if not selected:
         parser.error("--case did not select any case in the requested suite")
+    with ExitStack() as sessions:
+        runners = {}
+        if args.reuse_runner:
+            for side, root in roots.items():
+                runners[side] = sessions.enter_context(open_runner(root, output / f"runner-{side}.log"))
+        compare_cases(selected, args, roots, output, report, runners)
+
+
+def compare_cases(selected, args, roots, output, report, runners):
     for case in selected:
         _, name, cpus = case
         label = f"{name.replace('.', '-')}-smp{cpus}"
@@ -146,7 +207,7 @@ def main():
                 key = "b" if side == "b" else "a"
                 print(f"{label} {kind} {index + 1} {side}", flush=True)
                 stem = output / f"{label}-{kind}-{index + 1}-{side}"
-                results[side] = collect(roots[key], case, stem)
+                results[side] = collect(roots[key], case, stem, runners.get(key))
             return tuple(results[side] for side in sides)
 
         noise = [run_pair("noise", index, ("a1", "a2")) for index in range(args.noise_pairs)]
