@@ -476,74 +476,6 @@ impl CommandQueue {
         self.with_receiver(|_| ())
     }
 
-    /// Allocate a free slot index or return None if none available now
-    fn alloc_slot(&self) -> Option<usize> {
-        if self.is_poisoned() {
-            return None;
-        }
-        let n = self.slots.len();
-        // First pass: preferentially reclaim completed slots (state == 2)
-        let start = self.next_alloc.fetch_add(1, Ordering::Relaxed) % n;
-        for i in 0..n {
-            let idx = (start + i) % n;
-            if self.slots[idx]
-                .state
-                .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                // Clear stale result and canceled flag and return this slot
-                self.slots[idx].result.store(0, Ordering::Release);
-                self.slots[idx].canceled.store(0, Ordering::Release);
-                // Metrics: reclaimed completed slot
-                self.reclaimed_count.fetch_add(1, Ordering::Relaxed);
-                return Some(idx);
-            }
-        }
-
-        // Second pass: try to acquire a fresh free slot (0 -> 1)
-        let mut backoff = Backoff::new();
-        for _ in 0..n {
-            let idx = self.next_alloc.fetch_add(1, Ordering::Relaxed) % n;
-            if self.slots[idx].try_acquire() {
-                return Some(idx);
-            }
-            backoff.snooze();
-        }
-        None
-    }
-
-    /// Non-blocking attempt to allocate a slot; useful for async submit futures
-    fn try_alloc_slot(&self) -> Option<usize> {
-        if self.is_poisoned() {
-            return None;
-        }
-        let n = self.slots.len();
-        let start = self.next_alloc.fetch_add(1, Ordering::Relaxed) % n;
-        // First pass: try to reclaim any completed slots (2 -> 1)
-        for i in 0..n {
-            let idx = (start + i) % n;
-            if self.slots[idx]
-                .state
-                .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                self.slots[idx].result.store(0, Ordering::Release);
-                self.slots[idx].canceled.store(0, Ordering::Release);
-                // Metrics: reclaimed completed slot
-                self.reclaimed_count.fetch_add(1, Ordering::Relaxed);
-                return Some(idx);
-            }
-        }
-        // Second pass: try to acquire a fresh slot (0 -> 1)
-        for _i in 0..n {
-            let idx = self.next_alloc.fetch_add(1, Ordering::Relaxed) % n;
-            if self.slots[idx].try_acquire() {
-                return Some(idx);
-            }
-        }
-        None
-    }
-
     /// Notify tasks waiting for a free slot
     fn notify_slot_available(&self) {
         self.slot_waiter.wake();
@@ -1161,6 +1093,27 @@ mod tests {
             assert_eq!(completion.wait_blocking(), RESULT_OK);
             assert_eq!(worker.join().expect("worker join failed"), 1);
         });
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn completion_keeps_its_result_until_observed() {
+        use core::future::Future;
+        let queue = CommandQueue::new(None).expect("queue admission");
+        let mut first = queue
+            .submit(IommuCommandKind::InvalidateIotlbDomain { domain: 1 })
+            .expect("first submission");
+        assert_eq!(queue.process_once(|_| Err(())), 1);
+        let second = queue
+            .submit(IommuCommandKind::InvalidateIotlbDomain { domain: 2 })
+            .expect("second submission");
+        assert_eq!(queue.process_once(|_| Ok(0)), 1);
+        assert_eq!(second.wait_blocking(), RESULT_OK);
+        let mut context = Context::from_waker(core::task::Waker::noop());
+        assert_eq!(
+            Pin::new(&mut first).poll(&mut context),
+            Poll::Ready(RESULT_HW_ERR)
+        );
     }
 
     // Ensure `CommandCompletion` works as a Future (wakes properly)
