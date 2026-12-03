@@ -564,12 +564,6 @@ impl SchedulerState {
             })
     }
 
-    fn has_pending_wake(&self) -> bool {
-        self.tasks
-            .values()
-            .any(|entry| entry.record.wake.is_pending())
-    }
-
     /// Returns the CPU to notify after publishing the ready state. A wake
     /// during poll is deferred to finish_poll so a future is never polled twice.
     fn apply_wake(&mut self, slot: usize) -> Option<CpuId> {
@@ -601,26 +595,6 @@ impl SchedulerState {
                 Some(cpu)
             }
         }
-    }
-
-    fn apply_pending_wakes(&mut self) -> CpuSet {
-        let mut pending = [None; super::config::SCHEDULER_CONFIG.max_tasks];
-        let mut count = 0;
-        for entry in self.tasks.values() {
-            if entry.record.wake.take_pending() {
-                pending[count] = Some(entry.record.stack.slot());
-                count += 1;
-            }
-        }
-        let mut notified = CpuSet::empty_possible();
-        for slot in pending.into_iter().take(count).flatten() {
-            if let Some(cpu) = self.apply_wake(slot) {
-                notified
-                    .insert(cpu)
-                    .unwrap_or_else(|_| panic!("wake target exceeds CPU capacity"));
-            }
-        }
-        notified
     }
 
     fn take_ready(&mut self, cpu: CpuId) -> Option<ScheduledTask> {
