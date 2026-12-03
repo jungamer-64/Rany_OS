@@ -589,20 +589,23 @@ pub fn dealloc_frame(frame: PhysicalAllocation) {
         && let Some(cpu) = crate::cpu::CurrentCpu::acquire()
     {
         let mut pending = Some(frame);
-        let mut returned = [const { None }; FRAME_BATCH];
-        cpu.with_frame_cache(|cache| {
-            if cache.pages.len == FRAME_CACHE_CAPACITY {
-                returned = core::array::from_fn(|_| cache.pages.pop(None));
+        let returned = cpu
+            .with_frame_cache(|cache| {
+                let returned = (cache.pages.len == FRAME_CACHE_CAPACITY)
+                    .then(|| core::array::from_fn::<_, FRAME_BATCH, _>(|_| cache.pages.pop(None)));
+                pending = cache
+                    .pages
+                    .push(pending.take().expect("pending frame"))
+                    .err();
+                returned
+            })
+            .flatten();
+        // Shared occupancy and its counters are touched after releasing the
+        // CPU-local borrow. A non-full cache produces no return batch.
+        if let Some(batch) = returned {
+            for frame in batch.into_iter().flatten() {
+                frame.release();
             }
-            pending = cache
-                .pages
-                .push(pending.take().expect("pending frame"))
-                .err();
-        });
-        // Shared occupancy and its counters are touched outside the CPU
-        // borrow, only when a full magazine returns its 32-page batch.
-        for frame in returned.into_iter().flatten() {
-            frame.release();
         }
         if let Some(frame) = pending {
             frame.release();
