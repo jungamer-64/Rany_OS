@@ -66,6 +66,49 @@ impl WakeSlot {
 static WAKE_SLOTS: [WakeSlot; SCHEDULER_CONFIG.max_tasks] =
     [const { WakeSlot::new() }; SCHEDULER_CONFIG.max_tasks];
 static WAKE_REVISION: AtomicU64 = AtomicU64::new(0);
+pub(super) static PENDING_WAKES: PendingWakeSlots = PendingWakeSlots::new();
+
+const WAKE_WORDS: usize = SCHEDULER_CONFIG.max_tasks.div_ceil(u64::BITS as usize);
+
+/// Index into the generation-checked wake slots. A poll or retirement can
+/// consume a wake before its index bit is drained, so a bit only nominates
+/// a slot for inspection and never authorizes a wake on its own.
+pub(super) struct PendingWakeSlots([AtomicU64; WAKE_WORDS]);
+
+impl PendingWakeSlots {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; WAKE_WORDS])
+    }
+
+    fn publish(&self, slot: usize) {
+        let bits = u64::BITS as usize;
+        self.0[slot / bits].fetch_or(1 << (slot % bits), Ordering::Release);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.iter().all(|word| word.load(Ordering::Acquire) == 0)
+    }
+
+    pub(super) fn drain(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(index, word)| {
+            // The exchange partitions concurrent publications between this
+            // drain and the next one and acquires each indexed slot update.
+            let mut pending = if word.load(Ordering::Relaxed) == 0 {
+                0
+            } else {
+                word.swap(0, Ordering::Acquire)
+            };
+            core::iter::from_fn(move || {
+                if pending == 0 {
+                    return None;
+                }
+                let bit = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                Some(index * u64::BITS as usize + bit)
+            })
+        })
+    }
+}
 
 /// Owned by exactly one published task record. Dropping it invalidates every
 /// previously cloned waker before the stack arena slot can be reused.
@@ -168,6 +211,7 @@ fn wake_token(token: usize) {
             )
             .is_ok()
         {
+            PENDING_WAKES.publish(slot);
             WAKE_REVISION.fetch_add(1, Ordering::Release);
             return;
         }
@@ -192,9 +236,28 @@ static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_waker, wake, wake_by_r
 
 #[cfg(test)]
 mod tests {
-    use super::{AssignedTaskId, MAX_TASK_ID, WakeLease};
+    use super::{AssignedTaskId, MAX_TASK_ID, PendingWakeSlots, WakeLease};
     use core::sync::atomic::{AtomicU64, Ordering};
     use kernel_api::resource::task::SpawnError;
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn draining_wakes_retains_republication_after_the_word_was_taken() {
+        let index = PendingWakeSlots::new();
+        index.publish(3);
+        index.publish(3);
+        index.publish(64);
+        let mut batch = index.drain();
+        assert_eq!(batch.next(), Some(3));
+        index.publish(3);
+        assert_eq!(batch.next(), Some(64));
+        assert_eq!(batch.next(), None);
+        assert!(!index.is_empty());
+        let mut batch = index.drain();
+        assert_eq!(batch.next(), Some(3));
+        assert_eq!(batch.next(), None);
+        assert!(index.is_empty());
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]

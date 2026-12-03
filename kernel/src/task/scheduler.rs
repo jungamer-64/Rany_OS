@@ -16,7 +16,7 @@ use crate::sync::PoisonLock;
 
 use super::context::TaskContext;
 use super::stack::{StackError, TaskStack};
-use super::waker::{AssignedTaskId, WakeLease, wake_revision};
+use super::waker::{AssignedTaskId, PENDING_WAKES, WakeLease, wake_revision};
 use super::{ExecutionContext, TaskId};
 
 pub use kernel_api::resource::task::{
@@ -1139,11 +1139,26 @@ impl TaskRuntime {
     }
 
     fn process_pending_wakes(&self) {
-        let targets = self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .apply_pending_wakes();
+        if PENDING_WAKES.is_empty() {
+            return;
+        }
+        let targets = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut targets = CpuSet::empty_possible();
+            for slot in PENDING_WAKES.drain() {
+                if state
+                    .tasks
+                    .at_slot(slot)
+                    .is_some_and(|entry| entry.record.wake.take_pending())
+                    && let Some(cpu) = state.apply_wake(slot)
+                {
+                    targets
+                        .insert(cpu)
+                        .unwrap_or_else(|_| panic!("wake target exceeds CPU capacity"));
+                }
+            }
+            targets
+        };
         for cpu in targets.iter() {
             notify_target(cpu);
         }
@@ -1151,7 +1166,7 @@ impl TaskRuntime {
 
     fn idle_work(&self, cpu: CpuId) -> bool {
         match self.state.try_lock() {
-            Ok(state) => state.has_ready(cpu) || state.has_pending_wake(),
+            Ok(state) => state.has_ready(cpu) || !PENDING_WAKES.is_empty(),
             Err(crate::sync::poison_lock::TryLockError::WouldBlock) => true,
             Err(crate::sync::poison_lock::TryLockError::Poisoned(_)) => {
                 panic!("scheduler state is poisoned during idle transition")
