@@ -299,8 +299,8 @@ pub fn domain_depth_and_root_physical_address_smoke() -> bool {
 }
 
 pub mod wave3 {
-    pub fn cmdqueue_reclaim_completed_slot_smoke() -> bool {
-        crate::io::iommu::runtime::command::queue::qemu_smoke_reclaim_completed_slot()
+    pub fn cmdqueue_retire_abandoned_completion_smoke() -> bool {
+        crate::io::iommu::runtime::command::queue::qemu_smoke_retire_abandoned_completion()
     }
 
     pub async fn cmdqueue_cancel_queued_command_smoke() -> bool {

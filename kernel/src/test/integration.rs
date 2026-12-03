@@ -656,7 +656,7 @@ pub async fn test_iommu() -> IntegrationTestSuite {
 
     #[cfg(feature = "qemu-test-export")]
     suite.add_result(run_test("iommu_command_completion_retirement", || {
-        if crate::io::iommu::runtime::command::queue::qemu_smoke_reclaim_completed_slot() {
+        if crate::io::iommu::runtime::command::queue::qemu_smoke_retire_abandoned_completion() {
             Ok(String::from(
                 "Node-local completion storage retired through its command consumer",
             ))

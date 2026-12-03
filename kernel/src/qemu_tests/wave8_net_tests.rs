@@ -457,8 +457,8 @@ pub fn graphics_wave6_bench_draw_text_bulk_smoke() -> bool {
     crate::graphics::framebuffer::qemu_tests::wave6_bench_draw_text_bulk_smoke()
 }
 
-pub fn iommu_cmdqueue_reclaim_completed_slot_smoke() -> bool {
-    crate::io::iommu::qemu_tests::wave3::cmdqueue_reclaim_completed_slot_smoke()
+pub fn iommu_cmdqueue_retire_abandoned_completion_smoke() -> bool {
+    crate::io::iommu::qemu_tests::wave3::cmdqueue_retire_abandoned_completion_smoke()
 }
 
 pub async fn iommu_cmdqueue_cancel_queued_command_smoke() -> bool {

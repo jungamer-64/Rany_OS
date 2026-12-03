@@ -497,11 +497,10 @@ impl AmdIommuDriver {
 
         if let Some(cq) = self.command_queue.as_ref() {
             log::info!(
-                "[IOMMU][AMD-Vi] CQ: processed={} cancelled={} cancel_attempts={} reclaimed={} backpressure={}",
+                "[IOMMU][AMD-Vi] CQ: processed={} cancelled={} cancel_attempts={} backpressure={}",
                 cq.processed_total(),
                 cq.cancelled_total(),
                 cq.cancel_attempts_total(),
-                cq.reclaimed_total(),
                 cq.send_backpressure_total()
             );
         } else {

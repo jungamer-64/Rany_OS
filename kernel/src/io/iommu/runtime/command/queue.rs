@@ -7,17 +7,16 @@
 // The service host processes bounded batches and wakes admitted waiters.
 // Completion metadata is CPU-only and is never published to a device.
 
-use crate::sync::PoisonLock;
 use crate::sync::atomic_waker::AtomicWaker;
 use crate::sync::lockfree::Backoff;
 use crate::sync::lockfree::DEFAULT_QUEUE_SIZE;
-use crate::sync::lockfree::MpscRingBuffer;
+use crate::sync::{Mutex, PoisonLock, WakerQueue};
 use core::future::poll_fn;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
-use core::task::{Context, Poll};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
 
-use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::io::iommu::types::IommuError;
@@ -30,32 +29,33 @@ pub enum IommuCommandKind {
     // TODO: PRQ/QR ops etc.
 }
 
-/// A command pushed onto the queue
-#[derive(Debug, Clone)]
-pub struct IommuCommand {
-    pub kind: IommuCommandKind,
-    pub slot_idx: usize,
+#[derive(Debug)]
+struct IommuCommand {
+    kind: IommuCommandKind,
+    slot: CompletionSlotId,
 }
 
-/// Completion slot for commands
-pub struct CompletionSlot {
-    /// 0 = free, 1 = pending, 2 = done
-    state: AtomicU8,
-    /// result code (0 = Ok, negative for error)
-    result: AtomicI32,
-    /// cancellation flag (0 = normal, 1 = canceled)
-    canceled: AtomicU8,
-    waker: AtomicWaker,
+#[derive(Clone, Copy, Debug)]
+struct CompletionSlotId(usize);
+
+enum Observer {
+    Attached(Option<Waker>),
+    Abandoned,
 }
 
-impl core::fmt::Debug for CompletionSlot {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("CompletionSlot")
-            .field("state", &self.state.load(Ordering::Relaxed))
-            .field("result", &self.result.load(Ordering::Relaxed))
-            .field("canceled", &self.canceled.load(Ordering::Relaxed))
-            .field("waker", &"<AtomicWaker>")
-            .finish()
+enum CompletionState {
+    Free,
+    Queued(Option<Waker>),
+    Cancelled(Observer),
+    Running(Observer),
+    Finished(i32),
+}
+
+struct CompletionSlot(Mutex<CompletionState>);
+
+impl CompletionSlot {
+    fn new() -> Self {
+        Self(Mutex::new(CompletionState::Free))
     }
 }
 
@@ -64,205 +64,172 @@ const RESULT_OK: i32 = 0;
 const RESULT_HW_ERR: i32 = -1;
 const RESULT_CANCELLED: i32 = -2;
 const RESULT_TIMEOUT: i32 = -3;
-pub(crate) const RESULT_POISONED: i32 = -4;
+const RESULT_POISONED: i32 = -4;
+const RESULT_INTERRUPTED: i32 = -5;
 const MAX_COMPLETION_SPINS: usize = DEFAULT_QUEUE_SIZE * 256;
 const MAX_SUBMIT_RETRIES: usize = DEFAULT_QUEUE_SIZE * 4;
 const WAIT_WARN_INTERVAL: usize = DEFAULT_QUEUE_SIZE * 16;
-const SLOT_STATE_POISONING: u8 = 3;
+const SLOTS_PER_WORD: usize = u64::BITS as usize;
+const FREE_SLOT_WORDS: usize = DEFAULT_QUEUE_SIZE.div_ceil(SLOTS_PER_WORD);
+const PENDING_CAPACITY: usize = DEFAULT_QUEUE_SIZE - 1;
 
-#[inline]
-#[cfg(test)]
-const fn bounded_channel_capacity() -> usize {
-    DEFAULT_QUEUE_SIZE - 1
-}
+/// Free bits can be claimed by competing producers. Only a transition to
+/// CompletionState::Free returns capacity, after the worker and observer have
+/// relinquished access to the record.
+struct FreeCompletionSlots([AtomicU64; FREE_SLOT_WORDS]);
 
-#[inline]
-fn reset_slot_to_free(slot: &CompletionSlot) {
-    slot.result.store(0, Ordering::Release);
-    slot.canceled.store(0, Ordering::Release);
-    slot.state.store(0, Ordering::Release);
-}
-
-#[inline]
-fn take_completed_result(slot: &CompletionSlot) -> Option<i32> {
-    if slot.state.load(Ordering::Acquire) != 2 {
-        return None;
-    }
-    let result = slot.result.load(Ordering::Acquire);
-    reset_slot_to_free(slot);
-    Some(result)
-}
-
-#[inline]
-fn take_completed_result_and_notify(slot: &CompletionSlot, queue: &CommandQueue) -> Option<i32> {
-    let result = take_completed_result(slot)?;
-    queue.notify_slot_available();
-    Some(result)
-}
-
-impl CompletionSlot {
-    pub fn new() -> Self {
-        Self {
-            state: AtomicU8::new(0),
-            result: AtomicI32::new(0),
-            canceled: AtomicU8::new(0),
-            waker: AtomicWaker::new(),
-        }
+impl FreeCompletionSlots {
+    fn new() -> Self {
+        Self(core::array::from_fn(|index| {
+            let slots = (DEFAULT_QUEUE_SIZE - index * SLOTS_PER_WORD).min(SLOTS_PER_WORD);
+            AtomicU64::new(u64::MAX >> (SLOTS_PER_WORD - slots))
+        }))
     }
 
-    #[inline]
-    pub fn try_acquire(&self) -> bool {
-        let ok = self
-            .state
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok();
-        if ok {
-            // reset canceled flag to be safe
-            self.canceled.store(0, Ordering::Release);
-        }
-        ok
+    fn reserve(&self) -> Option<CompletionSlotId> {
+        self.0.iter().enumerate().find_map(|(index, word)| {
+            let previous = word
+                .try_update(Ordering::Acquire, Ordering::Relaxed, |free| {
+                    free.checked_sub(1).map(|remaining| free & remaining)
+                })
+                .ok()?;
+            Some(CompletionSlotId(
+                index * SLOTS_PER_WORD + previous.trailing_zeros() as usize,
+            ))
+        })
     }
 
-    #[inline]
-    pub fn complete(&self, code: i32) {
-        self.result.store(code, Ordering::Release);
-        self.state.store(2, Ordering::Release);
-        self.waker.wake();
-    }
-
-    #[inline]
-    fn complete_poisoned(&self) -> bool {
-        if self
-            .state
-            .compare_exchange(1, SLOT_STATE_POISONING, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return false;
-        }
-
-        self.result.store(RESULT_POISONED, Ordering::Release);
-        self.state.store(2, Ordering::Release);
-        self.waker.wake();
-        true
-    }
-
-    #[inline]
-    #[cfg(any(test, feature = "qemu-test-export"))]
-    pub fn wait_result_spin(&self) -> i32 {
-        let mut backoff = Backoff::new();
-        for _ in 0..MAX_COMPLETION_SPINS {
-            if let Some(result) = take_completed_result(self) {
-                return result;
-            }
-            backoff.spin();
-        }
-        RESULT_TIMEOUT
-    }
-
-    #[inline]
-    pub fn is_canceled(&self) -> bool {
-        self.canceled.load(Ordering::Acquire) != 0
-    }
-
-    #[inline]
-    pub fn cancel(&self) -> bool {
-        // Can't cancel if already completed
-        if self.state.load(Ordering::Acquire) == 2 {
-            return false;
-        }
-        self.canceled
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
+    fn release(&self, slot: CompletionSlotId) {
+        let bit = 1 << (slot.0 % SLOTS_PER_WORD);
+        let previous = self.0[slot.0 / SLOTS_PER_WORD].fetch_or(bit, Ordering::Release);
+        assert_eq!(previous & bit, 0, "completion slot released twice");
     }
 }
 
-/// Completion object returned for a submitted command.
+enum CompletionNotice {
+    Observe(Option<Waker>),
+    Release,
+}
+
+enum CommandStart {
+    Execute,
+    Cancel(CompletionNotice),
+    Closed,
+}
+
+enum SubmitFailure {
+    Full(IommuCommandKind),
+    Closed,
+}
+
+/// Returning from the handler is the execution boundary. Unwinding through
+/// that boundary preserves the uncertain outcome and closes the queue.
+struct RunningCommand<'a> {
+    queue: &'a CommandQueue,
+    slot: Option<CompletionSlotId>,
+}
+
+impl RunningCommand<'_> {
+    fn complete(mut self, result: i32) {
+        let slot = self.slot.take().expect("running command slot");
+        self.queue.finish_command(slot, result);
+    }
+}
+
+impl Drop for RunningCommand<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            self.queue.poison();
+            self.queue.finish_command(slot, RESULT_INTERRUPTED);
+        }
+    }
+}
+
+/// One observer owns the result until it is consumed or explicitly abandoned.
+/// The worker independently retains its slot until processing terminates.
 pub struct CommandCompletion<'a> {
-    slot_idx: usize,
+    slot: Option<CompletionSlotId>,
     queue: &'a CommandQueue,
 }
 
 impl CommandCompletion<'_> {
-    /// Blocking wait until command completes.
-    pub fn wait_blocking(&self) -> i32 {
-        let slot = &self.queue.slots[self.slot_idx];
-        let mut backoff = Backoff::new();
-        for spins in 0..MAX_COMPLETION_SPINS {
-            if let Some(result) = take_completed_result_and_notify(slot, self.queue) {
-                return result;
+    fn observe(&mut self, waker: Option<Waker>) -> Poll<i32> {
+        let Some(slot) = self.slot else {
+            panic!("a consumed completion cannot be polled");
+        };
+        let mut state = self.queue.slots[slot.0].0.lock();
+        let stored_waker = match &mut *state {
+            CompletionState::Finished(result) => {
+                let result = *result;
+                *state = CompletionState::Free;
+                drop(state);
+                self.slot = None;
+                self.queue.release_slot(slot);
+                return Poll::Ready(result);
             }
-            if spins > 0 && spins % WAIT_WARN_INTERVAL == 0 {
-                crate::io::log::early_print("[IOMMU] wait_blocking still pending\n");
-            }
-            backoff.spin();
-        }
-        RESULT_TIMEOUT
+            CompletionState::Queued(stored)
+            | CompletionState::Cancelled(Observer::Attached(stored))
+            | CompletionState::Running(Observer::Attached(stored)) => stored,
+            _ => panic!("completion observer lost its slot"),
+        };
+        let old_waker = waker.and_then(|waker| stored_waker.replace(waker));
+        drop(state);
+        drop(old_waker);
+        Poll::Pending
     }
 
-    /// Synchronous wait that also acts as a worker to drain the queue.
-    pub fn wait_sync_with_worker<F>(&self, q: &CommandQueue, mut handler: F) -> i32
-    where
-        F: FnMut(&IommuCommandKind) -> Result<i32, ()>,
-    {
-        let slot = &self.queue.slots[self.slot_idx];
+    /// Consumes the completion. A timed-out command that already started
+    /// retains its worker-owned slot until the handler returns.
+    pub fn wait_blocking(self) -> i32 {
+        self.wait(|| false)
+    }
+
+    fn wait(mut self, mut drive_worker: impl FnMut() -> bool) -> i32 {
         let mut backoff = Backoff::new();
         for spins in 0..MAX_COMPLETION_SPINS {
-            if let Some(result) = take_completed_result_and_notify(slot, self.queue) {
+            if let Poll::Ready(result) = self.observe(None) {
                 return result;
             }
-
-            // Try to make progress by processing the queue manually
-            let processed = q.process_up_to(&mut handler, 1);
-            if processed == 0 {
-                backoff.spin();
-                if spins > 0 && spins % WAIT_WARN_INTERVAL == 0 {
-                    crate::io::log::early_print(
-                        "[IOMMU] wait_sync_with_worker stuck spin warning\n",
-                    );
-                }
+            if drive_worker() {
+                backoff.reset();
             } else {
-                backoff = Backoff::new(); // reset backoff
+                if spins > 0 && spins % WAIT_WARN_INTERVAL == 0 {
+                    crate::io::log::early_print("[IOMMU] command completion still pending\n");
+                }
+                backoff.spin();
             }
         }
         RESULT_TIMEOUT
     }
 
+    /// Requests cancellation before the worker takes execution ownership.
     pub fn cancel(&self) -> bool {
-        let q = self.queue;
-        // record an attempt to cancel
-        q.cancel_attempts.fetch_add(1, Ordering::Relaxed);
-        let slot = &self.queue.slots[self.slot_idx];
-        slot.cancel()
+        let Some(slot) = self.slot else {
+            return false;
+        };
+        self.queue.cancel_attempts.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.queue.slots[slot.0].0.lock();
+        let CompletionState::Queued(waker) = &mut *state else {
+            return false;
+        };
+        *state = CompletionState::Cancelled(Observer::Attached(waker.take()));
+        true
     }
 }
 
 impl Drop for CommandCompletion<'_> {
     fn drop(&mut self) {
-        let slot = &self.queue.slots[self.slot_idx];
-        if slot.state.load(Ordering::Acquire) != 1 {
-            return;
+        if let Some(slot) = self.slot.take() {
+            self.queue.abandon(slot);
         }
-        // Best-effort cancel when the completion object is dropped
-        let q = self.queue;
-        q.cancel_attempts.fetch_add(1, Ordering::Relaxed);
-        let _ = slot.cancel();
     }
 }
 
 impl core::future::Future for CommandCompletion<'_> {
     type Output = i32;
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let slot = &self.queue.slots[self.slot_idx];
-        if let Some(result) = take_completed_result_and_notify(slot, self.queue) {
-            return Poll::Ready(result);
-        }
 
-        slot.waker.register(cx.waker());
-        if let Some(result) = take_completed_result_and_notify(slot, self.queue) {
-            Poll::Ready(result)
-        } else {
-            Poll::Pending
-        }
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<i32> {
+        self.get_mut().observe(Some(cx.waker().clone()))
     }
 }
 
@@ -371,71 +338,52 @@ impl Drop for NodeLocalRecords {
 /// The queue owns its channel and completion slots. A completion/future cannot
 /// outlive, move or destroy the queue; bounded submission does not leak backing.
 pub struct CommandQueue {
-    commands: Box<MpscRingBuffer<IommuCommand, DEFAULT_QUEUE_SIZE>>,
-    receiver: PoisonLock<()>,
+    pending: PoisonLock<VecDeque<IommuCommand>>,
     slots: CompletionRecords,
-    next_alloc: AtomicUsize,
+    free_slots: FreeCompletionSlots,
     poisoned: AtomicBool,
-    /// Waker for tasks waiting for a free slot
-    slot_waiter: AtomicWaker,
-    /// Waker for tasks waiting for send space on the channel
-    send_waiter: AtomicWaker,
-    /// Waker for tasks waiting for new commands
+    submit_waiters: WakerQueue,
     recv_waiter: AtomicWaker,
-    /// Counters for metrics and diagnostics
     processed_count: AtomicUsize,
     cancelled_count: AtomicUsize,
     cancel_attempts: AtomicUsize,
-    reclaimed_count: AtomicUsize,
     send_backpressure_count: AtomicUsize,
 }
 
 impl core::fmt::Debug for CommandQueue {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CommandQueue")
-            .field("next_alloc", &self.next_alloc.load(Ordering::Relaxed))
             .field("poisoned", &self.is_poisoned())
             .field("placed_numa_node", &self.slots.placed_node())
-            .field(
-                "processed_count",
-                &self.processed_count.load(Ordering::Relaxed),
-            )
-            .field(
-                "cancelled_count",
-                &self.cancelled_count.load(Ordering::Relaxed),
-            )
-            .field(
-                "reclaimed_count",
-                &self.reclaimed_count.load(Ordering::Relaxed),
-            )
+            .field("processed_count", &self.processed_total())
+            .field("cancelled_count", &self.cancelled_total())
             .finish()
     }
 }
 
 impl CommandQueue {
-    /// Admit all storage before the queue is usable. An explicit node applies
-    /// strictly to the completion records; channel metadata follows heap locality.
+    /// An explicit node applies to the completion records. The pending ring
+    /// and its capacity are established before any command can be submitted.
     pub fn new(numa_node: Option<usize>) -> Result<Self, IommuError> {
-        let commands =
-            Box::try_new(MpscRingBuffer::new()).map_err(|_| IommuError::MetadataAllocation)?;
+        let mut pending = VecDeque::new();
+        pending
+            .try_reserve_exact(PENDING_CAPACITY)
+            .map_err(|_| IommuError::MetadataAllocation)?;
         let slots = CompletionRecords::new(numa_node)?;
         Ok(Self {
-            commands,
-            receiver: PoisonLock::new(()),
+            pending: PoisonLock::new(pending),
             slots,
-            next_alloc: AtomicUsize::new(0),
+            free_slots: FreeCompletionSlots::new(),
             poisoned: AtomicBool::new(false),
-            slot_waiter: AtomicWaker::new(),
-            send_waiter: AtomicWaker::new(),
+            submit_waiters: WakerQueue::new(),
             recv_waiter: AtomicWaker::new(),
             processed_count: AtomicUsize::new(0),
             cancelled_count: AtomicUsize::new(0),
             cancel_attempts: AtomicUsize::new(0),
-            reclaimed_count: AtomicUsize::new(0),
             send_backpressure_count: AtomicUsize::new(0),
         })
     }
-    #[inline]
+
     pub fn is_poisoned(&self) -> bool {
         self.poisoned.load(Ordering::Acquire)
     }
@@ -445,21 +393,32 @@ impl CommandQueue {
             return;
         }
 
-        for slot in self.slots.iter() {
-            let _ = slot.complete_poisoned();
+        // Close queued operations. An already running handler still owns its
+        // completion and must report its actual outcome before reuse.
+        for (index, slot) in self.slots.iter().enumerate() {
+            let mut state = slot.0.lock();
+            let observer = match &mut *state {
+                CompletionState::Queued(waker) => Observer::Attached(waker.take()),
+                CompletionState::Cancelled(observer) => {
+                    core::mem::replace(observer, Observer::Abandoned)
+                }
+                _ => continue,
+            };
+            let notice = Self::finish(&mut state, observer, RESULT_POISONED);
+            drop(state);
+            self.deliver(CompletionSlotId(index), notice);
         }
 
-        self.slot_waiter.wake();
-        self.send_waiter.wake();
+        self.submit_waiters.wake_all();
         self.recv_waiter.wake();
     }
 
-    fn with_receiver<R>(
-        &self,
-        f: impl FnOnce(&MpscRingBuffer<IommuCommand, DEFAULT_QUEUE_SIZE>) -> R,
-    ) -> Result<R, ()> {
-        match self.receiver.lock() {
-            Ok(_guard) => Ok(f(&self.commands)),
+    fn with_pending<R>(&self, f: impl FnOnce(&mut VecDeque<IommuCommand>) -> R) -> Result<R, ()> {
+        if self.is_poisoned() {
+            return Err(());
+        }
+        match self.pending.lock() {
+            Ok(mut pending) => Ok(f(&mut pending)),
             Err(poisoned) => {
                 drop(poisoned.into_inner());
                 self.poison();
@@ -468,101 +427,140 @@ impl CommandQueue {
         }
     }
 
-    #[inline]
-    fn ensure_receiver_available(&self) -> Result<(), ()> {
-        if self.is_poisoned() {
-            return Err(());
-        }
-        self.with_receiver(|_| ())
+    fn release_slot(&self, slot: CompletionSlotId) {
+        self.free_slots.release(slot);
+        self.submit_waiters.wake_all();
     }
 
-    /// Notify tasks waiting for a free slot
-    fn notify_slot_available(&self) {
-        self.slot_waiter.wake();
-    }
-
-    /// Notify tasks waiting for send space on the channel
-    fn notify_send_available(&self) {
-        self.send_waiter.wake();
-    }
-
-    #[inline]
-    fn release_unsubmitted_slot(&self, slot_idx: usize) {
-        reset_slot_to_free(&self.slots[slot_idx]);
-        self.notify_slot_available();
-    }
-
-    #[inline]
-    fn release_future_slot(&self, slot_idx: Option<usize>) {
-        if let Some(idx) = slot_idx
-            && self.slots[idx].state.load(Ordering::Acquire) == 1
-        {
-            self.release_unsubmitted_slot(idx);
-        }
-    }
-
-    /// Non-blocking submit: returns a `CommandCompletion` which implements `Future`
-    pub fn submit(&self, kind: IommuCommandKind) -> Result<CommandCompletion<'_>, ()> {
-        self.ensure_receiver_available()?;
-        let slot_idx = match self.alloc_slot() {
-            Some(i) => i,
-            None => {
-                return Err(());
+    fn abandon(&self, slot: CompletionSlotId) {
+        let mut state = self.slots[slot.0].0.lock();
+        let old_waker = match &mut *state {
+            CompletionState::Queued(waker) => {
+                self.cancel_attempts.fetch_add(1, Ordering::Relaxed);
+                let previous = waker.take();
+                *state = CompletionState::Cancelled(Observer::Abandoned);
+                previous
             }
+            CompletionState::Cancelled(observer) | CompletionState::Running(observer) => {
+                let Observer::Attached(previous) =
+                    core::mem::replace(observer, Observer::Abandoned)
+                else {
+                    panic!("command observer abandoned twice");
+                };
+                previous
+            }
+            CompletionState::Finished(_) => {
+                *state = CompletionState::Free;
+                drop(state);
+                self.release_slot(slot);
+                return;
+            }
+            CompletionState::Free => panic!("cannot abandon a released command slot"),
         };
+        drop(state);
+        drop(old_waker);
+    }
 
-        if self.ensure_receiver_available().is_err() {
-            self.release_unsubmitted_slot(slot_idx);
-            return Err(());
-        }
-
-        let cmd = IommuCommand { kind, slot_idx };
-
-        // Wait for sender to accept (bounded). Try with small backoff
-        let mut backoff = Backoff::new();
-        for _attempt in 0..MAX_SUBMIT_RETRIES {
-            if self.is_poisoned() {
-                self.release_unsubmitted_slot(slot_idx);
-                return Err(());
+    fn finish(state: &mut CompletionState, observer: Observer, result: i32) -> CompletionNotice {
+        match observer {
+            Observer::Attached(waker) => {
+                *state = CompletionState::Finished(result);
+                CompletionNotice::Observe(waker)
             }
-            match self.commands.push(cmd.clone()) {
-                Ok(_) => {
-                    self.recv_waiter.wake();
-                    return Ok(CommandCompletion {
-                        slot_idx,
-                        queue: self,
-                    });
+            Observer::Abandoned => {
+                *state = CompletionState::Free;
+                CompletionNotice::Release
+            }
+        }
+    }
+
+    fn deliver(&self, slot: CompletionSlotId, notice: CompletionNotice) {
+        match notice {
+            CompletionNotice::Observe(Some(waker)) => waker.wake(),
+            CompletionNotice::Observe(None) => {}
+            CompletionNotice::Release => self.release_slot(slot),
+        }
+    }
+
+    fn try_submit(&self, kind: IommuCommandKind) -> Result<CommandCompletion<'_>, SubmitFailure> {
+        let slot = self
+            .with_pending(|pending| {
+                if self.is_poisoned() {
+                    return Err(SubmitFailure::Closed);
                 }
-                Err(_) => {
-                    if self.ensure_receiver_available().is_err() {
-                        self.release_unsubmitted_slot(slot_idx);
-                        return Err(());
-                    }
+                if pending.len() == PENDING_CAPACITY {
                     self.send_backpressure_count.fetch_add(1, Ordering::Relaxed);
-                    backoff.spin();
+                    return Err(SubmitFailure::Full(kind));
                 }
+                let Some(slot) = self.free_slots.reserve() else {
+                    return Err(SubmitFailure::Full(kind));
+                };
+                let mut state = self.slots[slot.0].0.lock();
+                if self.is_poisoned() {
+                    drop(state);
+                    // Admission never reached the ring. The poison transition
+                    // wakes submitters after closing their available capacity.
+                    self.free_slots.release(slot);
+                    return Err(SubmitFailure::Closed);
+                }
+                assert!(matches!(*state, CompletionState::Free));
+                *state = CompletionState::Queued(None);
+                pending.push_back(IommuCommand { kind, slot });
+                Ok(slot)
+            })
+            .map_err(|()| SubmitFailure::Closed)??;
+        self.recv_waiter.wake();
+        Ok(CommandCompletion {
+            slot: Some(slot),
+            queue: self,
+        })
+    }
+
+    fn submit_with(
+        &self,
+        mut kind: IommuCommandKind,
+        mut drive_worker: impl FnMut() -> bool,
+    ) -> Result<CommandCompletion<'_>, ()> {
+        let mut backoff = Backoff::new();
+        for _ in 0..MAX_SUBMIT_RETRIES {
+            match self.try_submit(kind) {
+                Ok(completion) => return Ok(completion),
+                Err(SubmitFailure::Closed) => return Err(()),
+                Err(SubmitFailure::Full(pending)) => kind = pending,
+            }
+            if drive_worker() {
+                backoff.reset();
+            } else {
+                backoff.snooze();
             }
         }
-        self.release_unsubmitted_slot(slot_idx);
         Err(())
     }
 
-    /// Async submit (non-busy): returns a Future that waits for slot & channel space
-    pub fn submit_async(&self, kind: IommuCommandKind) -> SubmitFuture<'_> {
-        SubmitFuture::new(self, kind)
+    /// Returns a completion for an admitted command. Admission fails after a
+    /// bounded retry when either the ring or the completion storage is full.
+    pub fn submit(&self, kind: IommuCommandKind) -> Result<CommandCompletion<'_>, ()> {
+        self.submit_with(kind, || false)
     }
 
-    /// Synchronous submit for environments that already have a worker draining the queue.
+    /// Asynchronously waits for command admission under backpressure.
+    pub fn submit_async(&self, kind: IommuCommandKind) -> SubmitFuture<'_> {
+        SubmitFuture {
+            queue: self,
+            kind: Some(kind),
+        }
+    }
+
+    /// Waits synchronously for a separate worker to finish the command.
     pub fn submit_sync(&self, kind: IommuCommandKind) -> Result<(), ()> {
-        let completion = self.submit(kind)?;
-        if completion.wait_blocking() == RESULT_OK {
+        if self.submit(kind)?.wait_blocking() == RESULT_OK {
             Ok(())
         } else {
             Err(())
         }
     }
 
-    /// Synchronous submit with polling worker implementation to prevent deadlocks
+    /// Processes queued work when admission or completion needs progress.
     pub fn submit_sync_with_worker<F>(
         &self,
         kind: IommuCommandKind,
@@ -571,103 +569,26 @@ impl CommandQueue {
     where
         F: FnMut(&IommuCommandKind) -> Result<i32, ()>,
     {
-        self.ensure_receiver_available()?;
-        // Allocate a slot first
-        let mut backoff = Backoff::new();
-        let mut slot_idx = None;
-        for _attempt in 0..MAX_SUBMIT_RETRIES {
-            if self.is_poisoned() {
-                return Err(());
-            }
-            slot_idx = self.alloc_slot();
-            if slot_idx.is_some() {
-                break;
-            }
-            // If we can't allocate a slot, the queue might be full. Process to free slots.
-            let _ = self.process_up_to(&mut handler, 1);
-            if self.ensure_receiver_available().is_err() {
-                return Err(());
-            }
-            backoff.snooze();
+        let mut drive_worker = || self.process_up_to(&mut handler, 1) != 0;
+        let completion = self.submit_with(kind, &mut drive_worker)?;
+        if completion.wait(drive_worker) == RESULT_OK {
+            Ok(())
+        } else {
+            Err(())
         }
-        let Some(slot_idx) = slot_idx else {
-            return Err(());
-        };
-
-        if self.ensure_receiver_available().is_err() {
-            self.release_unsubmitted_slot(slot_idx);
-            return Err(());
-        }
-
-        let cmd = IommuCommand { kind, slot_idx };
-
-        // Wait for sender to accept (bounded). Try with small backoff and drain queue
-        backoff.reset();
-        let mut submitted = false;
-        for _attempt in 0..MAX_SUBMIT_RETRIES {
-            if self.is_poisoned() {
-                self.release_unsubmitted_slot(slot_idx);
-                return Err(());
-            }
-            match self.commands.push(cmd.clone()) {
-                Ok(_) => {
-                    self.recv_waiter.wake();
-                    submitted = true;
-                    break;
-                }
-                Err(_) => {
-                    if self.ensure_receiver_available().is_err() {
-                        self.release_unsubmitted_slot(slot_idx);
-                        return Err(());
-                    }
-                    self.send_backpressure_count.fetch_add(1, Ordering::Relaxed);
-                    // Queue full, drain it to make progress
-                    let processed = self.process_up_to(&mut handler, 1);
-                    if processed == 0 {
-                        backoff.snooze();
-                    } else {
-                        backoff.reset();
-                    }
-                }
-            }
-        }
-        if !submitted {
-            self.release_unsubmitted_slot(slot_idx);
-            return Err(());
-        }
-
-        let comp = CommandCompletion {
-            slot_idx,
-            queue: self,
-        };
-
-        let rc = comp.wait_sync_with_worker(self, &mut handler);
-        if rc == RESULT_OK { Ok(()) } else { Err(()) }
     }
 
-    /// Await until work arrives on the queue.
+    /// Waits for pending work or for queue closure to become observable.
     pub async fn wait_for_work(&self) {
         poll_fn(|cx| {
-            if self.is_poisoned() {
-                return Poll::Ready(());
-            }
-            match self.with_receiver(|rx| rx.is_empty()) {
-                Ok(false) => return Poll::Ready(()),
+            match self.with_pending(|pending| pending.is_empty()) {
                 Ok(true) => {}
-                Err(()) => return Poll::Ready(()),
+                _ => return Poll::Ready(()),
             }
             self.recv_waiter.register(cx.waker());
-            if self.is_poisoned() {
-                self.recv_waiter.clear();
-                return Poll::Ready(());
-            }
-            match self.with_receiver(|rx| rx.is_empty()) {
-                Ok(false) => {
-                    self.recv_waiter.clear();
-                    Poll::Ready(())
-                }
+            match self.with_pending(|pending| pending.is_empty()) {
                 Ok(true) => Poll::Pending,
-                Err(()) => {
+                _ => {
                     self.recv_waiter.clear();
                     Poll::Ready(())
                 }
@@ -676,133 +597,88 @@ impl CommandQueue {
         .await;
     }
 
-    /// Process pending commands (single pass)
-    /// Returns number of processed commands
-    pub fn process_once<F>(&self, mut handler: F) -> usize
+    fn start_command(&self, slot: CompletionSlotId) -> CommandStart {
+        let mut state = self.slots[slot.0].0.lock();
+        if self.is_poisoned() {
+            return CommandStart::Closed;
+        }
+        match &mut *state {
+            CompletionState::Queued(waker) => {
+                *state = CompletionState::Running(Observer::Attached(waker.take()));
+                CommandStart::Execute
+            }
+            CompletionState::Cancelled(observer) => {
+                let observer = core::mem::replace(observer, Observer::Abandoned);
+                CommandStart::Cancel(Self::finish(&mut state, observer, RESULT_CANCELLED))
+            }
+            _ => panic!("pending command has no queued completion slot"),
+        }
+    }
+
+    fn finish_command(&self, slot: CompletionSlotId, result: i32) {
+        let mut state = self.slots[slot.0].0.lock();
+        let CompletionState::Running(observer) = &mut *state else {
+            panic!("handler finished a command without execution ownership");
+        };
+        let observer = core::mem::replace(observer, Observer::Abandoned);
+        let notice = Self::finish(&mut state, observer, result);
+        drop(state);
+        self.deliver(slot, notice);
+    }
+
+    /// Processes pending commands until the queue is empty or execution is gated.
+    pub fn process_once<F>(&self, handler: F) -> usize
     where
         F: FnMut(&IommuCommandKind) -> Result<i32, ()>,
     {
-        let mut processed = 0usize;
-
-        // LOOP_PROOF: mode=event; reason=Processing loop exits when receiver is empty or fuel gate stops and each recv handles one command.;
-        loop {
-            if self.is_poisoned() {
-                break;
-            }
-            // If fuel is active and there is no work, break early
-            #[cfg(all(test, not(target_os = "none")))]
-            if crate::task::fuel::Fuel::is_active() {
-                match self.with_receiver(|rx| rx.is_empty()) {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(()) => break,
-                }
-                if !crate::task::fuel::Fuel::consume(1) {
-                    break;
-                }
-            }
-
-            let cmd = match self.with_receiver(|rx| rx.pop()) {
-                Ok(cmd) => cmd,
-                Err(()) => break,
-            };
-
-            if let Some(cmd) = cmd {
-                // Receiving an item freed up channel capacity; notify potential senders
-                self.notify_send_available();
-
-                // If the slot was canceled while the command was still queued, short-circuit
-                let slot = &self.slots[cmd.slot_idx];
-                if slot.is_canceled() {
-                    // cancellation
-                    self.slots[cmd.slot_idx].complete(RESULT_CANCELLED);
-                    // Completed a slot -> notify slot waiters
-                    self.notify_slot_available();
-                    processed += 1;
-                    // Metrics: cancelled command (processed)
-                    self.cancelled_count.fetch_add(1, Ordering::Relaxed);
-                    self.processed_count.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-
-                // handle
-                let res = handler(&cmd.kind);
-                let code = match res {
-                    Ok(0) => RESULT_OK,
-                    Ok(_) => RESULT_OK,
-                    Err(_) => RESULT_HW_ERR,
-                };
-                // publish completion
-                self.slots[cmd.slot_idx].complete(code);
-                // Completed a slot -> notify slot waiters
-                self.notify_slot_available();
-                processed += 1;
-                // Metrics: processed
-                self.processed_count.fetch_add(1, Ordering::Relaxed);
-            } else {
-                break;
-            }
-        }
-
-        processed
+        self.process_up_to(handler, usize::MAX)
     }
 
-    /// Process up to `max` commands; useful for bounded per-loop processing
+    /// Processes at most `max` admitted commands.
     pub fn process_up_to<F>(&self, mut handler: F, max: usize) -> usize
     where
         F: FnMut(&IommuCommandKind) -> Result<i32, ()>,
     {
-        let mut processed = 0usize;
-
-        // LOOP_PROOF: mode=condition; reason=Loop is explicitly bounded by max and also exits early when receiver is empty or fuel is exhausted.;
+        let mut processed = 0;
+        // LOOP_PROOF: mode=condition; reason=Each consumed command advances the finite processing budget, and an empty or closed queue stops the drain.;
         while processed < max {
-            if self.is_poisoned() {
-                break;
-            }
-            // If fuel is active and there is no work, break early.
             #[cfg(all(test, not(target_os = "none")))]
             if crate::task::fuel::Fuel::is_active() {
-                match self.with_receiver(|rx| rx.is_empty()) {
-                    Ok(true) => break,
+                match self.with_pending(|pending| pending.is_empty()) {
                     Ok(false) => {}
-                    Err(()) => break,
+                    _ => break,
                 }
                 if !crate::task::fuel::Fuel::consume(1) {
                     break;
                 }
             }
 
-            let cmd = match self.with_receiver(|rx| rx.pop()) {
-                Ok(cmd) => cmd,
-                Err(()) => break,
-            };
-
-            if let Some(cmd) = cmd {
-                // Receiving an item freed up channel capacity; notify potential senders
-                self.notify_send_available();
-                // If the slot was canceled while queued, short-circuit
-                let slot = &self.slots[cmd.slot_idx];
-                if slot.is_canceled() {
-                    self.slots[cmd.slot_idx].complete(RESULT_CANCELLED);
-                    // Completed a slot -> notify slot waiters
-                    self.notify_slot_available();
-                    processed += 1;
-                    continue;
-                }
-
-                let res = handler(&cmd.kind);
-                let code = match res {
-                    Ok(0) => RESULT_OK,
-                    Ok(_) => RESULT_OK,
-                    Err(_) => RESULT_HW_ERR,
-                };
-                self.slots[cmd.slot_idx].complete(code);
-                // Completed a slot -> notify slot waiters
-                self.notify_slot_available();
-                processed += 1;
-            } else {
+            let Ok(Some(command)) = self.with_pending(VecDeque::pop_front) else {
                 break;
+            };
+            self.submit_waiters.wake_all();
+
+            match self.start_command(command.slot) {
+                CommandStart::Execute => {
+                    let running = RunningCommand {
+                        queue: self,
+                        slot: Some(command.slot),
+                    };
+                    let code = if handler(&command.kind).is_ok() {
+                        RESULT_OK
+                    } else {
+                        RESULT_HW_ERR
+                    };
+                    running.complete(code);
+                }
+                CommandStart::Cancel(notice) => {
+                    self.cancelled_count.fetch_add(1, Ordering::Relaxed);
+                    self.deliver(command.slot, notice);
+                }
+                CommandStart::Closed => break,
             }
+            processed += 1;
+            self.processed_count.fetch_add(1, Ordering::Relaxed);
         }
 
         processed
@@ -823,155 +699,79 @@ impl CommandQueue {
         self.cancel_attempts.load(Ordering::Relaxed)
     }
 
-    /// Diagnostics: total number of reclaimed slots
-    pub fn reclaimed_total(&self) -> usize {
-        self.reclaimed_count.load(Ordering::Relaxed)
-    }
-
     /// Diagnostics: total send backpressure events observed
     pub fn send_backpressure_total(&self) -> usize {
         self.send_backpressure_count.load(Ordering::Relaxed)
     }
 }
 
-// Future returned by `submit_async()`
+/// Pending admission owns the command until the ring accepts it.
 pub struct SubmitFuture<'a> {
     queue: &'a CommandQueue,
     kind: Option<IommuCommandKind>,
-    slot_idx: Option<usize>,
-}
-
-impl<'a> SubmitFuture<'a> {
-    fn new(queue: &'a CommandQueue, kind: IommuCommandKind) -> Self {
-        Self {
-            queue,
-            kind: Some(kind),
-            slot_idx: None,
-        }
-    }
 }
 
 impl<'a> core::future::Future for SubmitFuture<'a> {
     type Output = Result<CommandCompletion<'a>, ()>;
+
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let q = this.queue;
-
-        if q.ensure_receiver_available().is_err() {
-            q.release_future_slot(this.slot_idx.take());
-            this.kind = None;
-            return Poll::Ready(Err(()));
-        }
-
-        // Try to acquire a slot if we don't have one
-        if this.slot_idx.is_none() {
-            if let Some(idx) = q.try_alloc_slot() {
-                this.slot_idx = Some(idx);
-            } else {
-                q.slot_waiter.register(cx.waker());
-                if q.is_poisoned() {
-                    q.slot_waiter.clear();
-                    this.kind = None;
-                    return Poll::Ready(Err(()));
-                }
-                if let Some(idx) = q.try_alloc_slot() {
-                    q.slot_waiter.clear();
-                    this.slot_idx = Some(idx);
-                } else {
-                    return Poll::Pending;
-                }
-            }
-        }
-
-        let idx = this.slot_idx.expect("slot acquired");
-        let cmd = IommuCommand {
-            kind: this.kind.as_ref().unwrap().clone(),
-            slot_idx: idx,
+        let kind = this.kind.take().expect("submission was already resolved");
+        let kind = match this.queue.try_submit(kind) {
+            Ok(completion) => return Poll::Ready(Ok(completion)),
+            Err(SubmitFailure::Closed) => return Poll::Ready(Err(())),
+            Err(SubmitFailure::Full(kind)) => kind,
         };
 
-        // Try non-busy send
-        match q.commands.push(cmd.clone()) {
-            Ok(_) => {
-                q.recv_waiter.wake();
-                this.kind = None;
-                let comp = CommandCompletion {
-                    slot_idx: idx,
-                    queue: this.queue,
-                };
-                Poll::Ready(Ok(comp))
-            }
-            Err(_) => {
-                if q.ensure_receiver_available().is_err() {
-                    q.send_waiter.clear();
-                    q.release_future_slot(this.slot_idx.take());
-                    this.kind = None;
-                    return Poll::Ready(Err(()));
-                }
-                // Count backpressure events for diagnostics
-                q.send_backpressure_count.fetch_add(1, Ordering::Relaxed);
-                q.send_waiter.register(cx.waker());
-                if q.is_poisoned() {
-                    q.send_waiter.clear();
-                    q.release_future_slot(this.slot_idx.take());
-                    this.kind = None;
-                    return Poll::Ready(Err(()));
-                }
-                if q.commands.push(cmd).is_ok() {
-                    q.recv_waiter.wake();
-                    q.send_waiter.clear();
-                    this.kind = None;
-                    let comp = CommandCompletion {
-                        slot_idx: idx,
-                        queue: this.queue,
-                    };
-                    Poll::Ready(Ok(comp))
-                } else {
-                    Poll::Pending
-                }
+        this.queue.submit_waiters.register(cx.waker());
+        match this.queue.try_submit(kind) {
+            Ok(completion) => Poll::Ready(Ok(completion)),
+            Err(SubmitFailure::Closed) => Poll::Ready(Err(())),
+            Err(SubmitFailure::Full(kind)) => {
+                this.kind = Some(kind);
+                Poll::Pending
             }
         }
-    }
-}
-
-impl Drop for SubmitFuture<'_> {
-    fn drop(&mut self) {
-        if self.kind.is_none() {
-            return;
-        }
-        let q = self.queue;
-        q.release_future_slot(self.slot_idx.take());
     }
 }
 
 #[cfg(feature = "qemu-test-export")]
-pub(crate) fn qemu_smoke_reclaim_completed_slot() -> bool {
+pub(crate) fn qemu_smoke_retire_abandoned_completion() -> bool {
     let Some(current) = crate::cpu::CurrentCpu::acquire() else {
         return false;
     };
     let Some(node) = current.memory_node().map(|node| node.as_usize()) else {
         return false;
     };
-    let Ok(q) = CommandQueue::new(Some(node)) else {
+    let Ok(queue) = CommandQueue::new(Some(node)) else {
         return false;
     };
-    if q.slots.placed_node() != Some(node) {
+    if queue.slots.placed_node() != Some(node) {
         return false;
     }
 
-    let comp1 = q
-        .submit(IommuCommandKind::InvalidateIotlbDomain { domain: 1 })
-        .expect("submit");
-    drop(comp1);
-    if q.process_once(|_| Ok(RESULT_OK)) != 1 {
-        return false;
+    let mut observed = Vec::new();
+    for _ in 1..DEFAULT_QUEUE_SIZE {
+        let Ok(completion) = queue.submit(IommuCommandKind::InvalidateIotlbGlobal) else {
+            return false;
+        };
+        if queue.process_once(|_| Ok(0)) != 1 {
+            return false;
+        }
+        observed.push(completion);
     }
 
-    let Ok(submit2) = q.submit(IommuCommandKind::InvalidateIotlbDomain { domain: 2 }) else {
+    let Ok(abandoned) = queue.submit(IommuCommandKind::InvalidateIotlbGlobal) else {
         return false;
     };
-    q.process_once(|_| Ok(RESULT_OK)) == 1
-        && submit2.wait_blocking() == RESULT_OK
-        && q.reclaimed_total() > 0
+    drop(abandoned);
+    if queue.process_once(|_| panic!("abandoned queued command ran")) != 1 {
+        return false;
+    }
+    let Ok(replacement) = queue.submit(IommuCommandKind::InvalidateIotlbGlobal) else {
+        return false;
+    };
+    queue.process_once(|_| Ok(0)) == 1 && replacement.wait_blocking() == RESULT_OK
 }
 
 #[cfg(feature = "qemu-test-export")]
@@ -996,21 +796,14 @@ pub(crate) async fn qemu_smoke_cancel_queued_command() -> bool {
 
 #[cfg(feature = "qemu-test-export")]
 pub(crate) fn qemu_smoke_drop_triggers_cancel() -> bool {
-    let q = CommandQueue::new(None).expect("queue admission");
-
-    let comp = q
+    let queue = CommandQueue::new(None).expect("queue admission");
+    let completion = queue
         .submit(IommuCommandKind::InvalidateIotlbDomain { domain: 4 })
         .expect("submit");
-    let idx = comp.slot_idx;
-    drop(comp);
+    drop(completion);
 
-    let processed = q.process_once(|_k| Ok(0));
-    if processed != 1 {
-        return false;
-    }
-
-    let rc = q.slots[idx].wait_result_spin();
-    rc == RESULT_CANCELLED
+    queue.process_once(|_| panic!("abandoned queued command ran")) == 1
+        && queue.cancelled_total() == 1
 }
 
 #[cfg(feature = "qemu-test-export")]
@@ -1073,11 +866,11 @@ mod tests {
     #[cfg(feature = "std")]
     fn poison_receiver_lock(q: &CommandQueue) {
         {
-            let _guard = q.receiver.lock().unwrap();
+            let _guard = q.pending.lock().unwrap();
             crate::sync::set_panicking(true);
         }
         crate::sync::set_panicking(false);
-        assert!(q.receiver.is_poisoned());
+        assert!(q.pending.is_poisoned());
     }
 
     #[cfg(feature = "std")]
@@ -1153,11 +946,11 @@ mod tests {
     fn completion_records_initialize_before_queue_publication() {
         let q = CommandQueue::new(None).expect("queue admission");
         assert_eq!(q.slots.len(), DEFAULT_QUEUE_SIZE);
-        // try to acquire a slot and ensure completion works
-        assert!(q.slots[0].try_acquire());
-        q.slots[0].complete(RESULT_OK);
-        let rc = q.slots[0].wait_result_spin();
-        assert_eq!(rc, RESULT_OK);
+        let completion = q
+            .submit(IommuCommandKind::InvalidateIotlbGlobal)
+            .expect("submit");
+        assert_eq!(q.process_once(|_| Ok(0)), 1);
+        assert_eq!(completion.wait_blocking(), RESULT_OK);
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -1169,38 +962,91 @@ mod tests {
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
-    fn test_wait_result_spin_times_out_for_never_completed_slot() {
-        let slot = CompletionSlot::new();
-        assert!(slot.try_acquire());
-        assert_eq!(slot.wait_result_spin(), RESULT_TIMEOUT);
-        assert_eq!(slot.state.load(Ordering::Acquire), 1);
+    fn timeout_during_execution_retains_worker_slot_until_completion() {
+        let queue = CommandQueue::new(None).expect("queue admission");
+        let mut retained_results = Vec::new();
+        for _ in 1..DEFAULT_QUEUE_SIZE {
+            let completion = queue
+                .submit(IommuCommandKind::InvalidateIotlbGlobal)
+                .expect("submit");
+            assert_eq!(queue.process_once(|_| Ok(0)), 1);
+            retained_results.push(completion);
+        }
+        let mut timed = Some(
+            queue
+                .submit(IommuCommandKind::InvalidateIotlbGlobal)
+                .expect("submit"),
+        );
+        assert_eq!(
+            queue.process_once(|_| {
+                assert_eq!(
+                    timed.take().expect("running observer").wait_blocking(),
+                    RESULT_TIMEOUT
+                );
+                assert!(matches!(
+                    queue.try_submit(IommuCommandKind::InvalidateIotlbGlobal),
+                    Err(SubmitFailure::Full(_))
+                ));
+                Ok(0)
+            }),
+            1
+        );
+        assert!(
+            queue
+                .try_submit(IommuCommandKind::InvalidateIotlbGlobal)
+                .is_ok()
+        );
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
-    fn test_submit_releases_slot_when_channel_remains_full() {
-        let q = CommandQueue::new(None).expect("queue admission");
-
-        for idx in 0..(q.slots.len() - 1) {
-            assert!(q.slots[idx].try_acquire());
-        }
-
-        for domain in 0..bounded_channel_capacity() {
-            q.commands
-                .push(IommuCommand {
-                    kind: IommuCommandKind::InvalidateIotlbDomain {
-                        domain: domain as u16,
-                    },
-                    slot_idx: 0,
-                })
-                .expect("fill channel");
-        }
-
+    fn full_ring_recovers_admission_without_reusing_completed_results() {
+        let queue = CommandQueue::new(None).expect("queue admission");
+        let retained: Vec<_> = (0..PENDING_CAPACITY)
+            .map(|_| {
+                queue
+                    .submit(IommuCommandKind::InvalidateIotlbGlobal)
+                    .expect("submit")
+            })
+            .collect();
+        assert!(matches!(
+            queue.try_submit(IommuCommandKind::InvalidateIotlbGlobal),
+            Err(SubmitFailure::Full(_))
+        ));
+        assert_eq!(queue.process_up_to(|_| Ok(0), 1), 1);
         assert!(
-            q.submit(IommuCommandKind::InvalidateIotlbDomain { domain: 0xdead })
-                .is_err()
+            queue
+                .try_submit(IommuCommandKind::InvalidateIotlbGlobal)
+                .is_ok()
         );
-        assert!(q.try_alloc_slot().is_some());
+        assert_eq!(
+            retained
+                .into_iter()
+                .next()
+                .expect("first submission")
+                .wait_blocking(),
+            RESULT_OK
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn handler_unwind_reports_unknown_execution_and_closes_pending_commands() {
+        let queue = CommandQueue::new(None).expect("queue admission");
+        let running = queue
+            .submit(IommuCommandKind::InvalidateIotlbDomain { domain: 1 })
+            .expect("first submission");
+        let pending = queue
+            .submit(IommuCommandKind::InvalidateIotlbDomain { domain: 2 })
+            .expect("second submission");
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            queue.process_once(|_| panic!("interrupted handler"));
+        }));
+        assert!(failure.is_err());
+        assert_eq!(running.wait_blocking(), RESULT_INTERRUPTED);
+        assert_eq!(pending.wait_blocking(), RESULT_POISONED);
+        assert!(queue.is_poisoned());
     }
 
     #[cfg(feature = "std")]
