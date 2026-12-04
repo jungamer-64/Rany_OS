@@ -2,12 +2,12 @@
 // src/loader/driver_pack.rs - Driver Pack (manifest + ELF + signature)
 // ============================================================================
 use alloc::string::String;
+#[cfg(any(test, feature = "qemu-test-export"))]
 use alloc::vec::Vec;
 
-use super::LoadError;
 use super::signature::{self, CellSignature};
+use super::{ArtifactBytes, LoadError};
 use crate::crypto::sha256;
-use crate::util::{get_slice, read_struct};
 
 pub const DRIVER_PACK_MAGIC: [u8; 8] = *b"EXDRV\0\0\0";
 pub const DRIVER_PACK_VERSION: u32 = 1;
@@ -153,13 +153,14 @@ pub struct DriverPackSignature {
 pub struct DriverPack<'a> {
     pub header: DriverPackHeader,
     pub manifest: DriverManifestV1,
-    pub manifest_bytes: &'a [u8],
-    pub elf: &'a [u8],
+    manifest_bytes: ArtifactBytes<'a>,
+    pub elf: ArtifactBytes<'a>,
     pub signature: Option<DriverPackSignature>,
 }
 
-pub fn is_driver_pack(data: &[u8]) -> bool {
-    read_struct::<DriverPackHeader>(data, 0)
+pub fn is_driver_pack<'a>(data: impl Into<ArtifactBytes<'a>>) -> bool {
+    data.into()
+        .record::<DriverPackHeader>(0)
         .map(|h| h.magic == DRIVER_PACK_MAGIC)
         .unwrap_or(false)
 }
@@ -170,7 +171,10 @@ pub fn is_driver_pack(data: &[u8]) -> bool {
 /// # Errors
 /// Returns `InvalidFormat` for missing or unsupported headers, incomplete
 /// manifest data, or section extents outside the input.
-pub fn parse_driver_pack(data: &[u8]) -> Result<DriverPack<'_>, LoadError> {
+pub fn parse_driver_pack<'a>(
+    data: impl Into<ArtifactBytes<'a>>,
+) -> Result<DriverPack<'a>, LoadError> {
+    let data = data.into();
     let header = validate_driver_pack_header(data)?;
     let (manifest, manifest_bytes) = parse_manifest_section(data, &header)?;
     let elf = parse_elf_section(data, &header)?;
@@ -185,8 +189,9 @@ pub fn parse_driver_pack(data: &[u8]) -> Result<DriverPack<'_>, LoadError> {
     })
 }
 
-fn validate_driver_pack_header(data: &[u8]) -> Result<DriverPackHeader, LoadError> {
-    let header: DriverPackHeader = read_struct(data, 0)
+fn validate_driver_pack_header(data: ArtifactBytes<'_>) -> Result<DriverPackHeader, LoadError> {
+    let header: DriverPackHeader = data
+        .record(0)
         .ok_or_else(|| LoadError::InvalidFormat("Driver pack header missing".into()))?;
 
     if header.magic != DRIVER_PACK_MAGIC {
@@ -211,15 +216,15 @@ fn validate_driver_pack_header(data: &[u8]) -> Result<DriverPackHeader, LoadErro
 }
 
 fn parse_manifest_section<'a>(
-    data: &'a [u8],
+    data: ArtifactBytes<'a>,
     header: &DriverPackHeader,
-) -> Result<(DriverManifestV1, &'a [u8]), LoadError> {
-    let manifest_bytes = get_slice(
-        data,
-        header.manifest_offset as usize,
-        header.manifest_size as usize,
-    )
-    .ok_or_else(|| LoadError::InvalidFormat("Driver pack manifest out of range".into()))?;
+) -> Result<(DriverManifestV1, ArtifactBytes<'a>), LoadError> {
+    let manifest_bytes = data
+        .window(
+            header.manifest_offset as usize,
+            header.manifest_size as usize,
+        )
+        .ok_or_else(|| LoadError::InvalidFormat("Driver pack manifest out of range".into()))?;
 
     if manifest_bytes.len() < core::mem::size_of::<DriverManifestV1>() {
         return Err(LoadError::InvalidFormat(
@@ -227,7 +232,8 @@ fn parse_manifest_section<'a>(
         ));
     }
 
-    let manifest: DriverManifestV1 = read_struct(manifest_bytes, 0)
+    let manifest: DriverManifestV1 = manifest_bytes
+        .record(0)
         .ok_or_else(|| LoadError::InvalidFormat("Driver pack manifest parse failed".into()))?;
 
     if manifest.abi_version != DRIVER_MANIFEST_VERSION {
@@ -246,25 +252,28 @@ fn parse_manifest_section<'a>(
     Ok((manifest, manifest_bytes))
 }
 
-fn parse_elf_section<'a>(data: &'a [u8], header: &DriverPackHeader) -> Result<&'a [u8], LoadError> {
-    get_slice(data, header.elf_offset as usize, header.elf_size as usize)
+fn parse_elf_section<'a>(
+    data: ArtifactBytes<'a>,
+    header: &DriverPackHeader,
+) -> Result<ArtifactBytes<'a>, LoadError> {
+    data.window(header.elf_offset as usize, header.elf_size as usize)
         .ok_or_else(|| LoadError::InvalidFormat("Driver pack ELF out of range".into()))
 }
 
 fn parse_signature_section(
-    data: &[u8],
+    data: ArtifactBytes<'_>,
     header: &DriverPackHeader,
 ) -> Result<Option<DriverPackSignature>, LoadError> {
     if header.signature_size == 0 {
         return Ok(None);
     }
 
-    let sig_bytes = get_slice(
-        data,
-        header.signature_offset as usize,
-        header.signature_size as usize,
-    )
-    .ok_or_else(|| LoadError::InvalidFormat("Driver pack signature out of range".into()))?;
+    let sig_bytes = data
+        .window(
+            header.signature_offset as usize,
+            header.signature_size as usize,
+        )
+        .ok_or_else(|| LoadError::InvalidFormat("Driver pack signature out of range".into()))?;
 
     if sig_bytes.len() < core::mem::size_of::<DriverPackSignature>() {
         return Err(LoadError::InvalidFormat(
@@ -272,7 +281,8 @@ fn parse_signature_section(
         ));
     }
 
-    let sig: DriverPackSignature = read_struct(sig_bytes, 0)
+    let sig: DriverPackSignature = sig_bytes
+        .record(0)
         .ok_or_else(|| LoadError::InvalidFormat("Driver pack signature parse failed".into()))?;
     Ok(Some(sig))
 }
@@ -299,11 +309,11 @@ pub fn verify_driver_pack(pack: &DriverPack<'_>) -> Result<bool, LoadError> {
         return Err(LoadError::InvalidSignature);
     }
 
-    let mut signed = Vec::with_capacity(pack.manifest_bytes.len() + pack.elf.len());
-    signed.extend_from_slice(pack.manifest_bytes);
-    signed.extend_from_slice(pack.elf);
-
-    let hash = sha256::compute(&signed);
+    let mut signed = sha256::Sha256::new();
+    for chunk in pack.manifest_bytes.chunks().chain(pack.elf.chunks()) {
+        signed.update(chunk);
+    }
+    let hash = signed.finalize();
     let cell_sig = CellSignature {
         version: 1,
         contains_unsafe: pack.manifest.contains_unsafe(),
@@ -315,7 +325,7 @@ pub fn verify_driver_pack(pack: &DriverPack<'_>) -> Result<bool, LoadError> {
         public_key: signature.public_key,
     };
 
-    if !signature::verify_signature(&cell_sig, &signed) {
+    if !signature::verify_signature(&cell_sig, || hash) {
         return Err(LoadError::InvalidSignature);
     }
 

@@ -331,6 +331,16 @@ pub fn list_directory(path: &str, cwd: &str) -> FsResult<Vec<DirEntry>> {
     inode.readdir(0)
 }
 
+/// Snapshot a file's backing pages together with its current EOF.
+pub fn read_file_snapshot(path: &str, cwd: &str) -> FsResult<super::super::page::FileBytes> {
+    let inode = resolve_path(path, cwd)?;
+    let memory = inode
+        .as_any()
+        .downcast_ref::<MemoryInode>()
+        .ok_or(FsError::NotSupported)?;
+    memory.read_file_bytes(0, usize::MAX)
+}
+
 /// ファイルの内容を読み取り
 pub fn read_file_content(path: &str, cwd: &str) -> FsResult<Vec<u8>> {
     let inode = resolve_path(path, cwd)?;

@@ -313,7 +313,7 @@ impl core::fmt::Display for TypeIdError {
 #[derive(Debug, Clone)]
 pub struct DependencyEntry<'a> {
     /// インターフェース名
-    pub interface: &'a str,
+    pub interface: Cow<'a, str>,
     /// 要求するハッシュ値
     pub hash: TypeHash,
     /// 要求する最小バージョン
@@ -363,9 +363,10 @@ pub fn extract_type_ids<'a>(
         .transpose()
 }
 
-fn parse_type_id_section(
-    mut data: &[u8],
-) -> Result<Vec<DependencyEntry<'_>>, DependencyMetadataError> {
+fn parse_type_id_section<'a>(
+    data: impl Into<super::ArtifactBytes<'a>>,
+) -> Result<Vec<DependencyEntry<'a>>, DependencyMetadataError> {
+    let mut data = data.into();
     use kernel_api::type_metadata::{
         ENTRY_NAME_LEN, ENTRY_SIZE, FORMAT_VERSION, HEADER_SIZE, MAGIC,
     };
@@ -376,7 +377,7 @@ fn parse_type_id_section(
     // LOOP_PROOF: mode=condition; reason=Each successful iteration consumes at least one header from the finite input slice and an empty remainder ends parsing.;
     while !data.is_empty() {
         let header = data
-            .get(..HEADER_SIZE)
+            .read::<HEADER_SIZE>(0)
             .ok_or(DependencyMetadataError::Truncated)?;
         if header[..4] != MAGIC {
             return Err(DependencyMetadataError::InvalidMagic);
@@ -396,14 +397,24 @@ fn parse_type_id_section(
         dependencies
             .try_reserve(count)
             .map_err(|_| DependencyMetadataError::OutOfMemory)?;
-        for entry in entries.as_chunks::<ENTRY_SIZE>().0 {
+        for index in 0..count {
+            let offset = index * ENTRY_SIZE;
+            let entry = entries
+                .read::<ENTRY_SIZE>(offset)
+                .ok_or(DependencyMetadataError::Truncated)?;
             let name = &entry[..ENTRY_NAME_LEN];
             let end = name
                 .iter()
                 .position(|byte| *byte == 0)
                 .unwrap_or(ENTRY_NAME_LEN);
-            let interface = core::str::from_utf8(&name[..end])
-                .map_err(|_| DependencyMetadataError::InvalidName)?;
+            let interface = entries
+                .get(offset..offset + end)
+                .ok_or(DependencyMetadataError::Truncated)?
+                .name()
+                .map_err(|cause| match cause {
+                    super::LoadError::OutOfMemory => DependencyMetadataError::OutOfMemory,
+                    _ => DependencyMetadataError::InvalidName,
+                })?;
             if interface.is_empty() {
                 return Err(DependencyMetadataError::InvalidName);
             }
@@ -420,7 +431,7 @@ fn parse_type_id_section(
                 ),
             });
         }
-        data = &data[end..];
+        data = data.get(end..).ok_or(DependencyMetadataError::Truncated)?;
     }
     Ok(dependencies)
 }
@@ -473,7 +484,7 @@ pub fn verify_cell_dependencies(deps: &[DependencyEntry<'_>]) -> Result<(), Type
     let registry = INTERFACE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
 
     for dep in deps {
-        registry.verify_with_version(dep.interface, dep.hash, dep.min_version)?;
+        registry.verify_with_version(&dep.interface, dep.hash, dep.min_version)?;
     }
 
     Ok(())
@@ -622,7 +633,7 @@ mod tests {
         register_kernel_interface_manual(iface, hash, ver);
 
         let deps = [DependencyEntry {
-            interface: iface,
+            interface: iface.into(),
             hash,
             min_version: SemVer::new(1, 0, 0),
         }];
@@ -639,7 +650,7 @@ mod tests {
         register_kernel_interface_manual(iface, actual, SemVer::new(1, 0, 0));
 
         let deps = [DependencyEntry {
-            interface: iface,
+            interface: iface.into(),
             hash: required,
             min_version: SemVer::new(1, 0, 0),
         }];

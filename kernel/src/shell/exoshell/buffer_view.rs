@@ -47,7 +47,6 @@ impl KernelBufferView {
 
     /// 既存の`Arc<Vec<u8>>`からバッファビューを作成（ゼロコピー）
     ///
-    /// ShellServices::read_file_zero_copy()との統合用。
     /// データのコピーは一切発生しない。
     pub fn from_arc(data: Arc<Vec<u8>>) -> Self {
         let len = data.len();

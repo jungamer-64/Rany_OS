@@ -88,11 +88,33 @@ impl FileBytes {
 
     /// Visit the contiguous windows of this range in file order.
     pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-        let mut pages = self.first.iter().chain(&self.remaining).peekable();
-        let mut page_index = self.offset >> PAGE_SHIFT;
-        let mut start = (self.offset as usize) & PAGE_MASK;
-        let mut remaining = self.len;
-        core::iter::from_fn(move || {
+        self.chunks_in(0..self.len)
+            .expect("the whole snapshot range")
+    }
+
+    /// Borrow a bounded range of snapshot bytes without scanning preceding pages.
+    pub(crate) fn chunks_in(
+        &self,
+        range: core::ops::Range<usize>,
+    ) -> Option<impl Iterator<Item = &[u8]>> {
+        let len = range.end.checked_sub(range.start)?;
+        if range.end > self.len {
+            return None;
+        }
+        let offset = self.offset + range.start as u64;
+        let mut page_index = offset >> PAGE_SHIFT;
+        let later = self
+            .remaining
+            .partition_point(|(index, _)| *index < page_index);
+        let mut pages = self
+            .first
+            .iter()
+            .filter(move |(index, _)| *index >= page_index)
+            .chain(&self.remaining[later..])
+            .peekable();
+        let mut start = (offset as usize) & PAGE_MASK;
+        let mut remaining = len;
+        Some(core::iter::from_fn(move || {
             if remaining == 0 {
                 return None;
             }
@@ -106,7 +128,7 @@ impl FileBytes {
             page_index += 1;
             start = 0;
             Some(chunk)
-        })
+        }))
     }
 }
 

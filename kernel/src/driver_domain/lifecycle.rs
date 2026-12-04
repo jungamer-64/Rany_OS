@@ -148,9 +148,9 @@ pub fn create(config: &DriverDomainConfig) -> Result<DriverDomainId, DriverDomai
 /// 2. 対応するDomainを作成
 /// 3. リソースクォータを設定
 /// 4. NUMAアフィニティを設定
-pub fn load(
+pub fn load<'a>(
     id: DriverDomainId,
-    artifact_data: &[u8],
+    artifact_data: impl Into<crate::loader::ArtifactBytes<'a>>,
 ) -> Result<(CellId, DomainId), DriverDomainError> {
     let manager = driver_domain_manager();
     let _invocation = manager.reserve_call(id, super::LifecycleOperation::Load)?;
@@ -522,9 +522,9 @@ pub fn unload(id: DriverDomainId) -> Result<(), DriverDomainError> {
 ///
 /// 最も一般的な使用パターン。設定に基づいてドライバドメインを
 /// 完全にセットアップする。
-pub fn create_and_start(
+pub fn create_and_start<'a>(
     config: &DriverDomainConfig,
-    artifact_data: &[u8],
+    artifact_data: impl Into<crate::loader::ArtifactBytes<'a>>,
 ) -> Result<(DriverDomainId, Vec<DriverHandle>), DriverDomainError> {
     // 1. 作成
     let id = create(config)?;
@@ -551,9 +551,9 @@ pub fn create_and_start(
 }
 
 /// よく使うデフォルト設定で DriverDomain を作成して開始する簡易API
-pub fn create_and_start_default(
+pub fn create_and_start_default<'a>(
     name: &str,
-    artifact_data: &[u8],
+    artifact_data: impl Into<crate::loader::ArtifactBytes<'a>>,
     allow_unsafe: bool,
 ) -> Result<(DriverDomainId, Vec<DriverHandle>), DriverDomainError> {
     let mut config = DriverDomainConfig::new(name)

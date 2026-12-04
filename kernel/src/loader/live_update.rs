@@ -521,10 +521,10 @@ impl LiveUpdateManager {
     /// in the pending transaction; [`Self::pending_status`] reports that progress.
     /// Maintenance or commit/rollback must finish it before another update starts.
     /// Busy driver operations and retained code leases do not discard the candidate.
-    pub fn perform_update(
+    pub fn perform_update<'a>(
         &self,
         _cell_id: u64,
-        _new_elf_data: &[u8],
+        _new_elf_data: impl Into<super::ArtifactBytes<'a>>,
     ) -> Result<u64, LiveUpdateError> {
         let _operation = self.begin_operation()?;
         {
@@ -540,7 +540,7 @@ impl LiveUpdateManager {
                 health_failure: None,
             };
         }
-        self.perform_update_inner(_cell_id, _new_elf_data)
+        self.perform_update_inner(_cell_id, _new_elf_data.into())
     }
 
     fn begin_operation(&self) -> Result<UpdateOperation<'_>, LiveUpdateError> {
@@ -553,7 +553,7 @@ impl LiveUpdateManager {
     fn perform_update_inner(
         &self,
         old_id_u64: u64,
-        new_elf_data: &[u8],
+        new_elf_data: super::ArtifactBytes<'_>,
     ) -> Result<u64, LiveUpdateError> {
         let old_cell_id = crate::loader::CellId::from_u64(old_id_u64);
 

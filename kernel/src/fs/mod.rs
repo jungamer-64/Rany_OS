@@ -58,7 +58,7 @@ pub use fs_model::{
 };
 pub use memfs::{
     MemoryFs, MemoryInode, copy_file, copy_file_cow, create_symlink, init_shell_fs, list_directory,
-    make_directory, move_file, read_file_content, remove_directory, remove_file, resolve_path,
-    shell_fs, stat_file, touch_file, write_file_content,
+    make_directory, move_file, read_file_content, read_file_snapshot, remove_directory,
+    remove_file, resolve_path, shell_fs, stat_file, touch_file, write_file_content,
 };
 pub use page::{FileBytes, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, Page, PagedContent, new_zero_page};

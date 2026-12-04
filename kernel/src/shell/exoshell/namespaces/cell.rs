@@ -681,9 +681,9 @@ impl CellNamespace {
             Err(e) => return e,
         };
 
-        let content = match crate::shell::runtime::read_file_zero_copy(&path) {
+        let content = match crate::fs::read_file_snapshot(&path, "/") {
             Ok(c) => c,
-            Err(e) => return ExoValue::Error(format!("Failed to read file '{}': {}", path, e)),
+            Err(e) => return ExoValue::Error(format!("Failed to read file '{}': {:?}", path, e)),
         };
 
         let loader = match crate::loader::ElfLoader::new(&content) {
@@ -715,7 +715,7 @@ impl CellNamespace {
         let mut dep_vals = Vec::new();
         let mut all_compatible = true;
         for dep in &deps {
-            let kernel = crate::loader::type_id::get_kernel_interface(dep.interface);
+            let kernel = crate::loader::type_id::get_kernel_interface(dep.interface.as_ref());
             let mut m = BTreeMap::new();
             let (
                 kernel_present,
@@ -760,7 +760,7 @@ impl CellNamespace {
             let compatible_flag = compatible.unwrap_or(false);
             all_compatible &= compatible_flag;
 
-            Self::map_insert(&mut m, "interface", Self::vstr(dep.interface));
+            Self::map_insert(&mut m, "interface", Self::vstr(dep.interface.as_ref()));
             Self::map_insert(
                 &mut m,
                 "required_hash_hex",
@@ -921,9 +921,9 @@ impl CellNamespace {
             return ExoValue::Error(format!("DriverCell '{}' already exists", name));
         }
 
-        let content = match crate::shell::runtime::read_file_zero_copy(&path) {
+        let content = match crate::fs::read_file_snapshot(&path, "/") {
             Ok(c) => c,
-            Err(e) => return ExoValue::Error(format!("Failed to read file '{}': {}", path, e)),
+            Err(e) => return ExoValue::Error(format!("Failed to read file '{}': {:?}", path, e)),
         };
 
         match lifecycle::create_and_start_default(&name, &content, allow_unsafe) {
@@ -973,9 +973,9 @@ impl CellNamespace {
             Err(e) => return e,
         };
 
-        let content = match crate::shell::runtime::read_file_zero_copy(&path) {
+        let content = match crate::fs::read_file_snapshot(&path, "/") {
             Ok(c) => c,
-            Err(e) => return ExoValue::Error(format!("Failed to read file '{}': {}", path, e)),
+            Err(e) => return ExoValue::Error(format!("Failed to read file '{}': {:?}", path, e)),
         };
 
         match hot_swap::hot_swap(id, &content) {

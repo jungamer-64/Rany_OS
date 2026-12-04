@@ -13,9 +13,11 @@ pub mod signature;
 pub mod staged_pci;
 pub mod type_id;
 
+mod artifact_bytes;
 mod cell_lookup;
 pub(crate) mod cell_runtime;
 pub(crate) mod code;
+pub use artifact_bytes::ArtifactBytes;
 pub(crate) use cell_lookup::*;
 pub use cell_runtime::CellRuntimeError;
 pub use elf::{CellInfo, ElfLoader};
@@ -447,10 +449,15 @@ impl core::fmt::Display for LoadError {
 /// Rejects signature/unsafe policy, malformed or incompatible metadata,
 /// unresolved imports and invalid image layout. Allocation or relocation errors
 /// prevent registry publication; a partially prepared image has no public CellId.
-pub fn load_cell(name: &str, elf_data: &[u8], allow_unsafe: bool) -> Result<CellId, LoadError> {
+pub fn load_cell<'a>(
+    name: &str,
+    elf_data: impl Into<ArtifactBytes<'a>>,
+    allow_unsafe: bool,
+) -> Result<CellId, LoadError> {
+    let elf_data = elf_data.into();
     // 1. 署名の検証
     let signature = signature::extract_signature(elf_data)?;
-    if !signature::verify_signature(&signature, elf_data) {
+    if !signature::verify_signature(&signature, || elf_data.hash()) {
         return Err(LoadError::InvalidSignature);
     }
 
@@ -485,7 +492,7 @@ fn validate_driver_pack_manifest(
 
 fn load_driver_pack_cell(
     name: &str,
-    pack_data: &[u8],
+    pack_data: ArtifactBytes<'_>,
     allow_unsafe: bool,
 ) -> Result<CellId, LoadError> {
     let pack = driver_pack::parse_driver_pack(pack_data)?;
@@ -514,11 +521,12 @@ fn load_driver_pack_cell(
 /// This preserves the DriverDomain lifecycle split between load and start while
 /// still accepting packaged driver artifacts staged from boot artifacts or PCI
 /// probing.
-pub(crate) fn load_driver_artifact_cell(
+pub(crate) fn load_driver_artifact_cell<'a>(
     name: &str,
-    data: &[u8],
+    data: impl Into<ArtifactBytes<'a>>,
     allow_unsafe: bool,
 ) -> Result<CellId, LoadError> {
+    let data = data.into();
     if driver_pack::is_driver_pack(data) {
         load_driver_pack_cell(name, data, allow_unsafe)
     } else {
@@ -573,9 +581,9 @@ fn validate_cell_requirements(name: &str, loader: &elf::ElfLoader<'_>) -> Result
     Ok(())
 }
 
-fn load_cell_with_flags(
+fn load_cell_with_flags<'a>(
     name: &str,
-    elf_data: &[u8],
+    elf_data: impl Into<ArtifactBytes<'a>>,
     allow_unsafe: bool,
     contains_unsafe: bool,
     signature_verified: bool,
@@ -589,7 +597,7 @@ fn load_cell_with_flags(
     let cell_info = loader.parse()?;
 
     for import in &cell_info.imports {
-        if with_registry(|r| r.resolve_symbol(import)).is_none() {
+        if with_registry(|r| r.resolve_symbol(import.as_ref())).is_none() {
             return Err(LoadError::UnresolvedDependency((*import).to_string()));
         }
     }
@@ -956,10 +964,43 @@ mod tests {
         let mut unaligned = vec![0];
         unaligned.extend_from_slice(&elf);
         let loader = ElfLoader::new(&unaligned[1..]).unwrap();
+        let section = loader
+            .section_data(b".metadata")
+            .unwrap()
+            .expect("metadata");
+        assert!(section.same_bytes(b"payload"));
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn artifact_parser_reads_split_records_from_the_snapshot() {
+        use crate::fs::{AsyncInode, AsyncMemoryInode, FileMode, Inode, MemoryInode, PAGE_SIZE};
+        let elf = build_test_elf(Some((".metadata", b"payload")));
+        let inode = alloc::sync::Arc::new(MemoryInode::new_file(1, FileMode::DEFAULT_FILE));
+        let base = PAGE_SIZE - 9;
+        inode
+            .write(base as u64, &elf)
+            .expect("write split ELF header");
+        let wrapper = AsyncMemoryInode::new(inode.clone());
+        let mut read = wrapper.read_zero_copy(base as u64, elf.len());
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        let core::task::Poll::Ready(Ok(snapshot)) = read.as_mut().poll(&mut cx) else {
+            panic!("MemFS completes its page snapshot immediately");
+        };
+        let artifact = ArtifactBytes::from(&snapshot);
+        let first = inode.get_page(0).expect("file page");
         assert_eq!(
-            loader.section_data(b".metadata").unwrap(),
-            Some(&b"payload"[..])
+            artifact.chunks().next().unwrap().as_ptr(),
+            first[base..].as_ptr()
         );
+        inode.truncate(0).expect("truncate after snapshot");
+        assert_eq!(artifact.hash(), crate::crypto::sha256::compute(&elf));
+        let loader = ElfLoader::new(artifact).expect("split ELF header");
+        let section = loader
+            .section_data(b".metadata")
+            .expect("valid sections")
+            .expect("metadata");
+        assert!(section.same_bytes(b"payload"));
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -969,18 +1010,18 @@ mod tests {
         let table = u64::from_le_bytes(elf[0x28..0x30].try_into().unwrap()) as usize;
         let payload_header = table + 128;
         write_u32(&mut elf, payload_header + 4, 8); // SHT_NOBITS has no file bytes.
-        assert_eq!(
+        assert!(matches!(
             ElfLoader::new(&elf).unwrap().section_data(b".metadata"),
             Err(elf::SectionError::NoFileData(2))
-        );
+        ));
         write_u32(&mut elf, payload_header + 4, 1);
         let duplicate = elf[payload_header..payload_header + 64].to_vec();
         elf.extend_from_slice(&duplicate);
         write_u16(&mut elf, 0x3c, 4);
-        assert_eq!(
+        assert!(matches!(
             ElfLoader::new(&elf).unwrap().section_data(b".metadata"),
             Err(elf::SectionError::DuplicateName)
-        );
+        ));
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -990,22 +1031,22 @@ mod tests {
         let table = u64::from_le_bytes(original[0x28..0x30].try_into().unwrap()) as usize;
         let mut elf = original.clone();
         write_u64(&mut elf, 0x28, u64::MAX);
-        assert_eq!(
+        assert!(matches!(
             ElfLoader::new(&elf).unwrap().section_data(b".metadata"),
             Err(elf::SectionError::InvalidTable)
-        );
+        ));
         elf.copy_from_slice(&original);
         write_u64(&mut elf, table + 128 + 0x18, u64::MAX);
-        assert_eq!(
+        assert!(matches!(
             ElfLoader::new(&elf).unwrap().section_data(b".metadata"),
             Err(elf::SectionError::InvalidData(2))
-        );
+        ));
         elf.copy_from_slice(&original);
         write_u32(&mut elf, table + 128, u32::MAX);
-        assert_eq!(
+        assert!(matches!(
             ElfLoader::new(&elf).unwrap().section_data(b".metadata"),
             Err(elf::SectionError::InvalidName(2))
-        );
+        ));
         elf.copy_from_slice(&original);
         let names_size = u64::from_le_bytes(
             elf[table + 64 + 0x20..table + 64 + 0x28]
@@ -1013,10 +1054,10 @@ mod tests {
                 .unwrap(),
         );
         write_u64(&mut elf, table + 64 + 0x20, names_size - 1);
-        assert_eq!(
+        assert!(matches!(
             ElfLoader::new(&elf).unwrap().section_data(b".metadata"),
             Err(elf::SectionError::InvalidStringTable)
-        );
+        ));
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -1029,7 +1070,7 @@ mod tests {
         );
         let before = registry_snapshot();
 
-        match load_driver_pack_cell("test_driver", &pack, true) {
+        match load_driver_pack_cell("test_driver", (&pack).into(), true) {
             Err(LoadError::AbiIncompatible(message)) => {
                 assert!(str_eq(message.as_str(), "Kernel API ABI version too old"));
             }

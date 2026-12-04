@@ -55,7 +55,10 @@ pub fn verify_loop_proof_metadata(
         .section_data(LOOP_PROOF_SECTION_NAME.as_bytes())
         .map_err(LoopProofError::InvalidElf)?
         .ok_or(LoopProofError::MissingSection)?;
-    parse_loop_proof_section(section)
+    let header = section
+        .read::<LOOP_PROOF_SECTION_MIN_SIZE>(0)
+        .ok_or(LoopProofError::InvalidSize(section.len()))?;
+    parse_loop_proof_section(&header)
 }
 
 fn parse_loop_proof_section(section_data: &[u8]) -> Result<LoopProofMetadata, LoopProofError> {

@@ -1,4 +1,4 @@
-use super::{Elf64SectionHeader, ElfLoader, MAX_SECTIONS};
+use super::{ArtifactBytes, Elf64SectionHeader, ElfLoader, MAX_SECTIONS};
 
 /// Section lookup fails independently of whether the requested name is present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +35,7 @@ impl core::fmt::Display for SectionError {
 /// An immutable section-table window. Its stride and complete extent are checked
 /// once; the number of entries is derived from that same window.
 pub(super) struct SectionHeaders<'a> {
-    table: &'a [u8],
+    table: ArtifactBytes<'a>,
     stride: usize,
 }
 
@@ -52,7 +52,9 @@ impl SectionHeaders<'_> {
         if index >= self.len() {
             return Err(SectionError::InvalidTable);
         }
-        crate::util::read_struct(self.table, index * self.stride).ok_or(SectionError::InvalidTable)
+        self.table
+            .record(index * self.stride)
+            .ok_or(SectionError::InvalidTable)
     }
 }
 
@@ -65,7 +67,7 @@ impl<'a> ElfLoader<'a> {
         if count == 0 {
             return if offset == 0 && names_index == 0 {
                 Ok(SectionHeaders {
-                    table: &[],
+                    table: (&[] as &[u8]).into(),
                     stride: core::mem::size_of::<Elf64SectionHeader>(),
                 })
             } else {
@@ -98,7 +100,7 @@ impl<'a> ElfLoader<'a> {
     pub(in crate::loader) fn section_data(
         &self,
         name: &[u8],
-    ) -> Result<Option<&'a [u8]>, SectionError> {
+    ) -> Result<Option<ArtifactBytes<'a>>, SectionError> {
         let headers = self.section_headers()?;
         let names_index = usize::from(self.header.e_shstrndx);
         if headers.is_empty() || names_index == 0 {
@@ -112,7 +114,9 @@ impl<'a> ElfLoader<'a> {
             return Err(SectionError::InvalidStringTable);
         }
         let names = self.section_bytes(&names_header, names_index)?;
-        if names.first() != Some(&0) || names.last() != Some(&0) {
+        if names.byte(0) != Some(0)
+            || names.len().checked_sub(1).and_then(|last| names.byte(last)) != Some(0)
+        {
             return Err(SectionError::InvalidStringTable);
         }
         let mut found = None;
@@ -124,11 +128,11 @@ impl<'a> ElfLoader<'a> {
             let suffix = names
                 .get(header.sh_name as usize..)
                 .ok_or(SectionError::InvalidName(index))?;
-            let end = suffix
-                .iter()
-                .position(|byte| *byte == 0)
-                .ok_or(SectionError::InvalidName(index))?;
-            if &suffix[..end] != name {
+            let end = suffix.find_zero().ok_or(SectionError::InvalidName(index))?;
+            if !suffix
+                .get(..end)
+                .is_some_and(|value| value.same_bytes(name))
+            {
                 continue;
             }
             if found.is_some() {
@@ -146,7 +150,7 @@ impl<'a> ElfLoader<'a> {
         &self,
         header: &Elf64SectionHeader,
         index: usize,
-    ) -> Result<&'a [u8], SectionError> {
+    ) -> Result<ArtifactBytes<'a>, SectionError> {
         let start =
             usize::try_from(header.sh_offset).map_err(|_| SectionError::InvalidData(index))?;
         let size = usize::try_from(header.sh_size).map_err(|_| SectionError::InvalidData(index))?;

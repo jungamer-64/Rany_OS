@@ -44,7 +44,7 @@ pub fn cache_runtime_fixture_cell(path: &str, data: &[u8]) {
 }
 
 #[cfg(feature = "qemu-test-export")]
-fn cached_runtime_fixture_cell(path: &str) -> Option<Vec<u8>> {
+fn cached_runtime_fixture_cell(path: &str) -> Option<&'static [u8]> {
     match fixture_variant(path) {
         Some(1) => {
             let ptr = RUNTIME_FIXTURE_V1_PTR.load(Ordering::Acquire);
@@ -61,7 +61,7 @@ fn cached_runtime_fixture_cell(path: &str) -> Option<Vec<u8>> {
     .map(|(ptr, len)| {
         // SAFETY: pointers/lengths are captured from boot artifact bytes, which stay
         // resident for the kernel lifetime in these QEMU test profiles.
-        unsafe { core::slice::from_raw_parts(ptr as *const u8, len) }.to_vec()
+        unsafe { core::slice::from_raw_parts(ptr as *const u8, len) }
     })
 }
 
@@ -350,8 +350,8 @@ impl RuntimeCaseError {
 struct RuntimeContext {
     driver_domain_id: DriverDomainId,
     staged_pci_domain_id: DriverDomainId,
-    v1_cell: Vec<u8>,
-    v2_cell: Vec<u8>,
+    v1_cell: crate::fs::FileBytes,
+    v2_cell: crate::fs::FileBytes,
     too_new_pack: Vec<u8>,
 }
 
@@ -560,11 +560,11 @@ async fn preflight() -> Result<RuntimeContext, RuntimeCaseError> {
         ));
     }
 
-    let v1_cell = read_fixture_cell("/cells/driver_cell_probe_v1.cell")?;
-    let v2_cell = read_fixture_cell("/cells/driver_cell_probe_v2.cell")?;
+    let v1_cell = read_fixture_cell("/cells/driver_cell_probe_v1.cell").await?;
+    let v2_cell = read_fixture_cell("/cells/driver_cell_probe_v2.cell").await?;
     let too_new_pack = crate::loader::driver_pack::build_unsigned_driver_pack(
         "driver_cell_probe_too_new",
-        &v1_cell,
+        b"\x7fELF",
         kernel_api::abi::driver::KERNEL_API_ABI_VERSION + 1,
     );
     runtime_log_line("[driver-cell-runtime] preflight: fixtures loaded");
@@ -1141,8 +1141,8 @@ fn ensure_running_idle(id: DriverDomainId) -> Result<(), RuntimeCaseError> {
 }
 
 #[cfg(feature = "qemu-test-export")]
-fn read_fixture_cell(path: &str) -> Result<Vec<u8>, RuntimeCaseError> {
-    match crate::fs::read_file_content(path, "/") {
+async fn read_fixture_cell(path: &str) -> Result<crate::fs::FileBytes, RuntimeCaseError> {
+    match crate::fs::read_file_snapshot(path, "/") {
         Ok(data) => Ok(data),
         Err(fs_err) => {
             let key = path.strip_prefix('/').unwrap_or(path);
@@ -1151,7 +1151,17 @@ fn read_fixture_cell(path: &str) -> Result<Vec<u8>, RuntimeCaseError> {
                     "[driver-cell-runtime] fixture fallback from boot artifact cache: {}",
                     path
                 ));
-                Ok(data)
+                use crate::fs::{AsyncInode, AsyncMemoryInode, FileMode, Inode, MemoryInode};
+                let inode = MemoryInode::new_file(1, FileMode::DEFAULT_FILE);
+                inode.write(0, data).map_err(|cause| {
+                    RuntimeCaseError::failed(format!("fixture write failed: {cause:?}"))
+                })?;
+                AsyncMemoryInode::new(alloc::sync::Arc::new(inode))
+                    .read_zero_copy(0, data.len())
+                    .await
+                    .map_err(|cause| {
+                        RuntimeCaseError::failed(format!("fixture snapshot failed: {cause:?}"))
+                    })
             } else {
                 Err(RuntimeCaseError::failed(format!(
                     "missing {}: {:?}",

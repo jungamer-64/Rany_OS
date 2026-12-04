@@ -36,7 +36,8 @@
 //! | `R_X86_64_32` | 10 | 32-bit absolute (zero-extended) |
 //! | `R_X86_64_32S` | 11 | 32-bit absolute (sign-extended) |
 //!
-use super::LoadError;
+use super::{ArtifactBytes, LoadError};
+use alloc::borrow::Cow;
 
 mod elf_loader_impl;
 mod sections;
@@ -46,7 +47,6 @@ pub use sections::SectionError;
 mod pkey_tests;
 #[cfg(not(any(test, feature = "bench")))]
 use crate::mm::virt::higher_half::PageFlags;
-use alloc::string::ToString;
 #[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
@@ -276,10 +276,9 @@ pub struct CellInfo<'a> {
     /// アライメント要件
     pub alignment: usize,
     /// エクスポートされたシンボル (name, value)
-    /// name は ELF 内の文字列テーブルへの参照（ゼロコピー）
-    pub exports: Vec<(&'a str, u64)>,
-    /// インポートしているシンボル（ゼロコピー参照）
-    pub imports: Vec<&'a str>,
+    pub exports: Vec<(Cow<'a, str>, u64)>,
+    /// インポートしているシンボル
+    pub imports: Vec<Cow<'a, str>>,
     /// ロードするセグメント情報
     pub segments: Vec<SegmentInfo>,
 }
@@ -318,13 +317,13 @@ pub struct SegmentInfo {
 /// - リロケーション数制限
 pub struct ElfLoader<'a> {
     /// ELFバイナリデータへの参照
-    data: &'a [u8],
+    data: ArtifactBytes<'a>,
     /// パース済みのELF64ヘッダー
     header: Elf64Header,
 }
 
 /// Validate ELF file size constraints.
-fn validate_elf_size(data: &[u8]) -> Result<(), LoadError> {
+fn validate_elf_size(data: ArtifactBytes<'_>) -> Result<(), LoadError> {
     if data.len() < mem::size_of::<Elf64Header>() {
         return Err(LoadError::InvalidFormat("File too small".into()));
     }

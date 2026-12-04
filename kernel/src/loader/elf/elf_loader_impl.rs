@@ -11,11 +11,13 @@ impl<'a> ElfLoader<'a> {
     /// Rejects oversized/truncated inputs and unsupported ELF class, byte order
     /// or machine. Section and segment contents are validated when accessed;
     /// creating a parser does not grant execution admission.
-    pub fn new(data: &'a [u8]) -> Result<Self, LoadError> {
+    pub fn new(data: impl Into<ArtifactBytes<'a>>) -> Result<Self, LoadError> {
+        let data = data.into();
         validate_elf_size(data)?;
 
         // 【設計書 2.2】安全なラッパーを使用してヘッダーを読み取り
-        let header: Elf64Header = crate::util::read_struct(data, 0)
+        let header: Elf64Header = data
+            .record(0)
             .ok_or_else(|| LoadError::InvalidFormat("Failed to read ELF header".into()))?;
 
         // マジックナンバーの検証
@@ -148,11 +150,10 @@ impl<'a> ElfLoader<'a> {
             let table = self.data.get(start..end).ok_or_else(|| {
                 LoadError::InvalidFormat("Program header table outside ELF".into())
             })?;
-            for slot in table.chunks_exact(stride) {
-                let ph: Elf64ProgramHeader =
-                    crate::util::read_struct(slot, 0).ok_or_else(|| {
-                        LoadError::InvalidFormat("Failed to read program header".into())
-                    })?;
+            for index in 0..usize::from(self.header.e_phnum) {
+                let ph: Elf64ProgramHeader = table.record(index * stride).ok_or_else(|| {
+                    LoadError::InvalidFormat("Failed to read program header".into())
+                })?;
                 if ph.p_type == PT_LOAD {
                     self.validate_load_segment(&ph, &mut segments, &mut max_addr, &mut alignment)?;
                 }
@@ -174,8 +175,8 @@ impl<'a> ElfLoader<'a> {
 
     fn parse_symbols(
         &self,
-        exports: &mut Vec<(&'a str, u64)>,
-        imports: &mut Vec<&'a str>,
+        exports: &mut Vec<(Cow<'a, str>, u64)>,
+        imports: &mut Vec<Cow<'a, str>>,
     ) -> Result<(), LoadError> {
         let headers = self.section_headers().map_err(LoadError::InvalidSections)?;
         let mut has_static_symbols = false;
@@ -202,8 +203,8 @@ impl<'a> ElfLoader<'a> {
         &self,
         index: usize,
         sh: &Elf64SectionHeader,
-        exports: &mut Vec<(&'a str, u64)>,
-        imports: &mut Vec<&'a str>,
+        exports: &mut Vec<(Cow<'a, str>, u64)>,
+        imports: &mut Vec<Cow<'a, str>>,
     ) -> Result<(), LoadError> {
         let records = self.symbol_records(index, sh)?;
         let sym_count = records.len() / mem::size_of::<Elf64Symbol>();
@@ -219,14 +220,15 @@ impl<'a> ElfLoader<'a> {
             return Err(LoadError::OutOfMemory);
         }
 
-        for record in records.as_chunks::<{ mem::size_of::<Elf64Symbol>() }>().0 {
-            let sym: Elf64Symbol = crate::util::read_struct(record, 0)
+        for index in 0..sym_count {
+            let sym: Elf64Symbol = records
+                .record(index * mem::size_of::<Elf64Symbol>())
                 .ok_or_else(|| LoadError::InvalidFormat("Invalid symbol record".into()))?;
 
             // グローバルシンボルのみ処理
             if sym.binding() == STB_GLOBAL
                 && sym.st_name != 0
-                && let Some(name) = self.get_string(strtab, sym.st_name as usize)
+                && let Some(name) = self.get_string(strtab, sym.st_name as usize)?
             {
                 if name.is_empty() {
                     continue;
@@ -240,7 +242,10 @@ impl<'a> ElfLoader<'a> {
                 } else {
                     // 定義済みシンボル = エクスポート（ゼロコピー）
                     // avoid duplicate exports of same name/value
-                    if !exports.iter().any(|&(n, v)| n == name && v == sym.st_value) {
+                    if !exports
+                        .iter()
+                        .any(|(n, v)| *n == name && *v == sym.st_value)
+                    {
                         exports.push((name, sym.st_value));
                     }
                 }
@@ -254,7 +259,7 @@ impl<'a> ElfLoader<'a> {
         &self,
         index: usize,
         header: &Elf64SectionHeader,
-    ) -> Result<&'a [u8], LoadError> {
+    ) -> Result<ArtifactBytes<'a>, LoadError> {
         let size = mem::size_of::<Elf64Symbol>();
         if !matches!(header.sh_type, SHT_SYMTAB | SHT_DYNSYM)
             || header.sh_entsize != size as u64
@@ -273,7 +278,7 @@ impl<'a> ElfLoader<'a> {
             .map_err(LoadError::InvalidSections)
     }
 
-    fn get_string_table(&self, index: usize) -> Result<&'a [u8], LoadError> {
+    fn get_string_table(&self, index: usize) -> Result<ArtifactBytes<'a>, LoadError> {
         let header = self
             .section_headers()
             .map_err(LoadError::InvalidSections)?
@@ -287,7 +292,9 @@ impl<'a> ElfLoader<'a> {
         let bytes = self
             .section_bytes(&header, index)
             .map_err(LoadError::InvalidSections)?;
-        if bytes.first() != Some(&0) || bytes.last() != Some(&0) {
+        if bytes.byte(0) != Some(0)
+            || bytes.len().checked_sub(1).and_then(|last| bytes.byte(last)) != Some(0)
+        {
             return Err(LoadError::InvalidFormat(
                 "Invalid symbol string table".into(),
             ));
@@ -295,25 +302,26 @@ impl<'a> ElfLoader<'a> {
         Ok(bytes)
     }
 
-    /// 文字列テーブルから文字列を取得
-    ///
-    /// 【セキュリティ】シンボル名の長さ制限を適用してDoS攻撃を防止
-    pub(super) fn get_string(&self, strtab: &'a [u8], offset: usize) -> Option<&'a str> {
-        if offset >= strtab.len() {
-            return None;
+    fn get_string(
+        &self,
+        strtab: ArtifactBytes<'a>,
+        offset: usize,
+    ) -> Result<Option<Cow<'a, str>>, LoadError> {
+        let max_end = (offset + MAX_SYMBOL_NAME_LENGTH + 1).min(strtab.len());
+        let Some(window) = strtab.get(offset..max_end) else {
+            return Ok(None);
+        };
+        let Some(end) = window.find_zero() else {
+            return Ok(None);
+        };
+        let Some(value) = window.get(..end) else {
+            return Ok(None);
+        };
+        match value.name() {
+            Ok(name) => Ok(Some(name)),
+            Err(LoadError::OutOfMemory) => Err(LoadError::OutOfMemory),
+            Err(_) => Ok(None),
         }
-
-        let max_end = (offset + MAX_SYMBOL_NAME_LENGTH).min(strtab.len());
-        let slice = &strtab[offset..max_end];
-        let pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-
-        // NULL終端が見つからなかった場合（文字列が長すぎる）
-        if pos == slice.len() && (offset + pos >= strtab.len() || strtab[offset + pos] != 0) {
-            // 警告を記録し、Noneを返す
-            return None;
-        }
-
-        core::str::from_utf8(&slice[..pos]).ok()
     }
 
     /// セルをメモリにロード
@@ -431,22 +439,26 @@ impl<'a> ElfLoader<'a> {
             }
             let dest = base_address + segment.vaddr;
             let src_start = segment.file_offset;
-            let src_end = src_start + segment.file_size;
+            let source = src_start
+                .checked_add(segment.file_size)
+                .and_then(|end| self.data.get(src_start..end))
+                .ok_or_else(|| LoadError::InvalidFormat("Segment data out of bounds".into()))?;
 
-            if src_end > self.data.len() {
-                return Err(LoadError::InvalidFormat(
-                    "Segment data out of bounds".into(),
-                ));
+            let mut written = 0;
+            for chunk in source.chunks() {
+                // SAFETY: the source snapshot and new image are disjoint. The
+                // validated segment range covers every copied chunk.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        chunk.as_ptr(),
+                        (dest as *mut u8).add(written),
+                        chunk.len(),
+                    )
+                };
+                written += chunk.len();
             }
 
-            // データをコピー
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    self.data.as_ptr().add(src_start),
-                    dest as *mut u8,
-                    segment.file_size,
-                );
-
                 // BSS領域をゼロで初期化
                 if segment.mem_size > segment.file_size {
                     let bss_start = dest + segment.file_size;
@@ -677,8 +689,9 @@ impl<'a> ElfLoader<'a> {
             .try_reserve_exact(symbol_count)
             .map_err(|_| LoadError::OutOfMemory)?;
         cache.resize(symbol_count, None);
-        for record in records.as_chunks::<{ mem::size_of::<Elf64Rela>() }>().0 {
-            let rela: Elf64Rela = crate::util::read_struct(record, 0)
+        for index in 0..records.len() / size {
+            let rela: Elf64Rela = records
+                .record(index * size)
                 .ok_or_else(|| LoadError::RelocationFailed("Invalid relocation record".into()))?;
             let symbol_index = rela.symbol() as usize;
             // STN_UNDEF supplies zero without resolving a symbol definition.
@@ -702,8 +715,8 @@ impl<'a> ElfLoader<'a> {
     fn resolve_symbol_cached<F>(
         &self,
         index: usize,
-        symbols: &[u8],
-        strtab: &[u8],
+        symbols: ArtifactBytes<'a>,
+        strtab: ArtifactBytes<'a>,
         loaded: &LoadedCell,
         resolve: &F,
         cache: &mut [Option<usize>],
@@ -717,23 +730,18 @@ impl<'a> ElfLoader<'a> {
         if let Some(value) = *cached {
             return Ok(value);
         }
-        let record = symbols
-            .as_chunks::<{ mem::size_of::<Elf64Symbol>() }>()
-            .0
-            .get(index)
-            .ok_or_else(|| {
-                LoadError::RelocationFailed("Relocation symbol index outside table".into())
-            })?;
-        let sym: Elf64Symbol = crate::util::read_struct(record, 0)
+        let sym: Elf64Symbol = symbols
+            .record(index * mem::size_of::<Elf64Symbol>())
             .ok_or_else(|| LoadError::InvalidFormat("Invalid symbol record".into()))?;
         let value = if sym.st_shndx == 0 {
             let name = self
-                .get_string(strtab, sym.st_name as usize)
+                .get_string(strtab, sym.st_name as usize)?
                 .ok_or_else(|| LoadError::InvalidFormat("Invalid symbol name".into()))?;
             if name.is_empty() {
                 0
             } else {
-                resolve(name).ok_or_else(|| LoadError::UnresolvedDependency(name.to_string()))?
+                resolve(name.as_ref())
+                    .ok_or_else(|| LoadError::UnresolvedDependency(name.into_owned()))?
             }
         } else {
             loaded

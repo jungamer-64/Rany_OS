@@ -106,9 +106,9 @@ pub struct CellHealthStatus {
 ///
 /// # Returns
 /// 成功時は `HotSwapResult` を返す
-pub fn hot_swap(
+pub fn hot_swap<'a>(
     id: DriverDomainId,
-    new_elf_data: &[u8],
+    new_elf_data: impl Into<crate::loader::ArtifactBytes<'a>>,
 ) -> Result<HotSwapResult, DriverDomainError> {
     let manager = driver_domain_manager();
     let _invocation = manager.reserve_call(id, super::LifecycleOperation::Update)?;

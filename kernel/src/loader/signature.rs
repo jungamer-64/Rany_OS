@@ -25,6 +25,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// 署名セクションの名前（ELFセクション）
+use super::ArtifactBytes;
+
 const SIGNATURE_SECTION_NAME: &[u8] = b".exorust_sig";
 
 /// 署名のマジックナンバー
@@ -362,10 +364,18 @@ impl SignatureVerifier {
     /// Reports malformed signatures, revoked or untrusted signers, invalid trust
     /// chains, hash mismatches and cryptographic rejection. Development signatures
     /// are accepted only when the verifier's development policy is enabled.
-    pub fn verify(
+    pub fn verify<'a>(
         &mut self,
         signature: &CellSignature,
-        data: &[u8],
+        data: impl Into<ArtifactBytes<'a>>,
+    ) -> Result<(), VerificationError> {
+        self.verify_digest(signature, || data.into().hash())
+    }
+
+    fn verify_digest(
+        &mut self,
+        signature: &CellSignature,
+        digest: impl FnOnce() -> [u8; 32],
     ) -> Result<(), VerificationError> {
         self.stats.verification_attempts += 1;
 
@@ -401,7 +411,7 @@ impl SignatureVerifier {
         }
 
         // 3. ハッシュ検証
-        let computed_hash = self.compute_hash(data);
+        let computed_hash = digest();
         if computed_hash != signature.hash {
             self.stats.failed_verifications += 1;
             return Err(VerificationError::HashMismatch);
@@ -415,10 +425,6 @@ impl SignatureVerifier {
 
         self.stats.successful_verifications += 1;
         Ok(())
-    }
-
-    fn compute_hash(&self, data: &[u8]) -> [u8; 32] {
-        crate::crypto::sha256::compute(data)
     }
 
     fn verify_ed25519(&self, public_key: &[u8; 32], message: &[u8; 32], signature: &[u8]) -> bool {
@@ -461,7 +467,9 @@ impl Default for SignatureVerifier {
 /// # Errors
 /// Rejects malformed ELF headers, ambiguous or unbacked sections and malformed
 /// signature payloads. A malformed section table never selects unsigned policy.
-pub fn extract_signature(elf_data: &[u8]) -> Result<CellSignature, LoadError> {
+pub fn extract_signature<'a>(
+    elf_data: impl Into<ArtifactBytes<'a>>,
+) -> Result<CellSignature, LoadError> {
     let loader = super::elf::ElfLoader::new(elf_data)?;
     if let Some(sig_data) = loader
         .section_data(SIGNATURE_SECTION_NAME)
@@ -483,34 +491,30 @@ pub fn extract_signature(elf_data: &[u8]) -> Result<CellSignature, LoadError> {
     }
 }
 
-fn read_compiler_version(data: &[u8], header: &SignatureHeader) -> Result<String, LoadError> {
+fn read_compiler_version(
+    data: ArtifactBytes<'_>,
+    header: &SignatureHeader,
+) -> Result<String, LoadError> {
     if header.compiler_version_len > 0 {
         let start = header.compiler_version_offset as usize;
         let end = start + header.compiler_version_len as usize;
-        if end > data.len() {
-            return Err(LoadError::InvalidFormat(
-                "Invalid compiler version offset".into(),
-            ));
-        }
-        Ok(String::from(
-            core::str::from_utf8(&data[start..end]).map_err(|_| {
-                LoadError::InvalidFormat("Invalid UTF-8 in compiler version".into())
-            })?,
-        ))
+        let name = data
+            .get(start..end)
+            .ok_or_else(|| LoadError::InvalidFormat("Invalid compiler version offset".into()))?;
+        Ok(name.name()?.into_owned())
     } else {
         Ok(String::new())
     }
 }
 
-fn parse_signature_section(data: &[u8]) -> Result<CellSignature, LoadError> {
+fn parse_signature_section(data: ArtifactBytes<'_>) -> Result<CellSignature, LoadError> {
     use core::mem;
 
     if data.len() < mem::size_of::<SignatureHeader>() {
         return Err(LoadError::InvalidSignature);
     }
 
-    let header: SignatureHeader =
-        crate::util::read_struct(data, 0).ok_or(LoadError::InvalidSignature)?;
+    let header: SignatureHeader = data.record(0).ok_or(LoadError::InvalidSignature)?;
 
     if header.magic != SIGNATURE_MAGIC {
         return Err(LoadError::InvalidSignature);
@@ -525,11 +529,16 @@ fn parse_signature_section(data: &[u8]) -> Result<CellSignature, LoadError> {
     let sig_start = mem::size_of::<SignatureHeader>();
     let sig_end = sig_start + header.signature_len as usize;
 
-    if sig_end > data.len() {
-        return Err(LoadError::InvalidSignature);
+    let signed = data
+        .get(sig_start..sig_end)
+        .ok_or(LoadError::InvalidSignature)?;
+    let mut signature = Vec::new();
+    signature
+        .try_reserve_exact(signed.len())
+        .map_err(|_| LoadError::OutOfMemory)?;
+    for chunk in signed.chunks() {
+        signature.extend_from_slice(chunk);
     }
-
-    let signature = data[sig_start..sig_end].to_vec();
 
     Ok(CellSignature {
         version: header.version,
@@ -607,7 +616,10 @@ pub fn revoke_cell_hash(hash: [u8; 32]) {
 }
 
 /// 署名を検証（グローバル検証器を使用）
-pub fn verify_signature(signature: &CellSignature, data: &[u8]) -> bool {
+pub(super) fn verify_signature(
+    signature: &CellSignature,
+    digest: impl FnOnce() -> [u8; 32],
+) -> bool {
     let mut verifier_guard = GLOBAL_VERIFIER.lock().unwrap_or_else(|e| e.into_inner());
 
     if verifier_guard.is_none() {
@@ -621,7 +633,7 @@ pub fn verify_signature(signature: &CellSignature, data: &[u8]) -> bool {
     }
 
     if let Some(verifier) = verifier_guard.as_mut() {
-        verifier.verify(signature, data).is_ok()
+        verifier.verify_digest(signature, digest).is_ok()
     } else {
         false
     }
@@ -633,9 +645,10 @@ pub fn verify_signature(signature: &CellSignature, data: &[u8]) -> bool {
 /// Returns extraction errors for malformed ELF/signature metadata. Verification
 /// or signer-policy rejection is `Ok(false)`; `Ok(true)` includes unsigned
 /// artifacts accepted by an explicitly enabled development policy.
-pub fn verify_cell(elf_data: &[u8]) -> Result<bool, LoadError> {
+pub fn verify_cell<'a>(elf_data: impl Into<ArtifactBytes<'a>>) -> Result<bool, LoadError> {
+    let elf_data = elf_data.into();
     let signature = extract_signature(elf_data)?;
-    Ok(verify_signature(&signature, elf_data))
+    Ok(verify_signature(&signature, || elf_data.hash()))
 }
 
 /// 検証統計を取得
