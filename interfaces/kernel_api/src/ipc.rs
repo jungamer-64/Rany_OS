@@ -8,7 +8,6 @@ use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::any::TypeId;
 use core::mem::ManuallyDrop;
-use core::ops::{Deref, DerefMut};
 use core::ptr::{self, NonNull};
 
 pub use crate::types_impl::ChannelHandle;
@@ -126,22 +125,6 @@ impl<T: ?Sized> Drop for RRef<T> {
         // SAFETY: this RRef owns the initialized value and no borrow survives.
         unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
         release(self.ptr.cast(), self.owner, self.layout);
-    }
-}
-
-impl<T: ?Sized> Deref for RRef<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: the live RRef retains its initialized value.
-        unsafe { self.ptr.as_ref() }
-    }
-}
-
-impl<T: ?Sized> DerefMut for RRef<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: the unique RRef has exclusive access.
-        unsafe { self.ptr.as_mut() }
     }
 }
 
