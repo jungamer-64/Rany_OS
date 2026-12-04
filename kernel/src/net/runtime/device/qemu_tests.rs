@@ -1,4 +1,4 @@
-use super::tx::NetPortTx;
+use super::tx::{self, NetPortTx};
 use super::*;
 use crate::net::runtime::NetRuntimeHandle;
 use alloc::task::Wake;
@@ -337,7 +337,7 @@ unsafe fn retire_packet_fixture(owner: core::ptr::NonNull<()>) {
     // SAFETY: the fixture initialized this header before sole acquisition.
     unsafe { fixture.header.assume_init_drop() };
 }
-fn packet_fixture(len: usize, physical: u64) -> PacketRef {
+pub(super) fn packet_fixture(len: usize, physical: u64) -> PacketRef {
     counted_packet_fixture(len, physical, &Arc::new(AtomicUsize::new(0)))
 }
 fn counted_packet_fixture(len: usize, physical: u64, releases: &Arc<AtomicUsize>) -> PacketRef {
@@ -843,7 +843,7 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
 }
 
 fn port_tx(max_segments: usize) -> NetPortTx {
-    NetPortTx::new(max_segments, 1).expect("test TX lease storage")
+    NetPortTx::new(max_segments, 1, tx::TxChecksumOffload::Disabled).expect("test TX lease storage")
 }
 
 /// Submit the oldest queued lease and let the fake device accept it.
@@ -1064,11 +1064,6 @@ fn tx_batch_preserves_queue_order_and_individual_outcomes(_runtime: NetRuntimeHa
             let outcome = match index {
                 0 => {
                     delayed = Some(id);
-                    let next = TxLeaseId::new(2).expect("second lease of a fresh port");
-                    assert_eq!(
-                        tx.complete(next, TxDeviceOutcome::Transmitted),
-                        Err(TxCompletionError::NotSubmitted)
-                    );
                     TxSubmissionOutcome::Accepted
                 }
                 1 => TxSubmissionOutcome::Rejected,
@@ -1200,22 +1195,6 @@ fn tx_wakes_parked_worker_when_the_queue_becomes_nonempty(runtime: NetRuntimeHan
         .expect("device quiesces");
 }
 
-fn queued_lease_cannot_be_completed_before_submission(_runtime: NetRuntimeHandle) {
-    let tx = port_tx(8);
-    let payload = PacketPayload::try_single(packet_fixture(8, 0x9350)).expect("payload");
-    tx.admit(TxFrame::whole(payload), NetTxMeta::default())
-        .ok()
-        .expect("admitted frame");
-    // The fresh slab admits slot zero first, with generation zero.
-    let queued = TxLeaseId::new(1).expect("lease identifier");
-    assert_eq!(
-        tx.complete(queued, TxDeviceOutcome::Transmitted),
-        Err(TxCompletionError::NotSubmitted)
-    );
-    tx.close_and_release_queued();
-    assert_eq!(tx.stats().released_unsubmitted, 1);
-}
-
 fn completion_of_another_ports_lease_is_rejected(_runtime: NetRuntimeHandle) {
     let port_a = port_tx(8);
     let port_b = port_tx(8);
@@ -1226,7 +1205,14 @@ fn completion_of_another_ports_lease_is_rejected(_runtime: NetRuntimeHandle) {
         .admit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
         .expect("admitted frame");
+    let second = PacketPayload::try_single(counted_packet_fixture(8, 0x9400, &releases))
+        .expect("second payload");
+    port_b
+        .admit(TxFrame::whole(second), NetTxMeta::default())
+        .ok()
+        .expect("second port admits its first frame");
     let lease_id = accept_next(&port_a);
+    let other_id = accept_next(&port_b);
     assert_eq!(
         port_b.complete(lease_id, TxDeviceOutcome::Transmitted),
         Err(TxCompletionError::UnknownLease)
@@ -1236,6 +1222,45 @@ fn completion_of_another_ports_lease_is_rejected(_runtime: NetRuntimeHandle) {
         .complete(lease_id, TxDeviceOutcome::Transmitted)
         .expect("owning port completes its lease");
     assert_eq!(releases.load(Ordering::SeqCst), 1);
+    port_b
+        .complete(other_id, TxDeviceOutcome::Transmitted)
+        .expect("second port retained its own lease");
+    assert_eq!(releases.load(Ordering::SeqCst), 2);
+}
+
+fn concurrent_tx_batches_keep_their_own_completion_prefix(_runtime: NetRuntimeHandle) {
+    let tx = NetPortTx::new(8, 2, tx::TxChecksumOffload::Disabled).expect("two TX queues");
+    let releases = Arc::new(AtomicUsize::new(0));
+    for index in 0..=TX_SUBMISSION_BATCH {
+        let packet = counted_packet_fixture(8, 0xa000 + 64 * index as u64, &releases);
+        let payload = PacketPayload::try_single(packet).expect("non-empty frame");
+        let flow = u32::from(index == TX_SUBMISSION_BATCH);
+        assert!(
+            tx.admit(TxFrame::whole(payload).in_flow(flow), NetTxMeta::default())
+                .is_ok()
+        );
+    }
+    let mut offered = 0;
+    assert_eq!(
+        tx.submit_batch(0, |id, _, _| {
+            offered += 1;
+            if offered == TX_SUBMISSION_BATCH {
+                assert_eq!(
+                    tx.submit_batch(1, |other, _, _| {
+                        tx.complete(other, TxDeviceOutcome::Transmitted)
+                            .expect("other queue can finish within this queue's offer");
+                        TxSubmissionOutcome::Accepted
+                    }),
+                    1
+                );
+            }
+            tx.complete(id, TxDeviceOutcome::Transmitted)
+                .expect("other queue cannot clear this queue's active prefix");
+            TxSubmissionOutcome::Accepted
+        }),
+        TX_SUBMISSION_BATCH
+    );
+    assert_eq!(releases.load(Ordering::SeqCst), TX_SUBMISSION_BATCH + 1);
 }
 
 fn retained_body_outlives_its_owner_until_completion(_runtime: NetRuntimeHandle) {
@@ -1457,11 +1482,19 @@ pub(crate) async fn device_ownership() -> bool {
         ),
         (
             "queued_lease_cannot_be_completed_before_submission",
-            queued_lease_cannot_be_completed_before_submission,
+            tx::tests::queued_lease_cannot_be_completed_before_submission,
         ),
         (
             "completion_of_another_ports_lease_is_rejected",
             completion_of_another_ports_lease_is_rejected,
+        ),
+        (
+            "concurrent_tx_batches_keep_their_own_completion_prefix",
+            concurrent_tx_batches_keep_their_own_completion_prefix,
+        ),
+        (
+            "checksum_offload_seeds_only_admitted_frames",
+            tx::tests::checksum_offload_seeds_only_admitted_frames,
         ),
         (
             "retained_body_outlives_its_owner_until_completion",

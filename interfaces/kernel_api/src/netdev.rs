@@ -306,6 +306,8 @@ pub const NETDEV_FLAG_TX_TSO4_OFFLOAD: u32 = 1 << 8;
 pub const NETDEV_FLAG_TX_TSO6_OFFLOAD: u32 = 1 << 9;
 pub const NETDEV_FLAG_RX_TSO4_OFFLOAD: u32 = 1 << 10;
 pub const NETDEV_FLAG_RX_TSO6_OFFLOAD: u32 = 1 << 11;
+/// The TX checksum engine takes an in-packet transport pseudo-header seed.
+pub const NETDEV_FLAG_TX_CSUM_PARTIAL: u32 = 1 << 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetDeviceInfo {

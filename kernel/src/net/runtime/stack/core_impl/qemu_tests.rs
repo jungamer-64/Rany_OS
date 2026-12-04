@@ -361,7 +361,12 @@ fn complete_probe(
 ) -> Result<(), crate::net::runtime::device::TxAdmissionError> {
     use crate::net::runtime::device::tx::{NetPortTx, TxSubmissionOutcome};
     use kernel_api::service::netdev::TxDeviceOutcome;
-    let tx = NetPortTx::new(4, 1).expect("fake port TX");
+    let tx = NetPortTx::new(
+        4,
+        1,
+        crate::net::runtime::device::tx::TxChecksumOffload::Disabled,
+    )
+    .expect("fake port TX");
     tx.admit(frame, meta)?;
     assert_eq!(
         tx.submit_batch(0, |lease, _, _| {

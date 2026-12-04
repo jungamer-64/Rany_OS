@@ -20,23 +20,35 @@
 
 extern crate alloc;
 
+use crate::net::l3::ipv4::{IpProtocol, Ipv4Address, pseudo_header_checksum};
+use crate::net::l3::ipv6::{Ipv6Address, ipv6_pseudo_header_checksum};
 use crate::sync::PoisonLock;
 use crate::sync::atomic_waker::AtomicWaker;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use arrayvec::ArrayVec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::Range;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
 use exorust_sync::Mutex;
 use kernel_api::resource::net::{
     PacketByteCount, PacketDmaRegion, PacketPayload, PacketPayloadFront, PacketRef,
     RetainedPayload, RetainedPayloadFront,
 };
-use kernel_api::service::netdev::{NetTxMeta, TxDeviceOutcome, TxLeaseId};
+use kernel_api::service::netdev::{
+    NETDEV_FLAG_TX_CSUM_OFFLOAD, NETDEV_FLAG_TX_CSUM_PARTIAL, NetTxMeta, TxDeviceOutcome, TxLeaseId,
+};
 
 /// Number of frames a port may hold between admission and completion.
-pub(crate) const TX_LEASE_CAPACITY: usize = 1024;
+const TX_SLOT_BITS: u32 = 10;
+pub(crate) const TX_LEASE_CAPACITY: usize = 1 << TX_SLOT_BITS;
+const TX_SLOT_MASK: u64 = TX_LEASE_CAPACITY as u64 - 1;
+// Give each port disjoint sequence ranges. The shared allocator is touched
+// once per range, so submission need not contend on a global counter.
+const TX_SEQUENCE_BATCH: u64 = 1 << 16;
+const TX_SEQUENCE_END: u64 = 1 << (u64::BITS - TX_SLOT_BITS);
+static NEXT_TX_SEQUENCE: AtomicU64 = AtomicU64::new(TX_SEQUENCE_BATCH);
 
 /// Upper bound on descriptors per frame, independent of what a device reports,
 /// so lease storage stays bounded per port.
@@ -284,6 +296,8 @@ pub(crate) enum TxAdmissionCause {
     PortStopped,
     /// Every lease of the port is outstanding.
     QueueFull,
+    /// All globally unique submission identities have been consumed.
+    IdentityExhausted,
     /// The frame needs more descriptors than the port accepts.
     TooManySegments,
 }
@@ -295,6 +309,7 @@ impl TxAdmissionCause {
             Self::PortUnavailable => "no device port is bound to the interface",
             Self::PortStopped => "device port admits no new transmissions",
             Self::QueueFull => "device TX leases are exhausted",
+            Self::IdentityExhausted => "device TX lease identity space is exhausted",
             Self::TooManySegments => "frame exceeds the device descriptor limit",
         }
     }
@@ -344,16 +359,25 @@ impl TxCompletionError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TxSlotState {
     Free,
-    Queued,
-    /// The worker has removed the lease from the FIFO but has not offered it
-    /// to the driver yet. Completion is still rejected in this state.
-    Batching,
-    /// The worker holds the regions. A completion before the batch publishes
-    /// the driver's decision is recorded here.
+    Queued(TxLeaseId),
+    /// The worker owns the regions. Its queue cursor tells which entries
+    /// have been offered to the driver during this batch.
     Submitting {
+        id: TxLeaseId,
+        queue: usize,
+        position: usize,
         completed: Option<TxCompletion>,
     },
-    DeviceOwned,
+    DeviceOwned(TxLeaseId),
+}
+
+impl TxSlotState {
+    fn id(self) -> Option<TxLeaseId> {
+        match self {
+            Self::Free => None,
+            Self::Queued(id) | Self::Submitting { id, .. } | Self::DeviceOwned(id) => Some(id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,12 +407,30 @@ struct TxSlot {
 struct TxSlab {
     slots: Vec<TxSlot>,
     free: Vec<u32>,
+    sequences: Range<u64>,
     /// Admitted leases of each TX queue, oldest first.
     queued: Vec<VecDeque<u32>>,
     closed: bool,
 }
 
 impl TxSlab {
+    fn reserve_sequence(&mut self) -> Option<u64> {
+        if self.sequences.is_empty() {
+            let start = NEXT_TX_SEQUENCE
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |start| {
+                    (start < TX_SEQUENCE_END).then_some(start + TX_SEQUENCE_BATCH)
+                })
+                .ok()?;
+            self.sequences = start..start + TX_SEQUENCE_BATCH;
+        }
+        self.sequences.next()
+    }
+
+    fn slot_index(&self, id: TxLeaseId) -> Option<u32> {
+        let index = (id.get() & TX_SLOT_MASK) as u32;
+        (self.slots.get(index as usize)?.state.id() == Some(id)).then_some(index)
+    }
+
     /// Release the slot's regions, returning backing to its allocators.
     fn free_slot(&mut self, index: u32) {
         let slot = &mut self.slots[index as usize];
@@ -440,10 +482,136 @@ pub(crate) struct TxPortAllocationError;
 /// Transmit state of one port.
 pub(crate) struct NetPortTx {
     slab: PoisonLock<TxSlab>,
-    /// One per TX queue, woken when that queue gains a lease or the port closes.
-    wakers: Vec<AtomicWaker>,
+    queues: Vec<TxQueueWorker>,
     max_segments: usize,
+    checksum: TxChecksumOffload,
     counters: TxLeaseCounters,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TxChecksumOffload {
+    Disabled,
+    Transport,
+    Partial,
+}
+
+impl TxChecksumOffload {
+    pub(super) const fn from_port_flags(flags: u32) -> Self {
+        if flags & NETDEV_FLAG_TX_CSUM_PARTIAL != 0 {
+            Self::Partial
+        } else if flags & NETDEV_FLAG_TX_CSUM_OFFLOAD != 0 {
+            Self::Transport
+        } else {
+            Self::Disabled
+        }
+    }
+
+    fn prepare(self, frame: &TxFrame) -> Option<TxChecksumPreparation> {
+        if matches!(self, Self::Disabled) || frame.header.is_some() {
+            return None;
+        }
+        let TxBody::Owned(payload) = &frame.body else {
+            return None;
+        };
+        let [segment] = payload.segments() else {
+            return None;
+        };
+        let bytes = segment.data();
+        let protocol_at = |offset| match *bytes.get(offset)? {
+            6 => Some(IpProtocol::Tcp),
+            17 => Some(IpProtocol::Udp),
+            _ => None,
+        };
+        let (start, length, protocol, sum) = match (bytes.get(12..14)?, bytes.get(14)? >> 4) {
+            ([0x08, 0x00], 4) if bytes.len() >= 34 => {
+                let ihl = usize::from(bytes[14] & 0x0f) * 4;
+                let total = u16::from_be_bytes([bytes[16], bytes[17]]);
+                let fragment = u16::from_be_bytes([bytes[20], bytes[21]]);
+                if ihl < 20 || fragment & 0x3fff != 0 {
+                    return None;
+                }
+                let length = total.checked_sub(ihl as u16)?;
+                let protocol = protocol_at(23)?;
+                let sum = pseudo_header_checksum(
+                    Ipv4Address::new(bytes[26..30].try_into().ok()?),
+                    Ipv4Address::new(bytes[30..34].try_into().ok()?),
+                    protocol,
+                    length,
+                );
+                (14 + ihl, length, protocol, sum)
+            }
+            ([0x86, 0xdd], 6) if bytes.len() >= 54 => {
+                let length = u16::from_be_bytes([bytes[18], bytes[19]]);
+                let protocol = protocol_at(20)?;
+                let sum = ipv6_pseudo_header_checksum(
+                    &Ipv6Address::new(bytes[22..38].try_into().ok()?),
+                    &Ipv6Address::new(bytes[38..54].try_into().ok()?),
+                    protocol,
+                    u32::from(length),
+                );
+                (54, length, protocol, sum)
+            }
+            _ => return None,
+        };
+        // Partial offload covers every byte after start, including any
+        // trailing data. Require an exact transport span.
+        let transport = bytes.get(start..)?;
+        if transport.len() != usize::from(length) {
+            return None;
+        }
+        let offset: u16 = match protocol {
+            IpProtocol::Tcp if transport.len() >= 20 => 16,
+            IpProtocol::Udp
+                if transport.len() >= 8
+                    && u16::from_be_bytes([transport[4], transport[5]]) == length =>
+            {
+                6
+            }
+            _ => return None,
+        };
+        let seed = match self {
+            Self::Partial => {
+                let sum = (sum & 0xffff) + (sum >> 16);
+                ((sum & 0xffff) + (sum >> 16)) as u16
+            }
+            Self::Transport => 0,
+            Self::Disabled => return None,
+        };
+        Some(TxChecksumPreparation {
+            start: u16::try_from(start).ok()?,
+            offset,
+            seed,
+        })
+    }
+}
+
+struct TxChecksumPreparation {
+    start: u16,
+    offset: u16,
+    seed: u16,
+}
+
+impl TxChecksumPreparation {
+    fn apply(self, frame: &mut TxFrame, meta: &mut NetTxMeta) {
+        let TxBody::Owned(payload) = &mut frame.body else {
+            unreachable!("checksum preparation requires exclusive frame bytes");
+        };
+        let mut chunks = payload.chunks_mut();
+        let bytes = chunks
+            .next()
+            .expect("prepared a non-empty single-buffer frame");
+        let destination = usize::from(self.start) + usize::from(self.offset);
+        bytes[destination..destination + 2].copy_from_slice(&self.seed.to_be_bytes());
+        meta.checksum_start = Some(self.start);
+        meta.checksum_offset = Some(self.offset);
+    }
+}
+
+struct TxQueueWorker {
+    waker: AtomicWaker,
+    // One worker writes this cursor. Completion callbacks read it under
+    // the slab lock, which also protects publication and cursor reset.
+    offered: AtomicUsize,
 }
 
 impl NetPortTx {
@@ -452,6 +620,7 @@ impl NetPortTx {
     pub(crate) fn new(
         device_max_segments: usize,
         device_queues: usize,
+        checksum: TxChecksumOffload,
     ) -> Result<Self, TxPortAllocationError> {
         let queues = device_queues.clamp(1, TX_MAX_QUEUES);
         let mut slots = Vec::new();
@@ -465,8 +634,8 @@ impl NetPortTx {
         queued
             .try_reserve_exact(queues)
             .map_err(|_| TxPortAllocationError)?;
-        let mut wakers = Vec::new();
-        wakers
+        let mut workers = Vec::new();
+        workers
             .try_reserve_exact(queues)
             .map_err(|_| TxPortAllocationError)?;
         for _ in 0..queues {
@@ -474,7 +643,10 @@ impl NetPortTx {
             fifo.try_reserve_exact(TX_LEASE_CAPACITY)
                 .map_err(|_| TxPortAllocationError)?;
             queued.push(fifo);
-            wakers.push(AtomicWaker::new());
+            workers.push(TxQueueWorker {
+                waker: AtomicWaker::new(),
+                offered: AtomicUsize::new(0),
+            });
         }
         for index in (0..TX_LEASE_CAPACITY as u32).rev() {
             slots.push(TxSlot {
@@ -489,10 +661,12 @@ impl NetPortTx {
             slab: PoisonLock::new(TxSlab {
                 slots,
                 free,
+                sequences: 0..0,
                 queued,
                 closed: false,
             }),
-            wakers,
+            queues: workers,
+            checksum,
             max_segments: device_max_segments.clamp(1, TX_FRAME_MAX_SEGMENTS),
             counters: TxLeaseCounters::default(),
         })
@@ -503,7 +677,7 @@ impl NetPortTx {
     }
 
     pub(crate) fn queue_count(&self) -> usize {
-        self.wakers.len()
+        self.queues.len()
     }
 
     pub(crate) fn stats(&self) -> TxLeaseStats {
@@ -523,9 +697,18 @@ impl NetPortTx {
     ///
     /// # Errors
     /// Returns the unchanged frame when the port is closed, every lease is
-    /// outstanding, the frame cannot fit the descriptor limit, or descriptor
-    /// storage cannot be reserved.
-    pub(crate) fn admit(&self, frame: TxFrame, meta: NetTxMeta) -> Result<(), TxAdmissionError> {
+    /// outstanding, the frame cannot fit the descriptor limit, or identities
+    /// are exhausted.
+    pub(crate) fn admit(
+        &self,
+        frame: TxFrame,
+        mut meta: NetTxMeta,
+    ) -> Result<(), TxAdmissionError> {
+        let checksum = if meta.checksum_start.is_none() && meta.checksum_offset.is_none() {
+            self.checksum.prepare(&frame)
+        } else {
+            None
+        };
         let queue = frame
             .flow_hash
             .map_or(0, |hash| hash as usize % self.queue_count());
@@ -536,17 +719,30 @@ impl NetPortTx {
         let Some(&index) = slab.free.last() else {
             return Err(TxAdmissionError::new(TxAdmissionCause::QueueFull, frame));
         };
-        let slot = &mut slab.slots[index as usize];
+        let Some(sequence) = slab.reserve_sequence() else {
+            return Err(TxAdmissionError::new(
+                TxAdmissionCause::IdentityExhausted,
+                frame,
+            ));
+        };
         let mut frame = frame
             .fit_segments(self.max_segments)
             .map_err(|frame| TxAdmissionError::new(TxAdmissionCause::TooManySegments, frame))?;
+        let id = TxLeaseId::new((sequence << TX_SLOT_BITS) | u64::from(index))
+            .expect("the global allocation sequence starts above zero");
+        // All rejection paths have returned. The frame is exclusively
+        // owned here and will become read-only before DMA publication.
+        if let Some(checksum) = checksum {
+            checksum.apply(&mut frame, &mut meta);
+        }
+        let slot = &mut slab.slots[index as usize];
         slot.completion = frame.completion.take();
         frame.push_dma_regions(&mut slot.regions);
         slot.meta = NetTxMeta {
             queue_index: Some(queue as u16),
             ..meta
         };
-        slot.state = TxSlotState::Queued;
+        slot.state = TxSlotState::Queued(id);
         slab.free.pop();
         let fifo = &mut slab.queued[queue];
         let was_empty = fifo.is_empty();
@@ -554,7 +750,7 @@ impl NetPortTx {
         drop(slab);
         self.counters.admitted.fetch_add(1, Ordering::Relaxed);
         if was_empty {
-            self.wakers[queue].wake();
+            self.queues[queue].waker.wake();
         }
         Ok(())
     }
@@ -573,9 +769,16 @@ impl NetPortTx {
             let Some(index) = slab.queued[queue].pop_front() else {
                 break;
             };
-            let id = slab.lease_id(index);
             let slot = &mut slab.slots[index as usize];
-            slot.state = TxSlotState::Batching;
+            let TxSlotState::Queued(id) = slot.state else {
+                unreachable!("only queued slots belong to the TX FIFO");
+            };
+            slot.state = TxSlotState::Submitting {
+                id,
+                queue,
+                position: pending.len(),
+                completed: None,
+            };
             let regions = core::mem::take(&mut slot.regions);
             pending.push((SubmittingLease { id, regions }, slot.meta));
         }
@@ -596,7 +799,9 @@ impl NetPortTx {
         let mut pending = pending.into_iter();
         // LOOP_PROOF: mode=condition; reason=The iterator owns at most one fixed submission batch and each iteration consumes one lease.;
         while let Some((lease, meta)) = pending.next() {
-            self.activate_submission(lease.id);
+            self.queues[queue]
+                .offered
+                .store(submitted.len() + 1, Ordering::Release);
             let outcome = submit(lease.id, &lease.regions, meta);
             let stopping = matches!(outcome, TxSubmissionOutcome::PortStopping);
             submitted.push((lease, outcome));
@@ -615,8 +820,8 @@ impl NetPortTx {
             for (lease, _) in pending {
                 self.publish_submission(&mut slab, lease, TxSubmissionOutcome::PortStopping);
             }
+            self.queues[queue].offered.store(0, Ordering::Release);
         }
-        self.clear_active_submissions();
         count
     }
 
@@ -631,8 +836,7 @@ impl NetPortTx {
             .expect("only the submitting worker can retire its lease");
         let slot = &mut slab.slots[index as usize];
         let completed = match slot.state {
-            TxSlotState::Batching => None,
-            TxSlotState::Submitting { completed } => completed,
+            TxSlotState::Submitting { completed, .. } => completed,
             _ => unreachable!(
                 "completion during submission records an outcome without retiring the lease"
             ),
@@ -646,7 +850,7 @@ impl NetPortTx {
                         reporter.finish(completed.outcome, completed.at);
                     }
                 } else {
-                    slot.state = TxSlotState::DeviceOwned;
+                    slot.state = TxSlotState::DeviceOwned(lease.id);
                     return;
                 }
             }
@@ -678,38 +882,35 @@ impl NetPortTx {
         let index = slab
             .slot_index(lease_id)
             .ok_or(TxCompletionError::UnknownLease)?;
-        match slab.slots[index as usize].state {
-            TxSlotState::Submitting { completed: None } => {
-                slab.slots[index as usize].state = TxSlotState::Submitting {
-                    completed: Some(TxCompletion {
-                        outcome,
-                        at: crate::task::current_tick(),
-                    }),
-                };
+        let slot = &mut slab.slots[index as usize];
+        match &mut slot.state {
+            TxSlotState::Submitting {
+                queue,
+                position,
+                completed,
+                ..
+            } => {
+                if *position >= self.queues[*queue].offered.load(Ordering::Acquire) {
+                    return Err(TxCompletionError::NotSubmitted);
+                }
+                if completed.is_some() {
+                    return Err(TxCompletionError::AlreadyCompleted);
+                }
+                *completed = Some(TxCompletion {
+                    outcome,
+                    at: crate::task::current_tick(),
+                });
                 Ok(())
             }
-            TxSlotState::Submitting { completed: Some(_) } => {
-                Err(TxCompletionError::AlreadyCompleted)
-            }
-            TxSlotState::Batching if self.active_submission(lease_id) => {
-                slab.slots[index as usize].state = TxSlotState::Submitting {
-                    completed: Some(TxCompletion {
-                        outcome,
-                        at: crate::task::current_tick(),
-                    }),
-                };
-                Ok(())
-            }
-            TxSlotState::Batching => Err(TxCompletionError::NotSubmitted),
-            TxSlotState::DeviceOwned => {
+            TxSlotState::DeviceOwned(_) => {
                 self.counters.record_outcome(outcome);
-                if let Some(completion) = slab.slots[index as usize].completion.take() {
+                if let Some(completion) = slot.completion.take() {
                     completion.finish(outcome, crate::task::current_tick());
                 }
                 slab.free_slot(index);
                 Ok(())
             }
-            TxSlotState::Queued => Err(TxCompletionError::NotSubmitted),
+            TxSlotState::Queued(_) => Err(TxCompletionError::NotSubmitted),
             TxSlotState::Free => Err(TxCompletionError::UnknownLease),
         }
     }
@@ -729,8 +930,8 @@ impl NetPortTx {
             }
         }
         drop(slab);
-        for waker in &self.wakers {
-            waker.wake();
+        for queue in &self.queues {
+            queue.waker.wake();
         }
     }
 
@@ -740,7 +941,10 @@ impl NetPortTx {
     pub(crate) fn release_after_stop(&self) {
         let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
         for index in 0..slab.slots.len() as u32 {
-            if slab.slots[index as usize].state == TxSlotState::DeviceOwned {
+            if matches!(
+                slab.slots[index as usize].state,
+                TxSlotState::DeviceOwned(_)
+            ) {
                 slab.free_slot(index);
                 self.counters
                     .released_by_stop
@@ -759,8 +963,86 @@ impl NetPortTx {
     }
 
     pub(crate) fn register_waker(&self, queue: usize, waker: &Waker) {
-        if let Some(queue_waker) = self.wakers.get(queue) {
-            queue_waker.register(waker);
+        if let Some(worker) = self.queues.get(queue) {
+            worker.waker.register(waker);
         }
+    }
+}
+
+#[cfg(feature = "qemu-test-export")]
+pub(super) mod tests {
+    use super::super::qemu_tests::packet_fixture;
+    use super::*;
+    use crate::net::runtime::NetRuntimeHandle;
+
+    pub(in crate::net::runtime::device) fn queued_lease_cannot_be_completed_before_submission(
+        _runtime: NetRuntimeHandle,
+    ) {
+        let tx = NetPortTx::new(8, 1, TxChecksumOffload::Disabled).expect("TX queue");
+        let payload = PacketPayload::try_single(packet_fixture(8, 0x9350)).expect("payload");
+        assert!(
+            tx.admit(TxFrame::whole(payload), NetTxMeta::default())
+                .is_ok()
+        );
+        let queued = tx
+            .slab
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .slots[0]
+            .state
+            .id()
+            .expect("queued ID");
+        assert_eq!(
+            tx.complete(queued, TxDeviceOutcome::Transmitted),
+            Err(TxCompletionError::NotSubmitted)
+        );
+        assert_eq!(
+            tx.submit_batch(0, |id, _, _| {
+                assert_eq!(id, queued);
+                tx.complete(id, TxDeviceOutcome::Transmitted)
+                    .expect("completion of the offered lease");
+                TxSubmissionOutcome::Accepted
+            }),
+            1
+        );
+    }
+
+    pub(in crate::net::runtime::device) fn checksum_offload_seeds_only_admitted_frames(
+        _runtime: NetRuntimeHandle,
+    ) {
+        let tx = NetPortTx::new(1, 1, TxChecksumOffload::Partial).expect("TX queue");
+        let frame = || {
+            let mut packet = packet_fixture(54, 0xb000);
+            let bytes = packet.data_mut();
+            bytes.fill(0);
+            bytes[12..14].copy_from_slice(&[0x08, 0x00]);
+            bytes[14] = 0x45;
+            bytes[16..18].copy_from_slice(&40u16.to_be_bytes());
+            bytes[23] = 6;
+            bytes[26..34].copy_from_slice(&[192, 0, 2, 1, 198, 51, 100, 2]);
+            bytes[46] = 0x50;
+            bytes[50..52].copy_from_slice(&[0x12, 0x34]);
+            TxFrame::whole(PacketPayload::try_single(packet).expect("TCP frame"))
+        };
+        assert!(tx.admit(frame(), NetTxMeta::default()).is_ok());
+        assert_eq!(
+            tx.submit_batch(0, |id, regions, meta| {
+                assert_eq!(meta.checksum_start, Some(34));
+                assert_eq!(meta.checksum_offset, Some(16));
+                // SAFETY: submission holds the initialized frame bytes through this visit.
+                let bytes = unsafe { core::slice::from_raw_parts(regions[0].cpu_ptr(), 54) };
+                assert_eq!(bytes[50..52], [0xec, 0x51]);
+                tx.complete(id, TxDeviceOutcome::Transmitted)
+                    .expect("completion");
+                TxSubmissionOutcome::Accepted
+            }),
+            1
+        );
+        tx.close_and_release_queued();
+        let rejected = tx
+            .admit(frame(), NetTxMeta::default())
+            .expect_err("closed queue");
+        let (_, body) = rejected.into_frame().into_parts();
+        assert_eq!(body.payload().segments()[0].data()[50..52], [0x12, 0x34]);
     }
 }

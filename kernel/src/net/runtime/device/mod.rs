@@ -34,11 +34,11 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::{Context, Poll};
 use kernel_api::service::netdev::{
     MacAddress, NETDEV_FLAG_ADMIN_UP, NETDEV_FLAG_BOUND_PORT, NETDEV_FLAG_HEALTHY,
-    NETDEV_FLAG_INTERRUPT_MODERATION, NETDEV_FLAG_LINK_UP, NETDEV_FLAG_PRIMARY,
-    NETDEV_FLAG_TX_CSUM_OFFLOAD, NetDeviceInfo, NetDevicePort, NetDriverEvent, NetLogLevel,
-    NetPortId, NetPortRegistration, NetPortRuntimeCookie, NetPortRuntimeHandle, NetPortRuntimeOps,
-    NetPortStats, NetTxMeta, PrimaryPortPolicy, ReceivedPacket, RxBuffer, RxSubmitError,
-    TxDeviceOutcome, TxLeaseId, TxPacketSubmission,
+    NETDEV_FLAG_INTERRUPT_MODERATION, NETDEV_FLAG_LINK_UP, NETDEV_FLAG_PRIMARY, NetDeviceInfo,
+    NetDevicePort, NetDriverEvent, NetLogLevel, NetPortId, NetPortRegistration,
+    NetPortRuntimeCookie, NetPortRuntimeHandle, NetPortRuntimeOps, NetPortStats, NetTxMeta,
+    PrimaryPortPolicy, ReceivedPacket, RxBuffer, RxSubmitError, TxDeviceOutcome, TxLeaseId,
+    TxPacketSubmission,
 };
 
 const NET_DEVICE_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -383,7 +383,6 @@ pub struct NetDeviceHandle {
     rx_pool: crate::net::datapath::mempool::PacketPool,
     event_sink: Box<NetEventSink>,
     interrupt_moderation: bool,
-    tx_checksum_offload: bool,
     /// Driver calls hold it shared; stop holds it exclusively, so stop runs
     /// only after every submission and event call has returned.
     driver_gate: PoisonRwLock<()>,
@@ -402,6 +401,7 @@ impl NetDeviceHandle {
         let tx = match NetPortTx::new(
             usize::from(info.max_tx_segments.get()),
             usize::from(info.queue_pairs),
+            tx::TxChecksumOffload::from_port_flags(info.flags),
         ) {
             Ok(tx) => tx,
             Err(_) => return Err((driver, "TX lease storage allocation failed")),
@@ -427,7 +427,6 @@ impl NetDeviceHandle {
             rx_pool,
             event_sink: Box::new(NetEventSink::new()),
             interrupt_moderation: info.flags & NETDEV_FLAG_INTERRUPT_MODERATION != 0,
-            tx_checksum_offload: info.flags & NETDEV_FLAG_TX_CSUM_OFFLOAD != 0,
             driver_gate: PoisonRwLock::new(()),
             lifecycle: AtomicU8::new(PortLifecycle::Starting as u8),
             link_transition: PoisonLock::new(startup_link),
@@ -471,20 +470,9 @@ impl NetDeviceHandle {
     ///
     /// # Errors
     /// Returns the unchanged frame with the reason it was not admitted.
-    pub(crate) fn transmit(
-        &self,
-        mut frame: TxFrame,
-        mut meta: NetTxMeta,
-    ) -> Result<(), TxAdmissionError> {
+    pub(crate) fn transmit(&self, frame: TxFrame, meta: NetTxMeta) -> Result<(), TxAdmissionError> {
         if self.lifecycle() != PortLifecycle::Running {
             return Err(TxAdmissionError::new(TxAdmissionCause::PortStopped, frame));
-        }
-        if self.tx_checksum_offload
-            && meta.checksum_start.is_none()
-            && let Some(offload) = frame.prepare_checksum_offload()
-        {
-            meta.checksum_start = offload.checksum_start;
-            meta.checksum_offset = offload.checksum_offset;
         }
         self.tx.admit(frame, meta)
     }

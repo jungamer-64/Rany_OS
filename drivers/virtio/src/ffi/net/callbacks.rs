@@ -11,7 +11,9 @@ use kernel_api::abi::driver::{
     AbiNetPortInfo, AbiNetPortOps, AbiNetPortRegistration, AbiNetPortStats, AbiNetTxMeta,
     AbiNetTxSubmission, CpuRxLease,
 };
-use kernel_api::service::netdev::{NETDEV_FLAG_INTERRUPT_MODERATION, NETDEV_FLAG_TX_CSUM_OFFLOAD};
+use kernel_api::service::netdev::{
+    NETDEV_FLAG_INTERRUPT_MODERATION, NETDEV_FLAG_TX_CSUM_OFFLOAD, NETDEV_FLAG_TX_CSUM_PARTIAL,
+};
 
 const POLL_BATCH: usize = 32;
 
@@ -30,7 +32,7 @@ pub(super) fn registration(runtime: &Arc<Runtime>) -> KapiResult<AbiNetPortRegis
         .map_err(|_| KapiError::InvalidAddress)?;
     let mut port_flags = NETDEV_FLAG_INTERRUPT_MODERATION;
     if network.configuration.has_tx_checksum() {
-        port_flags |= NETDEV_FLAG_TX_CSUM_OFFLOAD;
+        port_flags |= NETDEV_FLAG_TX_CSUM_OFFLOAD | NETDEV_FLAG_TX_CSUM_PARTIAL;
     }
     Ok(AbiNetPortRegistration::new(
         AbiNetPortInfo {
