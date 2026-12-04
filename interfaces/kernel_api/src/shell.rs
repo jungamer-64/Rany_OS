@@ -280,19 +280,6 @@ pub trait ShellServices: Send + Sync {
     /// Returns an error if the request is invalid or the required state cannot be read.
     fn read_file(&self, path: &str) -> Result<Vec<u8>, &'static str>;
 
-    /// Read file contents with zero-copy semantics
-    ///
-    /// Returns an Arc-wrapped buffer that can be shared without copying.
-    /// This is preferred for large files or when the content will be
-    /// passed to multiple consumers.
-    /// # Errors
-    ///
-    /// Returns an error if the request is invalid or the required state cannot be read.
-    fn read_file_zero_copy(&self, path: &str) -> Result<alloc::sync::Arc<Vec<u8>>, &'static str> {
-        // Default implementation wraps standard read
-        self.read_file(path).map(alloc::sync::Arc::new)
-    }
-
     /// Write file contents
     /// # Errors
     ///

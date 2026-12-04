@@ -636,17 +636,6 @@ impl ShellServices for KernelServiceHost {
         crate::fs::read_file_content(path, "/").map_err(|_| "Failed to read file")
     }
 
-    fn read_file_zero_copy(
-        &self,
-        path: &str,
-    ) -> Result<alloc::sync::Arc<alloc::vec::Vec<u8>>, &'static str> {
-        use crate::fs::async_memfs::Bytes;
-
-        let content = crate::fs::read_file_content(path, "/").map_err(|_| "Failed to read file")?;
-        let bytes = Bytes::from(content);
-        Ok(bytes.into_inner())
-    }
-
     fn write_file<'a>(
         &'a self,
         path: &'a str,

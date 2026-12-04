@@ -1,7 +1,6 @@
 extern crate alloc;
 
 use crate::security::capability::CAP_SYS_PTRACE;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use kernel_api::shell::{
     CpuIdleInfo, DirEntry, DomainInfo, DomainMonitorInfo, FileAttributes, FileType,
@@ -251,14 +250,6 @@ pub fn list_directory(path: &str) -> Result<Vec<DirEntry>, &'static str> {
 
 pub fn read_file(path: &str) -> Result<Vec<u8>, &'static str> {
     crate::fs::read_file_content(path, "/").map_err(|_| "Failed to read file")
-}
-
-pub fn read_file_zero_copy(path: &str) -> Result<Arc<Vec<u8>>, &'static str> {
-    use crate::fs::async_memfs::Bytes;
-
-    let content = crate::fs::read_file_content(path, "/").map_err(|_| "Failed to read file")?;
-    let bytes = Bytes::from(content);
-    Ok(bytes.into_inner())
 }
 
 pub async fn write_file(path: &str, data: &[u8]) -> crate::fs::FsResult<()> {
