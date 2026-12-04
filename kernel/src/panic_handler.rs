@@ -1,5 +1,7 @@
 //! Fatal kernel diagnostics and stack guards.
 
+#[cfg(any(target_os = "none", test))]
+mod message;
 mod record;
 
 pub(crate) use record::record;
@@ -15,7 +17,7 @@ pub(crate) use fail_stop::{
     stop_if_fatal_requested,
 };
 #[cfg(target_os = "none")]
-pub(crate) use record::reserve_record_page;
+pub(crate) use record::register_physical_address;
 #[cfg(all(not(test), target_os = "none"))]
 pub(crate) use report::{handle_oom, handle_panic};
 
@@ -51,6 +53,16 @@ fn bounded_message(message: &str) -> &str {
     &message[..message.floor_char_boundary(MAX_PANIC_MSG)]
 }
 
+/// Records kernel-owned numbers using the fatal reporter's bounded formatter.
+#[track_caller]
+pub(crate) fn panic_with_values(summary: &'static str, values: &[(&'static str, u64)]) -> ! {
+    #[cfg(all(not(test), target_os = "none"))]
+    report::handle_diagnostic(summary, values, core::panic::Location::caller());
+
+    #[cfg(not(all(not(test), target_os = "none")))]
+    panic!("{summary}: {values:?}");
+}
+
 // ============================================================================
 // Stack Overflow Detection
 // ============================================================================
@@ -65,9 +77,10 @@ fn bounded_message(message: &str) -> &str {
 /// `stack_bottom` のページをアンマップし、TLBをフラッシュする（`global_unmap_page` 内部）。
 /// これにより使用可能スタックは `[stack_bottom + 4096 .. stack_bottom + stack_size)` になる。
 ///
-/// # 失敗時
-/// - debug ビルド: panic して停止
-/// - release ビルド: 警告を出して続行（ガード無し）
+/// # Panics
+/// debug ビルドでは、アラインメントまたはサイズの前提を満たさない場合や、
+/// ガードページをアンマップできない場合に停止する。対象ページがすでに未マップなら
+/// ガードは成立している。release ビルドでの失敗は診断を出力して続行する。
 pub fn setup_stack_guard(stack_bottom: usize, stack_size: usize) {
     use crate::mm::virt::higher_half::VirtAddr;
 
@@ -75,9 +88,9 @@ pub fn setup_stack_guard(stack_bottom: usize, stack_size: usize) {
     if stack_bottom & 0xFFF != 0 {
         crate::io::log::early_print("[StackGuard] FATAL: stack_bottom is not page-aligned!\n");
         #[cfg(debug_assertions)]
-        panic!(
-            "setup_stack_guard: stack_bottom {:#x} is not 4KiB-aligned",
-            stack_bottom
+        panic_with_values(
+            "setup_stack_guard: unaligned stack bottom",
+            &[("stack_bottom", stack_bottom as u64)],
         );
         #[cfg(not(debug_assertions))]
         return;
@@ -88,9 +101,9 @@ pub fn setup_stack_guard(stack_bottom: usize, stack_size: usize) {
     if stack_size < 4096 * 2 {
         crate::io::log::early_print("[StackGuard] FATAL: stack_size too small for guard page!\n");
         #[cfg(debug_assertions)]
-        panic!(
-            "setup_stack_guard: stack_size {:#x} < 8KiB (need guard + 1 usable page)",
-            stack_size
+        panic_with_values(
+            "setup_stack_guard: stack size below 8 KiB",
+            &[("stack_size", stack_size as u64)],
         );
         #[cfg(not(debug_assertions))]
         return;
@@ -134,7 +147,7 @@ pub fn setup_stack_guard(stack_bottom: usize, stack_size: usize) {
                         "[StackGuard] WARNING: continuing WITHOUT stack overflow protection!\n",
                     );
                     #[cfg(debug_assertions)]
-                    panic!("setup_stack_guard failed: {}", reason);
+                    panic_with_values(reason, &[("stack_bottom", stack_bottom as u64)]);
                 }
             }
         }

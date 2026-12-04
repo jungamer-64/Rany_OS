@@ -1263,17 +1263,22 @@ fn observed_fatal_report(config: &RunConfig, log_path: &Path) -> bool {
         "fatal.page_fault" => ["Unresolved page fault (#PF)", "result=NoVma"],
         "fatal.page_tables_busy" => ["Unresolved page fault (#PF)", "result=PageTablesBusy"],
         "fatal.ap_startup" => [
-            "AP panic before completing startup",
+            "AP panic before completing startup cpu=1",
             "run_case=fatal.ap_startup",
+        ],
+        "fatal.ap_before_binding" => [
+            "AP panic before CPU binding",
+            "[PANIC] Local APIC unavailable for NMI stop requests",
+        ],
+        "fatal.bsp_before_memory" => [
+            "BSP panic before memory initialization",
+            "run_case=fatal.bsp_before_memory",
         ],
         "fatal.general_protection" => [
             "General protection fault (#GP)",
             "[PANIC] Error code=0xfff8",
         ],
-        "fatal.oom" => [
-            "Kernel allocation failed",
-            "[PANIC] Allocation size=1099511627776 align=8",
-        ],
+        "fatal.oom" => ["Kernel allocation failed", "size=1099511627776 align=8"],
         _ => return false,
     };
     let Ok(bytes) = std::fs::read(log_path) else {
@@ -1282,23 +1287,41 @@ fn observed_fatal_report(config: &RunConfig, log_path: &Path) -> bool {
     let output = String::from_utf8_lossy(&bytes);
     let peers = config.smp - 1;
     let stop = format!("[PANIC] CPU stop acknowledged={peers}/{peers} delivery_errors=0");
-    let complete = case
-        .into_iter()
-        .chain([
-            stop.as_str(),
-            "[PANIC] Stack Trace:",
-            "  #0 IP=",
-            "[PANIC] Halting reporting CPU",
-        ])
-        .all(|expected| output.contains(expected))
-        && (case_id == "fatal.ap_startup" || output.contains("[PANIC] record saved at"));
-    if !complete || matches!(case_id, "fatal.oom" | "fatal.ap_startup") {
-        return complete;
-    }
-    if case_id == "fatal.page_fault" && !output.contains("[kernel-test] NUMA hint fault resumed") {
+    // Without a sender, the BSP can still reach a fatal stop check on its own.
+    // Collecting the report must work whether or not it reaches that check in time.
+    let stop_reported = if case_id == "fatal.ap_before_binding" {
+        output.lines().any(|line| {
+            line.starts_with("[PANIC] CPU stop acknowledged=")
+                && line.ends_with(" delivery_errors=0")
+        })
+    } else {
+        output.contains(&stop)
+    };
+    let record = if case_id == "fatal.bsp_before_memory" {
+        "[PANIC] record saved at virtual address 0x"
+    } else {
+        "[PANIC] record saved at 0x"
+    };
+    let complete = stop_reported
+        && case
+            .into_iter()
+            .chain([record, "[PANIC] Halting reporting CPU"])
+            .all(|expected| output.contains(expected))
+        && (matches!(
+            case_id,
+            "fatal.ap_before_binding" | "fatal.bsp_before_memory"
+        ) || (output.contains("[PANIC] Stack Trace:") && output.contains("  #0 IP=")));
+    if !complete {
         return false;
     }
-    matches_interrupted_trace(&output)
+    match case_id {
+        "fatal.page_fault" => {
+            output.contains("[kernel-test] NUMA hint fault resumed")
+                && matches_interrupted_trace(&output)
+        }
+        "fatal.page_tables_busy" | "fatal.general_protection" => matches_interrupted_trace(&output),
+        _ => true,
+    }
 }
 
 fn matches_interrupted_trace(output: &str) -> bool {

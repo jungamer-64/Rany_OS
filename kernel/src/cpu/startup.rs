@@ -300,7 +300,14 @@ struct CpuStartupController {
     launch: PoisonLock<()>,
     required_features: RequiredCpuFeatures,
     #[cfg(all(target_os = "none", feature = "qemu-test-export"))]
-    panic_during_ap_startup: bool,
+    startup_panic: Option<StartupPanic>,
+}
+
+#[cfg(all(target_os = "none", feature = "qemu-test-export"))]
+#[derive(Clone, Copy)]
+enum StartupPanic {
+    BeforeBinding,
+    AfterAdmission,
 }
 
 impl CpuStartupController {
@@ -322,10 +329,15 @@ impl CpuStartupController {
             launch: PoisonLock::new(()),
             required_features: RequiredCpuFeatures::detect(mode),
             #[cfg(all(target_os = "none", feature = "qemu-test-export"))]
-            panic_during_ap_startup: boot.cmdline().is_some_and(|cmdline| {
-                crate::util::get_cmdline_option(cmdline, "run_integration") == Some("fatal")
-                    && crate::util::get_cmdline_option(cmdline, "run_case")
-                        == Some("fatal.ap_startup")
+            startup_panic: boot.cmdline().and_then(|cmdline| {
+                if crate::util::get_cmdline_option(cmdline, "run_integration") != Some("fatal") {
+                    return None;
+                }
+                match crate::util::get_cmdline_option(cmdline, "run_case") {
+                    Some("fatal.ap_before_binding") => Some(StartupPanic::BeforeBinding),
+                    Some("fatal.ap_startup") => Some(StartupPanic::AfterAdmission),
+                    _ => None,
+                }
             }),
         })
     }
@@ -940,6 +952,10 @@ fn ap_entry(id: CpuId) -> ! {
         resource.publish(ApStartupSignal::MissingCachePolicy);
         fail_stop_ap();
     }
+    #[cfg(all(target_os = "none", feature = "qemu-test-export"))]
+    if matches!(controller.startup_panic, Some(StartupPanic::BeforeBinding)) {
+        panic!("AP panic before CPU binding");
+    }
     let Ok(current) = super::CurrentCpu::bind(id) else {
         resource.publish(ApStartupSignal::CpuLocalBindingFailed);
         fail_stop_ap();
@@ -971,9 +987,12 @@ fn ap_entry(id: CpuId) -> ! {
     #[cfg(target_os = "none")]
     crate::panic_handler::admit_current_cpu(local_apic);
     #[cfg(all(target_os = "none", feature = "qemu-test-export"))]
-    if controller.panic_during_ap_startup {
+    if matches!(controller.startup_panic, Some(StartupPanic::AfterAdmission)) {
         assert!(!crate::interrupts::are_interrupts_enabled());
-        panic!("AP panic before completing startup");
+        crate::panic_handler::panic_with_values(
+            "AP panic before completing startup",
+            &[("cpu", u64::from(current.id().as_u16()))],
+        );
     }
     resource.publish(ApStartupSignal::LocalApicReady);
 

@@ -69,13 +69,19 @@ fn run_required_profile(profile: &str) {
                 "fatal.page_tables_busy",
                 "fatal.general_protection",
                 "fatal.ap_startup",
+                "fatal.ap_before_binding",
+                "fatal.bsp_before_memory",
                 "fatal.oom",
             ]
             .map(String::from)
             .into(),
         };
         for case in cases {
-            cfg.smp = if case == "fatal.ap_startup" { 2 } else { 4 };
+            cfg.smp = match case.as_str() {
+                "fatal.ap_startup" | "fatal.ap_before_binding" => 2,
+                "fatal.bsp_before_memory" => 1,
+                _ => 4,
+            };
             cfg.max_cpus = cfg.smp;
             cfg.case_filter = Some(case);
             let report = run_fullboot(&cfg).expect("terminal kernel diagnostics must complete");

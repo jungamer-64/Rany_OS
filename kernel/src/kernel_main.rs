@@ -141,8 +141,18 @@ struct KernelBootContext {
 impl KernelBootContext {
     fn new(boot_info: &'static ExoBootInfo) -> Self {
         let phys_mem_offset = boot_info.phys_mem_offset;
-        let boot_info_view = unsafe { boot_info.view() }
-            .expect("bootloader handoff must validate before kernel initialization");
+        let boot_info_view = unsafe { boot_info.view() }.unwrap_or_else(|error| {
+            if !boot_info.is_version_compatible() {
+                crate::panic_handler::panic_with_values(
+                    "ExoBootInfo version mismatch",
+                    &[
+                        ("expected", EXO_BOOT_INFO_VERSION),
+                        ("received", boot_info.version),
+                    ],
+                );
+            }
+            crate::panic_handler::panic_with_values(error, &[]);
+        });
         let cmdline = kernel_cmdline(&boot_info_view);
         crate::util::set_boot_cmdline(cmdline);
         crate::resource_registry::mmio::initialize(boot_info_view.memory_map());
@@ -183,23 +193,7 @@ fn phase_bootloader_handoff(_context: &KernelBootContext) {
     io::log::early_print("[BOOT] Booted via ExoLoader!\n");
 }
 
-fn verify_boot_protocol_version(boot_info: &ExoBootInfo) {
-    if !boot_info.is_version_compatible() {
-        io::log::early_print("[FATAL] Boot protocol version mismatch!\n");
-        io::log::early_print("[FATAL] Expected version: ");
-        io::log::early_print_hex(EXO_BOOT_INFO_VERSION);
-        io::log::early_print(", got: ");
-        io::log::early_print_hex(boot_info.version);
-        io::log::early_print("\n[FATAL] Rebuild bootloader and kernel from the same tree.\n");
-        panic!(
-            "ExoBootInfo version mismatch: expected {}, got {}",
-            EXO_BOOT_INFO_VERSION, boot_info.version
-        );
-    }
-}
-
 fn phase_entry_and_early_cpu(context: &KernelBootContext) {
-    let boot_info = context.boot_info();
     let serial_init = serial::init();
     io::log::early_print("RanyOS UEFI Boot OK!\n");
     if let Err(error) = serial_init {
@@ -208,9 +202,15 @@ fn phase_entry_and_early_cpu(context: &KernelBootContext) {
         ));
     }
     phase_bootloader_handoff(context);
-    verify_boot_protocol_version(boot_info);
     crate::cpu::xstate::initialize_boot_cpu();
     crate::cpu::cache_policy::initialize_boot_cpu();
+    #[cfg(all(target_os = "none", feature = "qemu-test-export"))]
+    if context.cmdline.is_some_and(|cmdline| {
+        util::get_cmdline_option(cmdline, "run_integration") == Some("fatal")
+            && util::get_cmdline_option(cmdline, "run_case") == Some("fatal.bsp_before_memory")
+    }) {
+        panic!("BSP panic before memory initialization");
+    }
 
     // Seed the monotonic clock before the logger comes up so structured logs
     // can carry timestamps even while IRQ delivery is still deferred.
@@ -281,6 +281,8 @@ fn phase_early_kernel_substrate(context: &KernelBootContext, heaps: heap::Bootst
         io::log::early_print("[MEM] bootstrap initialization rejected\n");
         panic!("bootstrap heap initialization failed: {error}");
     });
+    #[cfg(target_os = "none")]
+    crate::panic_handler::register_physical_address();
     io::iommu::runtime::security::protect_bios_reserved_regions(
         context.boot_info_view(),
         ram_admission,

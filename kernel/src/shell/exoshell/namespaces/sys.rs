@@ -871,10 +871,10 @@ impl SysNamespace {
                 String::from("message"),
                 ExoValue::String(Cow::Borrowed(record.message)),
             );
-            if let Some(page) = &record.page {
-                map.insert(String::from("phys"), ExoValue::Int(page.phys as i64));
-                map.insert(String::from("total"), ExoValue::Int(page.capacity as i64));
+            if let Some(phys) = record.phys {
+                map.insert(String::from("phys"), ExoValue::Int(phys as i64));
             }
+            map.insert(String::from("total"), ExoValue::Int(record.capacity as i64));
         } else {
             map.insert(String::from("available"), ExoValue::Bool(false));
         }

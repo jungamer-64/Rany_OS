@@ -3,7 +3,7 @@ use core::cell::UnsafeCell;
 use core::fmt::Write;
 use core::panic::{Location, PanicInfo};
 
-use super::{FatalFault, bounded_message, fail_stop, record};
+use super::{FatalFault, bounded_message, fail_stop, message::MessageBuffer, record};
 use crate::drivers::serial::{self, FatalSerial};
 use crate::graphics::bsod::BsodInfo;
 use crate::unwind::{Backtrace, StackFrame, capture_from_context};
@@ -20,6 +20,11 @@ static REPORT_STACK: ReportStack = ReportStack(UnsafeCell::new([0; REPORT_STACK_
 
 enum Cause<'a> {
     Rust(&'a PanicInfo<'a>),
+    Diagnostic {
+        summary: &'static str,
+        values: &'a [(&'static str, u64)],
+        location: &'static Location<'static>,
+    },
     OutOfMemory(Layout),
     Fault {
         kind: FatalFault,
@@ -28,7 +33,7 @@ enum Cause<'a> {
 }
 
 impl Cause<'_> {
-    fn message(&self) -> &'static str {
+    fn message<'a>(&self, buffer: &'a mut MessageBuffer) -> &'a str {
         match self {
             Self::Rust(info) => {
                 // Formatting the arguments could call application code again.
@@ -38,7 +43,16 @@ impl Cause<'_> {
                         .unwrap_or("Panic message requires runtime formatting"),
                 )
             }
-            Self::OutOfMemory(_) => "Kernel allocation failed",
+            Self::Diagnostic {
+                summary, values, ..
+            } => buffer.diagnostic(summary, values),
+            Self::OutOfMemory(layout) => buffer.diagnostic(
+                "Kernel allocation failed",
+                &[
+                    ("size", layout.size() as u64),
+                    ("align", layout.align() as u64),
+                ],
+            ),
             Self::Fault { kind, .. } => match kind {
                 FatalFault::DivideError => "Divide error (#DE)",
                 FatalFault::DeviceNotAvailable => "Device not available (#NM)",
@@ -56,6 +70,7 @@ impl Cause<'_> {
     fn location(&self) -> Option<&'static Location<'static>> {
         match self {
             Self::Rust(info) => info.location(),
+            Self::Diagnostic { location, .. } => Some(location),
             _ => None,
         }
     }
@@ -72,15 +87,7 @@ impl Cause<'_> {
 
     fn write_detail(&self, serial: &mut FatalSerial) -> core::fmt::Result {
         match self {
-            Self::Rust(_) => Ok(()),
-            Self::OutOfMemory(layout) => {
-                writeln!(
-                    serial,
-                    "[PANIC] Allocation size={} align={}",
-                    layout.size(),
-                    layout.align()
-                )
-            }
+            Self::Rust(_) | Self::Diagnostic { .. } | Self::OutOfMemory(_) => Ok(()),
             Self::Fault { kind, interrupted } => {
                 writeln!(
                     serial,
@@ -122,6 +129,19 @@ struct Request<'a> {
 #[cfg(not(test))]
 pub(crate) fn handle_panic(info: &PanicInfo<'_>) -> ! {
     enter(Cause::Rust(info))
+}
+
+#[cfg(not(test))]
+pub(super) fn handle_diagnostic(
+    summary: &'static str,
+    values: &[(&'static str, u64)],
+    location: &'static Location<'static>,
+) -> ! {
+    enter(Cause::Diagnostic {
+        summary,
+        values,
+        location,
+    })
 }
 
 #[cfg(not(test))]
@@ -174,13 +194,17 @@ unsafe extern "sysv64" fn report_on_stack(
         stopped.unconfirmed,
         stopped.delivery_errors,
     );
+    let sender_available = stopped.sender_available;
     let mut output = match stopped.into_quiesced() {
         Some(peers) => Some(FatalSerial::take_quiesced(peers)),
         None => FatalSerial::try_open(),
     };
 
-    let record = record::publish(cause.message());
-    let mut info = BsodInfo::new(record.message);
+    let mut buffer = MessageBuffer::new();
+    let message = cause.message(&mut buffer);
+    record::publish(message);
+    let record = record::record();
+    let mut info = BsodInfo::new(record.as_ref().map_or(message, |record| record.message));
     if let Some(location) = cause.location() {
         info = info.with_location(location.file(), location.line(), location.column());
     }
@@ -195,8 +219,22 @@ unsafe extern "sysv64" fn report_on_stack(
             targets,
             delivery_errors
         );
-        if let Some(page) = &record.page {
-            let _ = writeln!(serial, "[PANIC] record saved at {:#x}", page.phys);
+        if !sender_available {
+            let _ = writeln!(
+                serial,
+                "[PANIC] Local APIC unavailable for NMI stop requests"
+            );
+        }
+        if let Some(record) = record {
+            if let Some(phys) = record.phys {
+                let _ = writeln!(serial, "[PANIC] record saved at {phys:#x}");
+            } else {
+                let address = record::virtual_address();
+                let _ = writeln!(
+                    serial,
+                    "[PANIC] record saved at virtual address {address:#x}"
+                );
+            }
         }
         let _ = cause.write_detail(serial);
         serial.finish();
@@ -225,7 +263,9 @@ fn show_backtrace(
             interrupted.stack_pointer,
             interrupted.frame_pointer,
         ),
-        Cause::Rust(_) | Cause::OutOfMemory(_) => Backtrace::from_stack_registers(rsp, rbp),
+        Cause::Rust(_) | Cause::Diagnostic { .. } | Cause::OutOfMemory(_) => {
+            Backtrace::from_stack_registers(rsp, rbp)
+        }
     };
     let info = if trace.is_empty() {
         info

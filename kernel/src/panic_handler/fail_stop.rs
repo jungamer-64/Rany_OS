@@ -58,9 +58,11 @@ impl FatalOwner {
                 continue;
             }
             targeted[index] = true;
-            let destination = ApicDestination::new((address - APIC_ID_OFFSET) as u32);
-            if !sender.is_some_and(|apic| apic.send_nmi(destination).is_ok()) {
-                delivery_errors += 1;
+            if let Some(apic) = sender {
+                let destination = ApicDestination::new((address - APIC_ID_OFFSET) as u32);
+                if apic.send_nmi(destination).is_err() {
+                    delivery_errors += 1;
+                }
             }
         }
 
@@ -86,6 +88,7 @@ impl FatalOwner {
             targets,
             unconfirmed: pending(),
             delivery_errors,
+            sender_available: sender.is_some(),
         }
     }
 }
@@ -96,6 +99,7 @@ pub(super) struct StopOutcome {
     pub(super) targets: usize,
     pub(super) unconfirmed: usize,
     pub(super) delivery_errors: usize,
+    pub(super) sender_available: bool,
 }
 
 /// Publishes the endpoint after the CPU has loaded its NMI gate and enabled its
