@@ -520,7 +520,7 @@ impl KernelServices for KernelServiceHost {
 
     unsafe fn exchange_create(
         &self,
-        init: &mut kernel_api::ipc::ExchangeInit<'_>,
+        init: &mut kernel_api::ipc::ExchangeInit,
     ) -> Result<core::num::NonZeroU64, KapiError> {
         // SAFETY: the calling API binds the typed initializer and destructor.
         unsafe { super::ipc::exchange_create(init) }
@@ -529,9 +529,10 @@ impl KernelServices for KernelServiceHost {
     unsafe fn exchange_visit(
         &self,
         id: core::num::NonZeroU64,
-        visit: &mut kernel_api::ipc::ExchangeVisit<'_>,
+        visit: &mut kernel_api::ipc::ExchangeVisit,
     ) -> Result<(), KapiError> {
-        super::ipc::exchange_visit(id, visit)
+        // SAFETY: the caller retains the visitor context for the synchronous visit.
+        unsafe { super::ipc::exchange_visit(id, visit) }
     }
 
     unsafe fn exchange_release(&self, id: core::num::NonZeroU64) {

@@ -192,61 +192,9 @@ KAPI のセル実装も同じ `spawn(future, TaskOptions)` に登録します。
 
 ### 設計原則（IPC）
 
-ExoRustのIPCは**所有権の移動**でデータを転送します。
-コピーは一切発生しません。
+セル向け IPC は `kernel_api::ipc` が提供します。`create_channel(receiver)` は呼び出し元に送信端、指定ドメインに受信端を発行します。受信端のハンドルはアプリケーションの初期化経路で対象ドメインへ渡します。
 
-### モジュール: `exorust::ipc`
-
-#### RRef（リモート参照）
-
-```rust
-use exorust::ipc::rref::RRef;
-
-// Exchange Heapからリモート参照を作成
-let rref: RRef<Data> = RRef::new(Data::new())?;
-
-// 別ドメインに所有権を移動
-// 元のドメインからはアクセス不可になる
-rref.transfer_to(target_domain_id);
-
-// 受信側：所有権を取得
-let received: RRef<Data> = receive_rref().await;
-let data: &Data = received.as_ref(); // 読み取り
-```
-
-#### Transfer型（所有権移動の明示化）
-
-```rust
-use exorust::ipc::Transfer;
-
-// Transferは所有権が移動中であることを型で表現
-struct Transfer<T> {
-    data: T,
-    source_domain: DomainId,
-    target_domain: DomainId,
-}
-
-// 送信
-fn send<T: Transferable>(data: T, target: DomainId) -> Transfer<T>;
-
-// 受信（所有権を取得）
-fn receive<T: Transferable>() -> impl Future<Output = T>;
-```
-
-#### チャネル（所有権ベース）
-
-```rust
-use exorust::ipc::channel::{channel, Sender, Receiver};
-
-// チャネル作成
-let (tx, rx): (Sender<Packet>, Receiver<Packet>) = channel();
-
-// 送信（所有権を移動）
-tx.send(packet).await;  // packetはここで消費される
-
-// 受信（所有権を取得）
-let packet: Packet = rx.recv().await;
-```
+`RRef<T>` は Exchange Heap に値を置き、`send` でキューへ所有権を移します。`recv` は元の型が一致する値を受け取ります。値へのアクセスは `with_mut` の同期コールバック内に限り、所有ドメインの終了時に発行済みの参照を失効させます。送信の失敗や受信時の型不一致でも、対象の値は一度だけ破棄されます。
 
 ---
 

@@ -7,6 +7,7 @@ use crate::{KapiError, KapiResult};
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::any::TypeId;
+use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
 pub use crate::types_impl::ChannelHandle;
@@ -39,16 +40,39 @@ impl From<KapiError> for RRefError {
 
 /// The kernel receives these callbacks only from the code that constructs the
 /// typed Exchange Heap value. Initialization must finish synchronously.
-pub struct ExchangeInit<'a> {
-    pub layout: Layout,
+#[repr(C)]
+pub struct ExchangeInit {
+    pub size: usize,
+    pub align: usize,
     pub len: usize,
-    pub initialize: &'a mut dyn FnMut(NonNull<u8>),
-    pub destroy: unsafe fn(NonNull<u8>, usize),
+    pub context: *mut c_void,
+    pub initialize: unsafe extern "C-unwind" fn(*mut c_void, NonNull<u8>),
+    pub destroy: unsafe extern "C-unwind" fn(NonNull<u8>, usize),
 }
 
 /// A scoped, exclusive visit to an initialized Exchange Heap allocation.
-pub struct ExchangeVisit<'a> {
-    pub visitor: &'a mut dyn FnMut(NonNull<u8>, usize),
+#[repr(C)]
+pub struct ExchangeVisit {
+    pub context: *mut c_void,
+    pub visitor: unsafe extern "C-unwind" fn(*mut c_void, NonNull<u8>, usize),
+}
+
+impl ExchangeVisit {
+    fn new<F: FnMut(NonNull<u8>, usize)>(visitor: &mut F) -> Self {
+        unsafe extern "C-unwind" fn call<F: FnMut(NonNull<u8>, usize)>(
+            context: *mut c_void,
+            pointer: NonNull<u8>,
+            len: usize,
+        ) {
+            // SAFETY: this visitor exclusively borrows the original callback.
+            let callback = unsafe { &mut *context.cast::<F>() };
+            callback(pointer, len);
+        }
+        Self {
+            context: ptr::from_mut(visitor).cast(),
+            visitor: call::<F>,
+        }
+    }
 }
 
 /// The unique ticket for a typed allocation while it is in transit.
@@ -80,19 +104,29 @@ pub struct RRef<T: ?Sized> {
 }
 
 impl<T: ?Sized + Send + 'static> RRef<T> {
-    fn create(
+    fn create<F: FnMut(NonNull<u8>)>(
         layout: Layout,
         len: usize,
-        initialize: &mut dyn FnMut(NonNull<u8>),
-        destroy: unsafe fn(NonNull<u8>, usize),
+        initialize: &mut F,
+        destroy: unsafe extern "C-unwind" fn(NonNull<u8>, usize),
     ) -> Result<Self, RRefError> {
+        unsafe extern "C-unwind" fn call<F: FnMut(NonNull<u8>)>(
+            context: *mut c_void,
+            pointer: NonNull<u8>,
+        ) {
+            // SAFETY: this initializer exclusively borrows the original callback.
+            let callback = unsafe { &mut *context.cast::<F>() };
+            callback(pointer);
+        }
         // SAFETY: typed constructors pair the exact layout, initializer and
         // destructor; neither input references nor uninitialized values escape.
         let id = unsafe {
             kernel::instance().exchange_create(&mut ExchangeInit {
-                layout,
+                size: layout.size(),
+                align: layout.align(),
                 len,
-                initialize,
+                context: ptr::from_mut(initialize).cast(),
+                initialize: call::<F>,
                 destroy,
             })?
         };
@@ -134,12 +168,10 @@ impl<T: ?Sized + Send + 'static> RRef<T> {
         unsafe {
             kernel::instance().exchange_visit(
                 self.ticket.id,
-                &mut ExchangeVisit {
-                    visitor: &mut |data, len| {
-                        let call = visitor.take().expect("one Exchange Heap visit");
-                        result = crate::abi::driver::invoke_cell(None, || Some(call(data, len)));
-                    },
-                },
+                &mut ExchangeVisit::new(&mut |data, len| {
+                    let call = visitor.take().expect("one Exchange Heap visit");
+                    result = crate::abi::driver::invoke_cell(None, || Some(call(data, len)));
+                }),
             )?;
         }
         result.ok_or(RRefError::Kernel(KapiError::IoError))
@@ -150,7 +182,7 @@ impl<T: Send + 'static> RRef<T> {
     /// # Errors
     /// Returns an error if the Exchange Heap or owner cannot admit the value.
     pub fn new(value: T) -> Result<Self, RRefError> {
-        unsafe fn destroy<T>(data: NonNull<u8>, _: usize) {
+        unsafe extern "C-unwind" fn destroy<T>(data: NonNull<u8>, _: usize) {
             // SAFETY: initialization stored exactly one T in this allocation.
             crate::abi::driver::invoke_cell((), || unsafe {
                 ptr::drop_in_place(data.cast::<T>().as_ptr())
@@ -180,6 +212,8 @@ impl<T: Send + 'static> RRef<T> {
     }
 }
 
+extern "C-unwind" fn discard_copy(_: NonNull<u8>, _: usize) {}
+
 impl<T: Copy + Send + 'static> RRef<[T]> {
     /// # Errors
     /// Returns an error if the Exchange Heap or owner cannot admit the slice.
@@ -197,7 +231,7 @@ impl<T: Copy + Send + 'static> RRef<[T]> {
                     )
                 };
             },
-            |_, _| {},
+            discard_copy,
         )
     }
 

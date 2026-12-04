@@ -78,6 +78,9 @@ pub(crate) fn create_channel(
     sender: DomainId,
     receiver: DomainId,
 ) -> Result<(ChannelHandle, ChannelHandle), KapiError> {
+    if !crate::domain::get_domain_state(sender).is_some_and(|state| state.is_runnable()) {
+        return Err(KapiError::PermissionDenied);
+    }
     let mut channels = CHANNELS.lock().unwrap_or_else(|error| error.into_inner());
     let id = channels.next;
     let Some(next) = id.checked_add(1).filter(|_| id <= u64::MAX >> 1) else {
@@ -157,25 +160,23 @@ pub(crate) fn cleanup_owner(owner: u64) -> usize {
     let domain = DomainId::new(owner);
     let mut done = 0;
     // LOOP_PROOF: mode=condition; reason=Each iteration removes an endpoint of a quiesced domain. Resource admission rejects new endpoints for it.;
-    loop {
-        let drained = {
-            let mut channels = CHANNELS.lock().unwrap_or_else(|error| error.into_inner());
-            let next = channels.active.iter().find_map(|channel| {
-                if channel.sender == Some(domain) {
-                    Some(channel.id << 1)
-                } else if channel.receiver == Some(domain) {
-                    Some((channel.id << 1) | 1)
-                } else {
-                    None
-                }
-            });
-            let Some(next) = next else {
-                break;
-            };
+    while let Some(drained) = {
+        let mut channels = CHANNELS.lock().unwrap_or_else(|error| error.into_inner());
+        let next = channels.active.iter().find_map(|channel| {
+            if channel.sender == Some(domain) {
+                Some(channel.id << 1)
+            } else if channel.receiver == Some(domain) {
+                Some((channel.id << 1) | 1)
+            } else {
+                None
+            }
+        });
+        next.map(|next| {
             channels
                 .close(next, domain)
                 .expect("selected endpoint belongs to the quiesced domain")
-        };
+        })
+    } {
         drop(drained);
         done += 1;
     }

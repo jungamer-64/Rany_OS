@@ -1572,7 +1572,7 @@ unsafe extern "C-unwind" fn kernel_abi_exchange_create(
     id: *mut u64,
 ) -> i32 {
     // SAFETY: the ABI caller lends the typed initializer and a writable ID.
-    let Some(init) = (unsafe { init.cast::<kernel_api::ipc::ExchangeInit<'_>>().as_mut() }) else {
+    let Some(init) = (unsafe { init.cast::<kernel_api::ipc::ExchangeInit>().as_mut() }) else {
         return AbiErrorCode::InvalidParam as i32;
     };
     let Some(id) = (unsafe { id.as_mut() }) else {
@@ -1596,8 +1596,7 @@ unsafe extern "C-unwind" fn kernel_abi_exchange_visit(
         return AbiErrorCode::InvalidParam as i32;
     };
     // SAFETY: the ABI caller lends one synchronous, exclusive visitor.
-    let Some(visit) = (unsafe { visit.cast::<kernel_api::ipc::ExchangeVisit<'_>>().as_mut() })
-    else {
+    let Some(visit) = (unsafe { visit.cast::<kernel_api::ipc::ExchangeVisit>().as_mut() }) else {
         return AbiErrorCode::InvalidParam as i32;
     };
     // SAFETY: the caller retains the visitor and typed ticket.

@@ -422,18 +422,14 @@ pub trait KernelServices: Send + Sync {
     /// The initializer must return after initializing exactly that value.
     /// # Errors
     /// Returns an error when the owner or allocation cannot be admitted.
-    unsafe fn exchange_create(&self, init: &mut ExchangeInit<'_>) -> KapiResult<NonZeroU64>;
+    unsafe fn exchange_create(&self, init: &mut ExchangeInit) -> KapiResult<NonZeroU64>;
 
     /// # Safety
     /// The typed ticket must authorize this visit. The callback cannot retain the
     /// allocation pointer after returning.
     /// # Errors
     /// Returns an error when the allocation cannot be visited by the caller.
-    unsafe fn exchange_visit(
-        &self,
-        id: NonZeroU64,
-        visit: &mut ExchangeVisit<'_>,
-    ) -> KapiResult<()>;
+    unsafe fn exchange_visit(&self, id: NonZeroU64, visit: &mut ExchangeVisit) -> KapiResult<()>;
 
     /// # Safety
     /// The caller consumes the sole ticket and holds no outstanding borrow.
@@ -984,7 +980,7 @@ mod standalone {
         }
     }
 
-    unsafe fn exchange_create(init: &mut ExchangeInit<'_>) -> KapiResult<NonZeroU64> {
+    unsafe fn exchange_create(init: &mut ExchangeInit) -> KapiResult<NonZeroU64> {
         let api = require_full_kernel_api()?;
         let mut id = 0;
         // SAFETY: the typed initializer and exclusive output live through the call.
@@ -993,7 +989,7 @@ mod standalone {
         NonZeroU64::new(id).ok_or(KapiError::IoError)
     }
 
-    unsafe fn exchange_visit(id: NonZeroU64, visit: &mut ExchangeVisit<'_>) -> KapiResult<()> {
+    unsafe fn exchange_visit(id: NonZeroU64, visit: &mut ExchangeVisit) -> KapiResult<()> {
         let api = require_full_kernel_api()?;
         // SAFETY: the exclusive visitor lives through the call.
         let status = unsafe { (api.exchange_visit)(id.get(), core::ptr::from_mut(visit).cast()) };
@@ -1400,7 +1396,7 @@ mod standalone {
             current_domain()
         }
 
-        unsafe fn exchange_create(&self, init: &mut ExchangeInit<'_>) -> KapiResult<NonZeroU64> {
+        unsafe fn exchange_create(&self, init: &mut ExchangeInit) -> KapiResult<NonZeroU64> {
             // SAFETY: the caller supplied a matched typed initializer and destructor.
             unsafe { exchange_create(init) }
         }
@@ -1408,7 +1404,7 @@ mod standalone {
         unsafe fn exchange_visit(
             &self,
             id: NonZeroU64,
-            visit: &mut ExchangeVisit<'_>,
+            visit: &mut ExchangeVisit,
         ) -> KapiResult<()> {
             // SAFETY: the caller supplied the live typed visitor.
             unsafe { exchange_visit(id, visit) }

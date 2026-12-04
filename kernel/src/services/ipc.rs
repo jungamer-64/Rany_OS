@@ -20,17 +20,18 @@ pub(super) fn current_domain() -> kernel_api::ipc::DomainId {
 }
 
 pub(super) unsafe fn exchange_create(
-    init: &mut kernel_api::ipc::ExchangeInit<'_>,
+    init: &mut kernel_api::ipc::ExchangeInit,
 ) -> Result<core::num::NonZeroU64, KapiError> {
     // SAFETY: the typed caller binds the initialization and destruction contract.
     unsafe { crate::resource_registry::ipc::exchange::create(current_subject().domain, init) }
 }
 
-pub(super) fn exchange_visit(
+pub(super) unsafe fn exchange_visit(
     id: core::num::NonZeroU64,
-    visit: &mut kernel_api::ipc::ExchangeVisit<'_>,
+    visit: &mut kernel_api::ipc::ExchangeVisit,
 ) -> Result<(), KapiError> {
-    crate::resource_registry::ipc::exchange::visit(id, current_subject().domain, visit)
+    // SAFETY: the caller retains the visitor context for the synchronous visit.
+    unsafe { crate::resource_registry::ipc::exchange::visit(id, current_subject().domain, visit) }
 }
 
 pub(super) fn exchange_release(id: core::num::NonZeroU64) {

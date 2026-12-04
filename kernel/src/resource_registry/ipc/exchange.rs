@@ -1,14 +1,15 @@
 //! Host-owned storage for revocable IPC tickets. Drivers have no free or
 //! access authority derived from an Exchange Heap address.
 
-use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::num::NonZeroU64;
 use core::ptr::NonNull;
+use hashbrown::HashMap;
 
 use crate::domain::{DomainCodeLease, DomainId};
 use crate::mm::cache::exchange_heap;
-use crate::sync::PoisonLock;
+use crate::sync::{InitOnce, PoisonLock};
 use kernel_api::KapiError;
 use kernel_api::ipc::{ExchangeInit, ExchangeVisit};
 
@@ -43,7 +44,7 @@ struct CellDestructor {
 struct Backing {
     memory: Memory,
     len: usize,
-    destroy: unsafe fn(NonNull<u8>, usize),
+    destroy: unsafe extern "C-unwind" fn(NonNull<u8>, usize),
     cell: Option<CellDestructor>,
 }
 
@@ -75,19 +76,41 @@ struct Entry {
 
 struct Registry {
     next_id: u64,
-    allocations: BTreeMap<NonZeroU64, Entry>,
+    allocations: HashMap<NonZeroU64, Entry>,
 }
 
-static REGISTRY: PoisonLock<Registry> = PoisonLock::new(Registry {
-    next_id: 1,
-    allocations: BTreeMap::new(),
-});
+static REGISTRY: InitOnce<PoisonLock<Registry>> = InitOnce::new();
+
+fn registry() -> &'static PoisonLock<Registry> {
+    REGISTRY.get().unwrap_or_else(|| {
+        REGISTRY.call_once(|| {
+            PoisonLock::new(Registry {
+                next_id: 1,
+                allocations: HashMap::new(),
+            })
+        })
+    })
+}
+
+struct Initializing(Option<NonZeroU64>);
+
+impl Drop for Initializing {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            registry()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .allocations
+                .remove(&id);
+        }
+    }
+}
 
 /// # Safety
 /// The caller pairs its initializer with the allocation layout and destructor.
 pub(crate) unsafe fn create(
     owner: DomainId,
-    init: &mut ExchangeInit<'_>,
+    init: &mut ExchangeInit,
 ) -> Result<NonZeroU64, KapiError> {
     let code = crate::domain::registry::acquire_resource_code_lease(owner)
         .ok_or(KapiError::PermissionDenied)?;
@@ -95,18 +118,32 @@ pub(crate) unsafe fn create(
         domain: owner,
         code,
     });
-    let layout = Layout::from_size_align(init.layout.size().max(1), init.layout.align())
+    let layout = Layout::from_size_align(init.size.max(1), init.align)
         .map_err(|_| KapiError::InvalidAddress)?;
     let pointer = exchange_heap::allocate_raw(layout).ok_or(KapiError::OutOfMemory)?;
     let memory = Memory { pointer, layout };
-    // Reserve an identity before consuming the typed input.
+    // Reserve metadata and identity before consuming the typed input.
     let id = {
-        let mut registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+        let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
         let id = NonZeroU64::new(registry.next_id).ok_or(KapiError::ResourceExhausted)?;
+        registry
+            .allocations
+            .try_reserve(1)
+            .map_err(|_| KapiError::OutOfMemory)?;
         registry.next_id = registry.next_id.checked_add(1).unwrap_or(0);
+        registry.allocations.insert(
+            id,
+            Entry {
+                owner: Owner::Domain(owner),
+                backing: None,
+            },
+        );
         id
     };
-    (init.initialize)(pointer);
+    let mut initializing = Initializing(Some(id));
+    // SAFETY: the caller pairs the prepared layout with the initializer,
+    // and its exclusive context survives this synchronous invocation.
+    unsafe { (init.initialize)(init.context, pointer) };
     let backing = Backing {
         memory,
         len: init.len,
@@ -114,19 +151,18 @@ pub(crate) unsafe fn create(
         cell,
     };
     // The invoking domain still has an execution lease during construction.
-    let mut registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
-    registry.allocations.insert(
-        id,
-        Entry {
-            owner: Owner::Domain(owner),
-            backing: Some(backing),
-        },
-    );
+    let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
+    registry
+        .allocations
+        .get_mut(&id)
+        .expect("reserved Exchange Heap identity")
+        .backing = Some(backing);
+    initializing.0 = None;
     Ok(id)
 }
 
 fn change_owner(id: NonZeroU64, from: Owner, to: Owner) -> Result<(), KapiError> {
-    let mut registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+    let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
     let entry = registry
         .allocations
         .get_mut(&id)
@@ -170,7 +206,7 @@ impl CheckedOut {
     }
 
     fn finish(&mut self) {
-        let mut registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+        let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
         registry.allocations.remove(&self.id);
         drop(registry);
         drop(self.backing.take());
@@ -180,7 +216,7 @@ impl CheckedOut {
 impl Drop for CheckedOut {
     fn drop(&mut self) {
         if let Some(backing) = self.backing.take() {
-            let mut registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+            let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
             let entry = registry
                 .allocations
                 .get_mut(&self.id)
@@ -190,13 +226,13 @@ impl Drop for CheckedOut {
     }
 }
 
-pub(crate) fn visit(
+pub(crate) unsafe fn visit(
     id: NonZeroU64,
     caller: DomainId,
-    visit: &mut ExchangeVisit<'_>,
+    visit: &mut ExchangeVisit,
 ) -> Result<(), KapiError> {
     let allocation = {
-        let mut registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+        let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
         let entry = registry
             .allocations
             .get_mut(&id)
@@ -207,13 +243,15 @@ pub(crate) fn visit(
         CheckedOut::new(id, entry)?
     };
     let backing = allocation.backing();
-    (visit.visitor)(backing.memory.pointer, backing.len);
+    // SAFETY: the caller retains the visitor context and the exclusive
+    // backing remains checked out through the synchronous callback.
+    unsafe { (visit.visitor)(visit.context, backing.memory.pointer, backing.len) };
     Ok(())
 }
 
 fn retire(id: NonZeroU64, caller: Option<DomainId>) -> Result<(), KapiError> {
     let mut allocation = {
-        let mut registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+        let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
         let Some(entry) = registry.allocations.get_mut(&id) else {
             return Ok(());
         };
@@ -257,21 +295,20 @@ pub(crate) fn release(id: NonZeroU64) {
 /// successful transmission and are never recycled, so a late ticket cannot
 /// access or release a subsequent allocation.
 pub(in crate::resource_registry) fn cleanup(owner: DomainId) -> Result<(), KapiError> {
-    // LOOP_PROOF: mode=condition; reason=Each successful iteration removes one allocation from the quiesced domain; failure returns without retrying.;
-    loop {
-        let next = REGISTRY
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .allocations
-            .iter()
-            .find_map(|(&id, entry)| {
-                matches!(entry.owner,
-                Owner::Domain(domain) | Owner::Retiring(domain) if domain == owner)
+    let ids = {
+        let registry = registry().lock().unwrap_or_else(|error| error.into_inner());
+        let owned = registry.allocations.iter().filter_map(|(&id, entry)| {
+            matches!(entry.owner, Owner::Domain(domain) | Owner::Retiring(domain) if domain == owner)
                 .then_some(id)
-            });
-        let Some(id) = next else {
-            return Ok(());
-        };
+        });
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(owned.clone().count())
+            .map_err(|_| KapiError::OutOfMemory)?;
+        ids.extend(owned);
+        ids
+    };
+    for id in ids {
         retire(id, Some(owner))?;
     }
+    Ok(())
 }
