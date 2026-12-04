@@ -21,8 +21,8 @@ use crate::dma::{
     DmaLeaseError, DmaLeaseId, DmaLeaseState, DmaQueueIdentity, DmaQuiesceWitness,
     DmaReconcileWitness, DmaResetWitness,
 };
-use crate::ipc::IpcMessage;
 use crate::ipc::{ChannelHandle, DomainId};
+use crate::ipc::{ExchangeInit, ExchangeVisit, IpcMessage};
 use crate::mmio::{MmioAcquireError, PciMmioRequest};
 use crate::msix::MsixVectorInfo;
 use crate::pci_config::{PciConfigReadError, PciConfigSnapshot};
@@ -48,8 +48,8 @@ use crate::service::{
 };
 use alloc::boxed::Box;
 use core::future::Future;
+use core::num::NonZeroU64;
 use core::pin::Pin;
-use core::ptr::NonNull;
 
 /// Kernel services trait - the contract between kernel and all other components
 ///
@@ -406,7 +406,7 @@ pub trait KernelServices: Send + Sync {
     ///
     /// # Errors
     /// - `KapiError::ResourceExhausted` if channel creation fails
-    fn ipc_create_channel(&self) -> KapiResult<(ChannelHandle, ChannelHandle)>;
+    fn ipc_create_channel(&self, receiver: DomainId) -> KapiResult<(ChannelHandle, ChannelHandle)>;
 
     /// Close an IPC channel endpoint
     ///
@@ -417,40 +417,27 @@ pub trait KernelServices: Send + Sync {
     /// Return the caller's current domain identifier.
     fn ipc_current_domain(&self) -> DomainId;
 
-    /// Allocate a raw Exchange Heap region owned by the current domain.
-    /// # Errors
-    ///
-    /// Returns an error if the supplied configuration is invalid or the required resources cannot be acquired.
-    fn exchange_alloc_raw(&self, size: usize, align: usize) -> KapiResult<(NonNull<u8>, DomainId)>;
-
-    /// Deallocate a raw Exchange Heap region on behalf of its owner.
-    ///
     /// # Safety
-    /// The caller owns the live allocation with this exact layout and no live payload borrows.
+    /// The callbacks must construct and destroy the same type and layout.
+    /// The initializer must return after initializing exactly that value.
     /// # Errors
-    ///
-    /// Returns an error if the resource is invalid, still in use, or cannot be released.
-    unsafe fn exchange_dealloc_raw(
+    /// Returns an error when the owner or allocation cannot be admitted.
+    unsafe fn exchange_create(&self, init: &mut ExchangeInit<'_>) -> KapiResult<NonZeroU64>;
+
+    /// # Safety
+    /// The typed ticket must authorize this visit. The callback cannot retain the
+    /// allocation pointer after returning.
+    /// # Errors
+    /// Returns an error when the allocation cannot be visited by the caller.
+    unsafe fn exchange_visit(
         &self,
-        ptr: NonNull<u8>,
-        owner: DomainId,
-        size: usize,
-        align: usize,
+        id: NonZeroU64,
+        visit: &mut ExchangeVisit<'_>,
     ) -> KapiResult<()>;
 
-    /// Transfer Exchange Heap ownership between domains.
-    ///
     /// # Safety
-    /// The caller holds the sole allocation owner and can update that owner on success.
-    /// # Errors
-    ///
-    /// Returns an error if the request is invalid, required resources are unavailable, or the operation fails.
-    unsafe fn exchange_transfer_raw(
-        &self,
-        ptr: NonNull<u8>,
-        from: DomainId,
-        to: DomainId,
-    ) -> KapiResult<()>;
+    /// The caller consumes the sole ticket and holds no outstanding borrow.
+    unsafe fn exchange_release(&self, id: NonZeroU64);
 
     /// Send an owned zero-copy payload. The service consumes it on every outcome.
     ///
@@ -552,7 +539,7 @@ pub fn instance() -> &'static dyn KernelServices {
 
 unsafe extern "C" {
     /// The global KernelApiV4 instance exported by the kernel.
-    static __exorust_kernel_api_v5: KernelApiV4;
+    static __exorust_kernel_services: KernelApiV4;
 }
 
 /// Get the stable ABI kernel API table
@@ -561,7 +548,7 @@ unsafe extern "C" {
 /// through the ABI-stable interface.
 #[inline]
 pub fn abi() -> &'static KernelApiV4 {
-    unsafe { &__exorust_kernel_api_v5 }
+    unsafe { &__exorust_kernel_services }
 }
 
 #[cfg(feature = "cell_runtime")]
@@ -997,46 +984,36 @@ mod standalone {
         }
     }
 
-    fn exchange_alloc_raw(size: usize, align: usize) -> KapiResult<(NonNull<u8>, DomainId)> {
+    unsafe fn exchange_create(init: &mut ExchangeInit<'_>) -> KapiResult<NonZeroU64> {
         let api = require_full_kernel_api()?;
-        let mut ptr = core::ptr::null_mut();
-        let mut owner = 0u64;
-        let status = (api.exchange_alloc_raw)(size, align, &mut ptr, &mut owner);
+        let mut id = 0;
+        // SAFETY: the typed initializer and exclusive output live through the call.
+        let status = unsafe { (api.exchange_create)(core::ptr::from_mut(init).cast(), &mut id) };
         AbiError::from_raw(status).into_result()?;
-        let ptr = NonNull::new(ptr).ok_or(KapiError::IoError)?;
-        Ok((ptr, DomainId::new(owner)))
+        NonZeroU64::new(id).ok_or(KapiError::IoError)
     }
 
-    unsafe fn exchange_dealloc_raw(
-        ptr: NonNull<u8>,
-        owner: DomainId,
-        size: usize,
-        align: usize,
-    ) -> KapiResult<()> {
+    unsafe fn exchange_visit(id: NonZeroU64, visit: &mut ExchangeVisit<'_>) -> KapiResult<()> {
         let api = require_full_kernel_api()?;
-        let status =
-            unsafe { (api.exchange_dealloc_raw)(ptr.as_ptr(), owner.as_u64(), size, align) };
+        // SAFETY: the exclusive visitor lives through the call.
+        let status = unsafe { (api.exchange_visit)(id.get(), core::ptr::from_mut(visit).cast()) };
         AbiError::from_raw(status).into_result()
     }
 
-    unsafe fn exchange_transfer_raw(
-        ptr: NonNull<u8>,
-        from: DomainId,
-        to: DomainId,
-    ) -> KapiResult<()> {
-        let api = require_full_kernel_api()?;
-        let status =
-            unsafe { (api.exchange_transfer_raw)(ptr.as_ptr(), from.as_u64(), to.as_u64()) };
-        AbiError::from_raw(status).into_result()
+    unsafe fn exchange_release(id: NonZeroU64) {
+        if let Ok(api) = require_full_kernel_api() {
+            // SAFETY: this call consumes the ticket.
+            unsafe { (api.exchange_release)(id.get()) };
+        }
     }
 
-    fn ipc_create_channel() -> KapiResult<(ChannelHandle, ChannelHandle)> {
+    fn ipc_create_channel(receiver: DomainId) -> KapiResult<(ChannelHandle, ChannelHandle)> {
         let api = require_full_kernel_api()?;
         let mut sender = 0u64;
-        let mut receiver = 0u64;
-        let status = (api.ipc_create_channel_raw)(&mut sender, &mut receiver);
+        let mut recv = 0u64;
+        let status = (api.ipc_create_channel_raw)(receiver.as_u64(), &mut sender, &mut recv);
         AbiError::from_raw(status).into_result()?;
-        Ok((ChannelHandle::new(sender), ChannelHandle::new(receiver)))
+        Ok((ChannelHandle::new(sender), ChannelHandle::new(recv)))
     }
 
     fn ipc_close(channel: ChannelHandle) -> KapiResult<()> {
@@ -1408,8 +1385,11 @@ mod standalone {
             None
         }
 
-        fn ipc_create_channel(&self) -> KapiResult<(ChannelHandle, ChannelHandle)> {
-            ipc_create_channel()
+        fn ipc_create_channel(
+            &self,
+            receiver: DomainId,
+        ) -> KapiResult<(ChannelHandle, ChannelHandle)> {
+            ipc_create_channel(receiver)
         }
 
         fn ipc_close(&self, channel: ChannelHandle) -> KapiResult<()> {
@@ -1420,31 +1400,23 @@ mod standalone {
             current_domain()
         }
 
-        fn exchange_alloc_raw(
-            &self,
-            size: usize,
-            align: usize,
-        ) -> KapiResult<(NonNull<u8>, DomainId)> {
-            exchange_alloc_raw(size, align)
+        unsafe fn exchange_create(&self, init: &mut ExchangeInit<'_>) -> KapiResult<NonZeroU64> {
+            // SAFETY: the caller supplied a matched typed initializer and destructor.
+            unsafe { exchange_create(init) }
         }
 
-        unsafe fn exchange_dealloc_raw(
+        unsafe fn exchange_visit(
             &self,
-            ptr: NonNull<u8>,
-            owner: DomainId,
-            size: usize,
-            align: usize,
+            id: NonZeroU64,
+            visit: &mut ExchangeVisit<'_>,
         ) -> KapiResult<()> {
-            unsafe { exchange_dealloc_raw(ptr, owner, size, align) }
+            // SAFETY: the caller supplied the live typed visitor.
+            unsafe { exchange_visit(id, visit) }
         }
 
-        unsafe fn exchange_transfer_raw(
-            &self,
-            ptr: NonNull<u8>,
-            from: DomainId,
-            to: DomainId,
-        ) -> KapiResult<()> {
-            unsafe { exchange_transfer_raw(ptr, from, to) }
+        unsafe fn exchange_release(&self, id: NonZeroU64) {
+            // SAFETY: the caller consumes the unique ticket.
+            unsafe { exchange_release(id) };
         }
 
         fn ipc_send(&self, channel: ChannelHandle, message: IpcMessage) -> KapiResult<()> {

@@ -153,36 +153,27 @@ extern "C" fn test_kernel_current_domain_id() -> u64 {
 }
 
 #[cfg(test)]
-extern "C" fn test_kernel_exchange_alloc_raw(
-    _size: usize,
-    _align: usize,
-    _out_ptr: *mut *mut u8,
-    _out_owner: *mut u64,
+unsafe extern "C-unwind" fn test_kernel_exchange_create(
+    _init: *mut core::ffi::c_void,
+    _id: *mut u64,
 ) -> i32 {
     AbiError::NotSupported as i32
 }
 
 #[cfg(test)]
-extern "C" fn test_kernel_exchange_dealloc_raw(
-    _ptr: *mut u8,
-    _owner: u64,
-    _size: usize,
-    _align: usize,
+unsafe extern "C-unwind" fn test_kernel_exchange_visit(
+    _id: u64,
+    _visit: *mut core::ffi::c_void,
 ) -> i32 {
     AbiError::NotSupported as i32
 }
 
 #[cfg(test)]
-extern "C" fn test_kernel_exchange_transfer_raw(
-    _ptr: *mut u8,
-    _from_owner: u64,
-    _to_owner: u64,
-) -> i32 {
-    AbiError::NotSupported as i32
-}
+unsafe extern "C-unwind" fn test_kernel_exchange_release(_id: u64) {}
 
 #[cfg(test)]
 extern "C" fn test_kernel_ipc_create_channel_raw(
+    _receiver: u64,
     _out_sender: *mut u64,
     _out_receiver: *mut u64,
 ) -> i32 {
@@ -206,7 +197,7 @@ unsafe extern "C" fn test_kernel_ipc_recv(_handle: u64, _slot: *mut core::ffi::c
 
 #[cfg(test)]
 #[unsafe(no_mangle)]
-pub static __exorust_kernel_api_v5: KernelApiV4 = KernelApiV4 {
+pub static __exorust_kernel_services: KernelApiV4 = KernelApiV4 {
     abi_version: kernel_api::abi::driver::KERNEL_API_ABI_VERSION,
     abi_size: core::mem::size_of::<KernelApiV4>() as u64,
     task_waker_abi: kernel_api::abi::driver::TASK_WAKER_ABI,
@@ -230,9 +221,9 @@ pub static __exorust_kernel_api_v5: KernelApiV4 = KernelApiV4 {
     heap_dealloc: None,
     report_cell_panic: None,
     current_domain_id: test_kernel_current_domain_id,
-    exchange_alloc_raw: test_kernel_exchange_alloc_raw,
-    exchange_dealloc_raw: test_kernel_exchange_dealloc_raw,
-    exchange_transfer_raw: test_kernel_exchange_transfer_raw,
+    exchange_create: test_kernel_exchange_create,
+    exchange_visit: test_kernel_exchange_visit,
+    exchange_release: test_kernel_exchange_release,
     ipc_create_channel_raw: test_kernel_ipc_create_channel_raw,
     ipc_close_raw: test_kernel_ipc_close_raw,
     ipc_send: test_kernel_ipc_send,

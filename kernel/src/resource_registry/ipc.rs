@@ -1,213 +1,121 @@
-use alloc::collections::{BTreeMap, VecDeque};
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 
 use kernel_api::error::KapiError;
-use kernel_api::ipc::{ChannelHandle, DomainId, IpcMessage};
+use kernel_api::ipc::{ChannelHandle, IpcMessage};
 
+use crate::domain::DomainId;
 use crate::sync::PoisonLock;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChannelRole {
-    Sender,
-    Receiver,
-}
+pub(crate) mod exchange;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChannelEntry {
-    channel_id: u64,
-    role: ChannelRole,
-    owner: u64,
-}
-
-struct ChannelState {
+struct Channel {
+    id: u64,
+    sender: Option<DomainId>,
+    receiver: Option<DomainId>,
     queue: VecDeque<IpcMessage>,
-    sender_count: usize,
-    receiver_count: usize,
 }
 
-impl ChannelState {
-    fn new() -> Self {
-        Self {
-            queue: VecDeque::new(),
-            sender_count: 0,
-            receiver_count: 0,
-        }
-    }
+struct Channels {
+    next: u64,
+    active: Vec<Channel>,
 }
 
-struct ChannelRegistry {
-    handles: PoisonLock<BTreeMap<u64, ChannelEntry>>,
-    channels: PoisonLock<BTreeMap<u64, ChannelState>>,
-    next_id: AtomicU64,
-    next_channel_id: AtomicU64,
-}
+static CHANNELS: PoisonLock<Channels> = PoisonLock::new(Channels {
+    next: 1,
+    active: Vec::new(),
+});
 
-impl ChannelRegistry {
-    const fn new() -> Self {
-        Self {
-            handles: PoisonLock::new(BTreeMap::new()),
-            channels: PoisonLock::new(BTreeMap::new()),
-            next_id: AtomicU64::new(1),
-            next_channel_id: AtomicU64::new(1),
-        }
+impl Channels {
+    fn index(&self, handle: u64) -> Result<usize, KapiError> {
+        self.active
+            .binary_search_by_key(&(handle >> 1), |channel| channel.id)
+            .map_err(|_| KapiError::InvalidHandle)
     }
 
-    fn create_channel(&self, owner: u64) -> (u64, u64) {
-        let channel_id = self.next_channel_id.fetch_add(1, Ordering::Relaxed);
-        self.channels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(channel_id, ChannelState::new());
-        let sender = self.register_endpoint(ChannelEntry {
-            channel_id,
-            role: ChannelRole::Sender,
-            owner,
-        });
-        let receiver = self.register_endpoint(ChannelEntry {
-            channel_id,
-            role: ChannelRole::Receiver,
-            owner,
-        });
-        (sender, receiver)
-    }
-
-    fn register_endpoint(&self, entry: ChannelEntry) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, entry);
-        if let Some(channel) = self
-            .channels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&entry.channel_id)
-        {
-            match entry.role {
-                ChannelRole::Sender => channel.sender_count += 1,
-                ChannelRole::Receiver => channel.receiver_count += 1,
-            }
-        }
-        id
-    }
-
-    fn entry(&self, id: u64) -> Option<ChannelEntry> {
-        self.handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .copied()
-    }
-
-    fn entry_for_caller(&self, id: u64, caller: u64) -> Result<ChannelEntry, KapiError> {
-        let entry = self.entry(id).ok_or(KapiError::InvalidHandle)?;
-        if entry.owner != caller {
+    fn endpoint(
+        &mut self,
+        handle: u64,
+        caller: DomainId,
+        receiver: bool,
+    ) -> Result<&mut Channel, KapiError> {
+        let index = self.index(handle)?;
+        let channel = &mut self.active[index];
+        if (handle & 1 != 0) != receiver {
             return Err(KapiError::PermissionDenied);
         }
-        Ok(entry)
-    }
-
-    fn unregister(&self, id: u64) -> Option<ChannelEntry> {
-        let entry = self
-            .handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id)?;
-
-        let mut drained = VecDeque::new();
-        {
-            let mut channels = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(channel) = channels.get_mut(&entry.channel_id) {
-                match entry.role {
-                    ChannelRole::Sender => {
-                        channel.sender_count = channel.sender_count.saturating_sub(1)
-                    }
-                    ChannelRole::Receiver => {
-                        channel.receiver_count = channel.receiver_count.saturating_sub(1);
-                        if channel.receiver_count == 0 {
-                            core::mem::swap(&mut drained, &mut channel.queue);
-                        }
-                    }
-                }
-
-                if channel.sender_count == 0
-                    && channel.receiver_count == 0
-                    && let Some(mut removed) = channels.remove(&entry.channel_id)
-                {
-                    drained.append(&mut removed.queue);
-                }
-            }
-        }
-
-        drop(drained);
-
-        Some(entry)
-    }
-
-    fn send(
-        &self,
-        handle: ChannelHandle,
-        caller: u64,
-        mut message: IpcMessage,
-    ) -> Result<(), KapiError> {
-        let mut channel_states = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = self.entry_for_caller(handle.id(), caller)?;
-        if entry.role != ChannelRole::Sender || message.owner().as_u64() != caller {
-            return Err(KapiError::PermissionDenied);
-        }
-        let channel = channel_states
-            .get_mut(&entry.channel_id)
-            .ok_or(KapiError::InvalidHandle)?;
-        if channel.receiver_count == 0 {
-            return Err(KapiError::NotFound);
-        }
-        channel
-            .queue
-            .try_reserve(1)
-            .map_err(|_| KapiError::OutOfMemory)?;
-        // Transfer only once publication is infallible. On rejection the
-        // unchanged argument is dropped after the registry lock is released.
-        message.transfer_to(DomainId::KERNEL)?;
-        channel.queue.push_back(message);
-        Ok(())
-    }
-
-    fn recv(&self, handle: ChannelHandle, caller: u64) -> Result<IpcMessage, KapiError> {
-        let mut channel_states = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = self.entry_for_caller(handle.id(), caller)?;
-        if entry.role != ChannelRole::Receiver {
-            return Err(KapiError::PermissionDenied);
-        }
-        let channel = channel_states
-            .get_mut(&entry.channel_id)
-            .ok_or(KapiError::InvalidHandle)?;
-        let Some(message) = channel.queue.front_mut() else {
-            return Err(if channel.sender_count == 0 {
-                KapiError::NotFound
-            } else {
-                KapiError::ResourceExhausted
-            });
+        let owner = if receiver {
+            channel.receiver
+        } else {
+            channel.sender
         };
-        // Failed transfer leaves the message queued for receive or cleanup.
-        message.transfer_to(DomainId::new(caller))?;
-        channel.queue.pop_front().ok_or(KapiError::IoError)
+        match owner {
+            Some(owner) if owner == caller => Ok(channel),
+            Some(_) => Err(KapiError::PermissionDenied),
+            None => Err(KapiError::InvalidHandle),
+        }
     }
 
-    fn unregister_owned(&self, id: u64, caller: u64) -> Result<(), KapiError> {
-        self.entry_for_caller(id, caller)?;
-        self.unregister(id).ok_or(KapiError::InvalidHandle)?;
-        Ok(())
+    fn close(&mut self, handle: u64, caller: DomainId) -> Result<VecDeque<IpcMessage>, KapiError> {
+        let index = self.index(handle)?;
+        let receiver = handle & 1 != 0;
+        let channel = self.endpoint(handle, caller, receiver)?;
+        let drained = if receiver {
+            channel.receiver = None;
+            core::mem::take(&mut channel.queue)
+        } else {
+            channel.sender = None;
+            VecDeque::new()
+        };
+        if channel.sender.is_none() && channel.receiver.is_none() {
+            self.active.remove(index);
+        }
+        Ok(drained)
     }
 }
 
-static CHANNEL_REGISTRY: ChannelRegistry = ChannelRegistry::new();
-
-pub(crate) fn create_channel(owner: u64) -> (u64, u64) {
-    CHANNEL_REGISTRY.create_channel(owner)
+pub(crate) fn create_channel(
+    sender: DomainId,
+    receiver: DomainId,
+) -> Result<(ChannelHandle, ChannelHandle), KapiError> {
+    let mut channels = CHANNELS.lock().unwrap_or_else(|error| error.into_inner());
+    let id = channels.next;
+    let Some(next) = id.checked_add(1).filter(|_| id <= u64::MAX >> 1) else {
+        return Err(KapiError::ResourceExhausted);
+    };
+    channels
+        .active
+        .try_reserve(1)
+        .map_err(|_| KapiError::OutOfMemory)?;
+    // Receiver publication is allocation-free while termination is excluded.
+    crate::domain::registry::with_resource_admission(
+        receiver,
+        channels,
+        |admission, mut channels| {
+            channels.next = next;
+            channels.active.push(Channel {
+                id,
+                sender: Some(sender),
+                receiver: Some(admission.domain()),
+                queue: VecDeque::new(),
+            });
+            (
+                ChannelHandle::new(id << 1),
+                ChannelHandle::new((id << 1) | 1),
+            )
+        },
+    )
+    .map_err(|_| KapiError::PermissionDenied)
 }
 
 pub(crate) fn unregister_channel_owned(id: u64, caller: u64) -> Result<(), KapiError> {
-    CHANNEL_REGISTRY.unregister_owned(id, caller)
+    let drained = CHANNELS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .close(id, DomainId::new(caller))?;
+    // Payload destruction may call kernel services.
+    drop(drained);
+    Ok(())
 }
 
 pub(crate) fn send(
@@ -215,25 +123,61 @@ pub(crate) fn send(
     caller: u64,
     message: IpcMessage,
 ) -> Result<(), KapiError> {
-    CHANNEL_REGISTRY.send(handle, caller, message)
+    let caller = DomainId::new(caller);
+    let mut channels = CHANNELS.lock().unwrap_or_else(|error| error.into_inner());
+    let channel = channels.endpoint(handle.id(), caller, false)?;
+    if channel.receiver.is_none() {
+        return Err(KapiError::NotFound);
+    }
+    channel
+        .queue
+        .try_reserve(1)
+        .map_err(|_| KapiError::OutOfMemory)?;
+    exchange::enqueue(message.id(), caller)?;
+    channel.queue.push_back(message);
+    Ok(())
 }
 
 pub(crate) fn recv(handle: ChannelHandle, caller: u64) -> Result<IpcMessage, KapiError> {
-    CHANNEL_REGISTRY.recv(handle, caller)
+    let caller = DomainId::new(caller);
+    let mut channels = CHANNELS.lock().unwrap_or_else(|error| error.into_inner());
+    let channel = channels.endpoint(handle.id(), caller, true)?;
+    let Some(message) = channel.queue.front() else {
+        return Err(if channel.sender.is_none() {
+            KapiError::NotFound
+        } else {
+            KapiError::ResourceExhausted
+        });
+    };
+    exchange::dequeue(message.id(), caller)?;
+    channel.queue.pop_front().ok_or(KapiError::IoError)
 }
 
 pub(crate) fn cleanup_owner(owner: u64) -> usize {
-    let ids: alloc::vec::Vec<u64> = CHANNEL_REGISTRY
-        .handles
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(|(id, entry)| (entry.owner == owner).then_some(*id))
-        .collect();
-
-    for id in &ids {
-        let _ = CHANNEL_REGISTRY.unregister(*id);
+    let domain = DomainId::new(owner);
+    let mut done = 0;
+    // LOOP_PROOF: mode=condition; reason=Each iteration removes an endpoint of a quiesced domain. Resource admission rejects new endpoints for it.;
+    loop {
+        let drained = {
+            let mut channels = CHANNELS.lock().unwrap_or_else(|error| error.into_inner());
+            let next = channels.active.iter().find_map(|channel| {
+                if channel.sender == Some(domain) {
+                    Some(channel.id << 1)
+                } else if channel.receiver == Some(domain) {
+                    Some((channel.id << 1) | 1)
+                } else {
+                    None
+                }
+            });
+            let Some(next) = next else {
+                break;
+            };
+            channels
+                .close(next, domain)
+                .expect("selected endpoint belongs to the quiesced domain")
+        };
+        drop(drained);
+        done += 1;
     }
-
-    ids.len()
+    done
 }

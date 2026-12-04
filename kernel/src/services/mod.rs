@@ -8,7 +8,6 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
-use core::ptr::NonNull;
 use kernel_api::KapiResult;
 use kernel_api::dma::{CpuDmaLease, DmaAllocationRequest};
 use kernel_api::error::KapiError;

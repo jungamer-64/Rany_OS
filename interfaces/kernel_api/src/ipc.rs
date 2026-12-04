@@ -7,7 +7,6 @@ use crate::{KapiError, KapiResult};
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::any::TypeId;
-use core::mem::ManuallyDrop;
 use core::ptr::{self, NonNull};
 
 pub use crate::types_impl::ChannelHandle;
@@ -38,229 +37,185 @@ impl From<KapiError> for RRefError {
     }
 }
 
-/// The sole owner of an Exchange Heap value in transit. Type identity and
-/// destruction are established while the value is still typed in Rust.
-#[repr(C)]
-pub struct IpcMessage {
-    data: NonNull<u8>,
-    owner: DomainId,
-    layout: Layout,
-    len: usize,
-    identity: TypeId,
-    drop_value: unsafe fn(NonNull<u8>, usize),
+/// The kernel receives these callbacks only from the code that constructs the
+/// typed Exchange Heap value. Initialization must finish synchronously.
+pub struct ExchangeInit<'a> {
+    pub layout: Layout,
+    pub len: usize,
+    pub initialize: &'a mut dyn FnMut(NonNull<u8>),
+    pub destroy: unsafe fn(NonNull<u8>, usize),
 }
 
-// SAFETY: only a unique RRef<T> with T: Send can be erased into a message.
-unsafe impl Send for IpcMessage {}
+/// A scoped, exclusive visit to an initialized Exchange Heap allocation.
+pub struct ExchangeVisit<'a> {
+    pub visitor: &'a mut dyn FnMut(NonNull<u8>, usize),
+}
+
+/// The unique ticket for a typed allocation while it is in transit.
+#[repr(C)]
+pub struct IpcMessage {
+    id: core::num::NonZeroU64,
+    identity: TypeId,
+}
 
 impl IpcMessage {
-    pub const fn owner(&self) -> DomainId {
-        self.owner
-    }
-
-    /// # Errors
-    /// Returns an error without changing the owner if the Exchange Heap
-    /// rejects the transfer.
-    pub fn transfer_to(&mut self, owner: DomainId) -> KapiResult<()> {
-        // SAFETY: this message holds the only allocation owner and there are
-        // no outstanding payload borrows.
-        unsafe { kernel::instance().exchange_transfer_raw(self.data, self.owner, owner)? };
-        self.owner = owner;
-        Ok(())
+    pub const fn id(&self) -> core::num::NonZeroU64 {
+        self.id
     }
 }
 
 impl Drop for IpcMessage {
     fn drop(&mut self) {
-        // SAFETY: erasure paired this destructor with the original live value.
-        unsafe { (self.drop_value)(self.data, self.len) };
-        release(self.data, self.owner, self.layout);
+        // SAFETY: only this ticket has release authority. The kernel can
+        // already have revoked it during owner termination.
+        unsafe { kernel::instance().exchange_release(self.id) };
     }
 }
 
-/// A uniquely owned value stored in the Exchange Heap.
+/// A uniquely owned value stored in the Exchange Heap. References are
+/// scoped to a kernel-validated visit so owner reclamation can revoke tickets.
 pub struct RRef<T: ?Sized> {
-    ptr: NonNull<T>,
-    owner: DomainId,
-    layout: Layout,
+    ticket: IpcMessage,
+    value_type: core::marker::PhantomData<T>,
 }
 
-// SAFETY: the Exchange Heap allocation is transferred with its sole owner.
-unsafe impl<T: ?Sized + Send> Send for RRef<T> {}
-// SAFETY: a shared borrow only exposes a shared reference to a Sync value.
-unsafe impl<T: ?Sized + Sync> Sync for RRef<T> {}
-
-impl<T: ?Sized> RRef<T> {
-    pub const fn owner(&self) -> DomainId {
-        self.owner
-    }
-
-    fn erase(self, len: usize, drop_value: unsafe fn(NonNull<u8>, usize)) -> IpcMessage
-    where
-        T: Send + 'static,
-    {
-        let this = ManuallyDrop::new(self);
-        IpcMessage {
-            data: this.ptr.cast(),
-            owner: this.owner,
-            layout: this.layout,
-            len,
-            identity: TypeId::of::<T>(),
-            drop_value,
-        }
-    }
-}
-
-fn release(data: NonNull<u8>, owner: DomainId, layout: Layout) {
-    // SAFETY: callers have finished with the sole owner of this allocation.
-    if let Err(cause) = unsafe {
-        kernel::instance().exchange_dealloc_raw(data, owner, layout.size(), layout.align())
-    } {
-        log::error!("Exchange Heap release failed: {cause:?}");
-    }
-}
-
-impl<T: ?Sized> Drop for RRef<T> {
-    fn drop(&mut self) {
-        // SAFETY: this RRef owns the initialized value and no borrow survives.
-        unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
-        release(self.ptr.cast(), self.owner, self.layout);
-    }
-}
-
-impl<T> RRef<T> {
-    /// # Errors
-    /// Returns an allocation error if the Exchange Heap cannot store the value.
-    pub fn new(value: T) -> Result<Self, RRefError> {
-        let layout = Layout::new::<T>();
-        let (data, owner) = kernel::instance().exchange_alloc_raw(layout.size(), layout.align())?;
-        let ptr = data.cast::<T>();
-        // SAFETY: the allocator grants unique aligned storage for this layout.
-        unsafe { ptr.as_ptr().write(value) };
-        Ok(Self { ptr, owner, layout })
+impl<T: ?Sized + Send + 'static> RRef<T> {
+    fn create(
+        layout: Layout,
+        len: usize,
+        initialize: &mut dyn FnMut(NonNull<u8>),
+        destroy: unsafe fn(NonNull<u8>, usize),
+    ) -> Result<Self, RRefError> {
+        // SAFETY: typed constructors pair the exact layout, initializer and
+        // destructor; neither input references nor uninitialized values escape.
+        let id = unsafe {
+            kernel::instance().exchange_create(&mut ExchangeInit {
+                layout,
+                len,
+                initialize,
+                destroy,
+            })?
+        };
+        Ok(Self {
+            ticket: IpcMessage {
+                id,
+                identity: TypeId::of::<T>(),
+            },
+            value_type: core::marker::PhantomData,
+        })
     }
 
     /// # Errors
-    /// Returns a channel error. Sending consumes the value on every outcome.
-    pub fn send(self, channel: ChannelHandle) -> Result<(), RRefError>
-    where
-        T: Send + 'static,
-    {
-        unsafe fn drop_sized<T>(data: NonNull<u8>, _: usize) {
-            // SAFETY: only a message erased from RRef<T> uses this callback.
-            unsafe { ptr::drop_in_place(data.cast::<T>().as_ptr()) };
-        }
-        kernel::instance().ipc_send(channel, self.erase(0, drop_sized::<T>))?;
+    /// Returns a channel error. Every outcome consumes this ticket.
+    pub fn send(self, channel: ChannelHandle) -> Result<(), RRefError> {
+        kernel::instance().ipc_send(channel, self.ticket)?;
         Ok(())
     }
 
     /// # Errors
-    /// Returns a channel error or consumes a message of a different type and
+    /// Returns a channel error or consumes a differently typed value and
     /// returns TypeMismatch.
-    pub fn recv(channel: ChannelHandle) -> Result<Self, RRefError>
-    where
-        T: Send + 'static,
-    {
-        let message = kernel::instance().ipc_recv(channel)?;
-        if message.identity != TypeId::of::<T>() {
+    pub fn recv(channel: ChannelHandle) -> Result<Self, RRefError> {
+        let ticket = kernel::instance().ipc_recv(channel)?;
+        if ticket.identity != TypeId::of::<T>() {
             return Err(RRefError::TypeMismatch);
         }
-        let message = ManuallyDrop::new(message);
         Ok(Self {
-            ptr: message.data.cast(),
-            owner: message.owner,
-            layout: message.layout,
+            ticket,
+            value_type: core::marker::PhantomData,
         })
     }
 
-    /// # Errors
-    /// Returns an error if the Exchange Heap cannot release the allocation.
-    pub fn into_inner(self) -> Result<T, RRefError> {
-        let this = ManuallyDrop::new(self);
-        // SAFETY: the initialized value is moved once from this sole owner.
-        let value = unsafe { this.ptr.as_ptr().read() };
-        // SAFETY: only the original allocation remains after the move.
+    fn visit<R>(&mut self, visitor: impl FnOnce(NonNull<u8>, usize) -> R) -> Result<R, RRefError> {
+        let mut visitor = Some(visitor);
+        let mut result = None;
+        // SAFETY: the unique typed ticket lends a callback for this call
+        // only, and its typed wrappers do not allow a payload borrow to escape.
         unsafe {
-            kernel::instance().exchange_dealloc_raw(
-                this.ptr.cast(),
-                this.owner,
-                this.layout.size(),
-                this.layout.align(),
-            )?
-        };
-        Ok(value)
+            kernel::instance().exchange_visit(
+                self.ticket.id,
+                &mut ExchangeVisit {
+                    visitor: &mut |data, len| {
+                        let call = visitor.take().expect("one Exchange Heap visit");
+                        result = crate::abi::driver::invoke_cell(None, || Some(call(data, len)));
+                    },
+                },
+            )?;
+        }
+        result.ok_or(RRefError::Kernel(KapiError::IoError))
     }
 }
 
-impl<T: Copy> RRef<[T]> {
+impl<T: Send + 'static> RRef<T> {
     /// # Errors
-    /// Returns an allocation error if the Exchange Heap cannot store the slice.
-    pub fn from_slice_copy(values: &[T]) -> Result<Self, RRefError> {
-        let layout = Layout::for_value(values);
-        let (data, owner) = kernel::instance().exchange_alloc_raw(layout.size(), layout.align())?;
-        let data = data.cast::<T>();
-        // SAFETY: the new allocation holds the full slice at its required
-        // alignment and does not overlap the source.
-        unsafe { ptr::copy_nonoverlapping(values.as_ptr(), data.as_ptr(), values.len()) };
-        Ok(Self {
-            ptr: NonNull::slice_from_raw_parts(data, values.len()),
-            owner,
-            layout,
-        })
+    /// Returns an error if the Exchange Heap or owner cannot admit the value.
+    pub fn new(value: T) -> Result<Self, RRefError> {
+        unsafe fn destroy<T>(data: NonNull<u8>, _: usize) {
+            // SAFETY: initialization stored exactly one T in this allocation.
+            crate::abi::driver::invoke_cell((), || unsafe {
+                ptr::drop_in_place(data.cast::<T>().as_ptr())
+            });
+        }
+        let mut value = Some(value);
+        Self::create(
+            Layout::new::<T>(),
+            0,
+            &mut |data| {
+                let typed = value.take().expect("one Exchange Heap initialization");
+                // SAFETY: the allocation was prepared for exactly this layout.
+                unsafe { data.cast::<T>().as_ptr().write(typed) };
+            },
+            destroy::<T>,
+        )
     }
 
     /// # Errors
-    /// Returns an allocation error if the Exchange Heap cannot store the slice.
+    /// Returns an error if the current domain cannot visit the allocation or
+    /// its ticket has been revoked.
+    pub fn with_mut<R>(&mut self, visitor: impl FnOnce(&mut T) -> R) -> Result<R, RRefError> {
+        self.visit(|data, _| {
+            // SAFETY: this live visit has exclusive access to the original T.
+            visitor(unsafe { data.cast::<T>().as_mut() })
+        })
+    }
+}
+
+impl<T: Copy + Send + 'static> RRef<[T]> {
+    /// # Errors
+    /// Returns an error if the Exchange Heap or owner cannot admit the slice.
+    pub fn from_slice_copy(values: &[T]) -> Result<Self, RRefError> {
+        Self::create(
+            Layout::for_value(values),
+            values.len(),
+            &mut |data| {
+                // SAFETY: the destination matches the full size and alignment of the source slice.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        values.as_ptr(),
+                        data.cast::<T>().as_ptr(),
+                        values.len(),
+                    )
+                };
+            },
+            |_, _| {},
+        )
+    }
+
+    /// # Errors
+    /// Returns an error if the Exchange Heap or owner cannot admit the slice.
     pub fn from_vec(values: Vec<T>) -> Result<Self, RRefError> {
         Self::from_slice_copy(&values)
     }
 }
 
-impl<T> RRef<[T]> {
-    pub fn len(&self) -> usize {
-        self.ptr.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
+impl<T: Send + 'static> RRef<[T]> {
     /// # Errors
-    /// Returns a channel error. Sending consumes the value on every outcome.
-    pub fn send(self, channel: ChannelHandle) -> Result<(), RRefError>
-    where
-        T: Send + 'static,
-    {
-        unsafe fn drop_slice<T>(data: NonNull<u8>, len: usize) {
-            // SAFETY: erasure preserves the original initialized slice length.
-            unsafe {
-                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-                    data.cast::<T>().as_ptr(),
-                    len,
-                ))
-            };
-        }
-        let len = self.len();
-        kernel::instance().ipc_send(channel, self.erase(len, drop_slice::<T>))?;
-        Ok(())
-    }
-
-    /// # Errors
-    /// Returns a channel error or consumes a message of a different type and
-    /// returns TypeMismatch.
-    pub fn recv(channel: ChannelHandle) -> Result<Self, RRefError>
-    where
-        T: Send + 'static,
-    {
-        let message = kernel::instance().ipc_recv(channel)?;
-        if message.identity != TypeId::of::<[T]>() {
-            return Err(RRefError::TypeMismatch);
-        }
-        let message = ManuallyDrop::new(message);
-        Ok(Self {
-            ptr: NonNull::slice_from_raw_parts(message.data.cast(), message.len),
-            owner: message.owner,
-            layout: message.layout,
+    /// Returns an error if the current domain cannot visit the allocation or
+    /// its ticket has been revoked.
+    pub fn with_mut<R>(&mut self, visitor: impl FnOnce(&mut [T]) -> R) -> Result<R, RRefError> {
+        self.visit(|data, len| {
+            // SAFETY: the exclusive visit retains the original element type and count.
+            visitor(unsafe { core::slice::from_raw_parts_mut(data.cast::<T>().as_ptr(), len) })
         })
     }
 }
@@ -269,16 +224,17 @@ pub fn current_domain() -> DomainId {
     kernel::instance().ipc_current_domain()
 }
 
+/// Create a channel whose sender belongs to the caller and whose receiver
+/// belongs to the designated domain. Convey the receiver handle to that domain
+/// through the application's setup boundary.
 /// # Errors
-///
-/// Returns an error if the supplied configuration is invalid or the required resources cannot be acquired.
-pub fn create_channel() -> KapiResult<(ChannelHandle, ChannelHandle)> {
-    kernel::instance().ipc_create_channel()
+/// Returns an error if the receiving domain is unavailable.
+pub fn create_channel(receiver: DomainId) -> KapiResult<(ChannelHandle, ChannelHandle)> {
+    kernel::instance().ipc_create_channel(receiver)
 }
 
 /// # Errors
-///
-/// Returns an error if the resource is invalid, still in use, or cannot be released.
+/// Returns an error if the caller does not own the channel endpoint.
 pub fn close_channel(channel: ChannelHandle) -> KapiResult<()> {
     kernel::instance().ipc_close(channel)
 }

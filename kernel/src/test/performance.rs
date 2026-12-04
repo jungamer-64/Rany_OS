@@ -512,11 +512,12 @@ fn iommu() -> Result<(), &'static str> {
 }
 
 fn ipc() -> Result<(), &'static str> {
-    use kernel_api::ipc::{ChannelHandle, RRef, close_channel, create_channel};
-    let (out, receive_out) = create_channel().map_err(|_| "IPC channel creation failed")?;
+    use kernel_api::ipc::{ChannelHandle, RRef, close_channel, create_channel, current_domain};
+    let (out, receive_out) =
+        create_channel(current_domain()).map_err(|_| "IPC channel creation failed")?;
     let result = (|| {
         let (back, receive_back) =
-            create_channel().map_err(|_| "IPC reply channel creation failed")?;
+            create_channel(current_domain()).map_err(|_| "IPC reply channel creation failed")?;
         let result = measure("typed_ipc_roundtrip", WARMUP, SAMPLES, 64, || {
             let value = RRef::new(black_box([0x5Au8; 64])).map_err(|_| "IPC allocation failed")?;
             value
@@ -527,9 +528,12 @@ fn ipc() -> Result<(), &'static str> {
             value
                 .send(ChannelHandle::new(back.id()))
                 .map_err(|_| "IPC reply failed")?;
-            let value = RRef::<[u8; 64]>::recv(ChannelHandle::new(receive_back.id()))
+            let mut value = RRef::<[u8; 64]>::recv(ChannelHandle::new(receive_back.id()))
                 .map_err(|_| "IPC reply receive failed")?;
-            if black_box(*value) != [0x5A; 64] {
+            if !value
+                .with_mut(|bytes| black_box(*bytes) == [0x5A; 64])
+                .map_err(|_| "IPC visit failed")?
+            {
                 return Err("IPC payload changed");
             }
             Ok(())

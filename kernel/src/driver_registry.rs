@@ -1567,79 +1567,64 @@ extern "C" fn kernel_abi_current_domain_id() -> u64 {
     }
 }
 
-extern "C" fn kernel_abi_exchange_alloc_raw(
-    size: usize,
-    align: usize,
-    out_ptr: *mut *mut u8,
-    out_owner: *mut u64,
+unsafe extern "C-unwind" fn kernel_abi_exchange_create(
+    init: *mut core::ffi::c_void,
+    id: *mut u64,
 ) -> i32 {
-    if out_ptr.is_null() || out_owner.is_null() {
+    // SAFETY: the ABI caller lends the typed initializer and a writable ID.
+    let Some(init) = (unsafe { init.cast::<kernel_api::ipc::ExchangeInit<'_>>().as_mut() }) else {
         return AbiErrorCode::InvalidParam as i32;
-    }
-    match kernel_api::service::kernel::instance().exchange_alloc_raw(size, align) {
-        Ok((ptr, owner)) => {
-            unsafe {
-                *out_ptr = ptr.as_ptr();
-                *out_owner = owner.as_u64();
-            }
+    };
+    let Some(id) = (unsafe { id.as_mut() }) else {
+        return AbiErrorCode::InvalidParam as i32;
+    };
+    // SAFETY: the ABI contract binds the matching layout and callbacks.
+    match unsafe { kernel_api::service::kernel::instance().exchange_create(init) } {
+        Ok(created) => {
+            *id = created.get();
             AbiErrorCode::Success as i32
         }
-        Err(err) => AbiErrorCode::from(err) as i32,
+        Err(cause) => AbiErrorCode::from(cause) as i32,
     }
 }
 
-unsafe extern "C" fn kernel_abi_exchange_dealloc_raw(
-    ptr: *mut u8,
-    owner: u64,
-    size: usize,
-    align: usize,
+unsafe extern "C-unwind" fn kernel_abi_exchange_visit(
+    id: u64,
+    visit: *mut core::ffi::c_void,
 ) -> i32 {
-    let Some(ptr) = core::ptr::NonNull::new(ptr) else {
+    let Some(id) = core::num::NonZeroU64::new(id) else {
         return AbiErrorCode::InvalidParam as i32;
     };
-    // SAFETY: the ABI caller supplies the sole owner of this allocation.
-    match unsafe {
-        kernel_api::service::kernel::instance().exchange_dealloc_raw(
-            ptr,
-            kernel_api::ipc::DomainId::new(owner),
-            size,
-            align,
-        )
-    } {
+    // SAFETY: the ABI caller lends one synchronous, exclusive visitor.
+    let Some(visit) = (unsafe { visit.cast::<kernel_api::ipc::ExchangeVisit<'_>>().as_mut() })
+    else {
+        return AbiErrorCode::InvalidParam as i32;
+    };
+    // SAFETY: the caller retains the visitor and typed ticket.
+    match unsafe { kernel_api::service::kernel::instance().exchange_visit(id, visit) } {
         Ok(()) => AbiErrorCode::Success as i32,
-        Err(err) => AbiErrorCode::from(err) as i32,
+        Err(cause) => AbiErrorCode::from(cause) as i32,
     }
 }
 
-unsafe extern "C" fn kernel_abi_exchange_transfer_raw(
-    ptr: *mut u8,
-    from_owner: u64,
-    to_owner: u64,
-) -> i32 {
-    let Some(ptr) = core::ptr::NonNull::new(ptr) else {
-        return AbiErrorCode::InvalidParam as i32;
-    };
-    // SAFETY: the ABI caller supplies the sole owner of this allocation.
-    match unsafe {
-        kernel_api::service::kernel::instance().exchange_transfer_raw(
-            ptr,
-            kernel_api::ipc::DomainId::new(from_owner),
-            kernel_api::ipc::DomainId::new(to_owner),
-        )
-    } {
-        Ok(()) => AbiErrorCode::Success as i32,
-        Err(err) => AbiErrorCode::from(err) as i32,
+unsafe extern "C-unwind" fn kernel_abi_exchange_release(id: u64) {
+    if let Some(id) = core::num::NonZeroU64::new(id) {
+        // SAFETY: the caller is consuming the unique ticket.
+        unsafe { kernel_api::service::kernel::instance().exchange_release(id) };
     }
 }
 
 extern "C" fn kernel_abi_ipc_create_channel_raw(
+    receiver: u64,
     out_sender: *mut u64,
     out_receiver: *mut u64,
 ) -> i32 {
     if out_sender.is_null() || out_receiver.is_null() {
         return AbiErrorCode::InvalidParam as i32;
     }
-    match kernel_api::service::kernel::instance().ipc_create_channel() {
+    match kernel_api::service::kernel::instance()
+        .ipc_create_channel(kernel_api::ipc::DomainId::new(receiver))
+    {
         Ok((sender, receiver)) => {
             unsafe {
                 *out_sender = sender.id();
@@ -1692,7 +1677,7 @@ unsafe extern "C" fn kernel_abi_ipc_recv(handle: u64, slot: *mut core::ffi::c_vo
 }
 
 #[unsafe(no_mangle)]
-pub static __exorust_kernel_api_v5: KernelApiV4 = KernelApiV4 {
+pub static __exorust_kernel_services: KernelApiV4 = KernelApiV4 {
     abi_version: KERNEL_API_ABI_VERSION,
     abi_size: core::mem::size_of::<KernelApiV4>() as u64,
     task_waker_abi: kernel_api::abi::driver::TASK_WAKER_ABI,
@@ -1716,9 +1701,9 @@ pub static __exorust_kernel_api_v5: KernelApiV4 = KernelApiV4 {
     heap_dealloc: Some(kernel_abi_heap_dealloc),
     report_cell_panic: Some(kernel_abi_report_cell_panic),
     current_domain_id: kernel_abi_current_domain_id,
-    exchange_alloc_raw: kernel_abi_exchange_alloc_raw,
-    exchange_dealloc_raw: kernel_abi_exchange_dealloc_raw,
-    exchange_transfer_raw: kernel_abi_exchange_transfer_raw,
+    exchange_create: kernel_abi_exchange_create,
+    exchange_visit: kernel_abi_exchange_visit,
+    exchange_release: kernel_abi_exchange_release,
     ipc_create_channel_raw: kernel_abi_ipc_create_channel_raw,
     ipc_close_raw: kernel_abi_ipc_close_raw,
     ipc_send: kernel_abi_ipc_send,
@@ -1915,7 +1900,7 @@ unsafe extern "C" fn kernel_abi_mmio_release(identity: u64) {
 }
 
 pub(crate) fn kernel_api_v4() -> &'static KernelApiV4 {
-    &__exorust_kernel_api_v5
+    &__exorust_kernel_services
 }
 
 // ============================================================================

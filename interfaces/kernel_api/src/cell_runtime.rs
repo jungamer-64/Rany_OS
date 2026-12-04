@@ -35,14 +35,14 @@ use core::ptr;
 // loader via the symbol table.
 
 unsafe extern "C" {
-    static __exorust_kernel_api_v5: KernelApiV4;
+    static __exorust_kernel_services: KernelApiV4;
 }
 
 #[inline]
 fn kernel_api() -> &'static KernelApiV4 {
     // SAFETY: The kernel always exports this symbol before loading standalone
     // cells, and the table is immutable after publication.
-    unsafe { &__exorust_kernel_api_v5 }
+    unsafe { &__exorust_kernel_services }
 }
 
 #[inline]

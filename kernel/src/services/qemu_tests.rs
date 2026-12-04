@@ -148,7 +148,7 @@ fn ipc_close_rejects_foreign_owner() {
     let (sender, receiver) = {
         let _owner_guard = crate::task::enter_domain(owner).expect("domain entry");
         KERNEL_SERVICE_HOST
-            .ipc_create_channel()
+            .ipc_create_channel(kernel_api::ipc::current_domain())
             .expect("owner should create channel")
     };
     let sender_id = sender.id();
@@ -179,7 +179,7 @@ fn ipc_send_and_recv_reject_foreign_owner() {
     let (sender, receiver) = {
         let _owner_guard = crate::task::enter_domain(owner).expect("domain entry");
         KERNEL_SERVICE_HOST
-            .ipc_create_channel()
+            .ipc_create_channel(kernel_api::ipc::current_domain())
             .expect("owner should create channel")
     };
     let sender_id = sender.id();
@@ -218,9 +218,9 @@ fn ipc_send_and_recv_reject_foreign_owner() {
 
     {
         let _owner_guard = crate::task::enter_domain(owner).expect("domain entry");
-        let value = RRef::<u64>::recv(ChannelHandle::new(receiver_id))
+        let mut value = RRef::<u64>::recv(ChannelHandle::new(receiver_id))
             .expect("owner should still receive queued value");
-        assert_eq!(*value, 42);
+        assert_eq!(value.with_mut(|value| *value).expect("visit"), 42);
         KERNEL_SERVICE_HOST
             .ipc_close(ChannelHandle::new(sender_id))
             .expect("owner should close sender");
@@ -324,7 +324,9 @@ fn ipc_rejection_receive_and_close_each_consume_their_owner_once() {
         let _guard = crate::task::enter_domain(owner).expect("domain entry");
         let probe = || RRef::new(DropProbe(drops.clone())).expect("exchange allocation");
 
-        let (sender, receiver) = KERNEL_SERVICE_HOST.ipc_create_channel().expect("channel");
+        let (sender, receiver) = KERNEL_SERVICE_HOST
+            .ipc_create_channel(kernel_api::ipc::current_domain())
+            .expect("channel");
         let sender_id = sender.id();
         let receiver_id = receiver.id();
         probe().send(sender).expect("send owned value");
@@ -334,14 +336,19 @@ fn ipc_rejection_receive_and_close_each_consume_their_owner_once() {
         ));
         assert_eq!(drops.load(Ordering::Relaxed), 1);
 
-        let slice = RRef::<[u16]>::from_slice_copy(&[2, 3, 5]).expect("exchange slice");
-        let data = slice.as_ptr();
+        let mut slice = RRef::<[u16]>::from_slice_copy(&[2, 3, 5]).expect("exchange slice");
+        let data = slice.with_mut(|slice| slice.as_ptr()).expect("visit");
         slice
             .send(ChannelHandle::new(sender_id))
             .expect("send slice");
-        let slice = RRef::<[u16]>::recv(ChannelHandle::new(receiver_id)).expect("receive slice");
-        assert_eq!(slice.as_ptr(), data);
-        assert_eq!(&*slice, &[2, 3, 5]);
+        let mut slice =
+            RRef::<[u16]>::recv(ChannelHandle::new(receiver_id)).expect("receive slice");
+        slice
+            .with_mut(|slice| {
+                assert_eq!(slice.as_ptr(), data);
+                assert_eq!(slice, &[2, 3, 5]);
+            })
+            .expect("visit received slice");
 
         probe()
             .send(ChannelHandle::new(sender_id))
@@ -362,6 +369,59 @@ fn ipc_rejection_receive_and_close_each_consume_their_owner_once() {
     finish_domain(owner);
 }
 
+fn cross_domain_ipc_revokes_abandoned_received_allocation() {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropProbe(Arc<AtomicUsize>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let from = fixture_domain("ipc_cross_domain_sender");
+    let to = fixture_domain("ipc_cross_domain_receiver");
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    let (rx, address) = {
+        let _guard = crate::task::enter_domain(from).expect("sender entry");
+        let (tx, rx) = KERNEL_SERVICE_HOST
+            .ipc_create_channel(kernel_api::ipc::DomainId::new(to.as_u64()))
+            .expect("channel for separate domains");
+        let mut value = RRef::new(DropProbe(drops.clone())).expect("exchange allocation");
+        let address = value
+            .with_mut(|value| core::ptr::from_mut(value).addr())
+            .expect("sender visit");
+        value.send(tx).expect("enqueue before sender exit");
+        assert!(matches!(
+            RRef::<DropProbe>::recv(ChannelHandle::new(rx.id())),
+            Err(RRefError::Kernel(KapiError::PermissionDenied))
+        ));
+        (rx, address)
+    };
+    finish_domain(from);
+    let mut received = {
+        let _guard = crate::task::enter_domain(to).expect("receiver entry");
+        let mut received = RRef::<DropProbe>::recv(rx).expect("queued value survives sender exit");
+        assert_eq!(
+            received
+                .with_mut(|value| core::ptr::from_mut(value).addr())
+                .expect("receiver visit"),
+            address
+        );
+        received
+    };
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    finish_domain(to);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        received.with_mut(|_| ()),
+        Err(RRefError::Kernel(KapiError::InvalidHandle))
+    ));
+    drop(received);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+}
+
 pub(crate) fn run_kernel_service_ownership_suite() -> bool {
     authorize_dma_device_for_current_subject_rejects_unbound_domain();
     log::info!(target: "init", "[kernel-test][kapi] case authorize_dma_device_for_current_subject_rejects_unbound_domain ok");
@@ -375,6 +435,8 @@ pub(crate) fn run_kernel_service_ownership_suite() -> bool {
     ipc_rejection_receive_and_close_each_consume_their_owner_once();
     log::info!(target: "init", "[kernel-test][kapi] case ipc_rejection_receive_and_close_each_consume_their_owner_once ok");
     log::info!(target: "init", "[kernel-test][kapi] case ipc_send_and_recv_reject_foreign_owner ok");
+    cross_domain_ipc_revokes_abandoned_received_allocation();
+    log::info!(target: "init", "[kernel-test][kapi] case cross_domain_ipc_revokes_abandoned_received_allocation ok");
     test_fs_open_with_token_reclaim();
     log::info!(target: "init", "[kernel-test][kapi] case test_fs_open_with_token_reclaim ok");
     true

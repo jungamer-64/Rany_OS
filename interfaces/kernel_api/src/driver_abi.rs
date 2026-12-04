@@ -82,7 +82,7 @@ pub const DRIVER_ENTRY_SYMBOL: &str = "_exorust_driver_entry";
 /// The symbol name for the driver exports table.
 pub const DRIVER_EXPORTS_SYMBOL: &str = "DRIVER_EXPORTS";
 /// The symbol name for the kernel API function table.
-pub const KERNEL_API_SYMBOL: &str = "__exorust_kernel_api_v5";
+pub const KERNEL_API_SYMBOL: &str = "__exorust_kernel_services";
 /// ABI version for the KernelApiV4 table.
 pub const KERNEL_API_ABI_VERSION: u32 = 14;
 /// ABI version for the DriverExportsV1 header.
@@ -1639,13 +1639,15 @@ pub struct KernelApiV4 {
     /// Optional panic abort hook for standalone cell runtime.
     pub report_cell_panic: Option<extern "C" fn(msg_ptr: *const u8, msg_len: usize)>,
     pub current_domain_id: extern "C" fn() -> u64,
-    pub exchange_alloc_raw:
-        extern "C" fn(size: usize, align: usize, out_ptr: *mut *mut u8, out_owner: *mut u64) -> i32,
-    pub exchange_dealloc_raw:
-        unsafe extern "C" fn(ptr: *mut u8, owner: u64, size: usize, align: usize) -> i32,
-    pub exchange_transfer_raw:
-        unsafe extern "C" fn(ptr: *mut u8, from_owner: u64, to_owner: u64) -> i32,
-    pub ipc_create_channel_raw: extern "C" fn(out_sender: *mut u64, out_receiver: *mut u64) -> i32,
+    /// Lends an exclusive, initialized Rust ExchangeInit and a writable ID.
+    pub exchange_create:
+        unsafe extern "C-unwind" fn(init: *mut core::ffi::c_void, id: *mut u64) -> i32,
+    /// Lends one synchronous Rust ExchangeVisit for a live typed ticket.
+    pub exchange_visit: unsafe extern "C-unwind" fn(id: u64, visit: *mut core::ffi::c_void) -> i32,
+    /// Consumes the unique ticket, possibly already revoked by owner cleanup.
+    pub exchange_release: unsafe extern "C-unwind" fn(id: u64),
+    pub ipc_create_channel_raw:
+        extern "C" fn(receiver: u64, out_sender: *mut u64, out_receiver: *mut u64) -> i32,
     pub ipc_close_raw: extern "C" fn(handle: u64) -> i32,
     /// Takes the message from the caller's exclusive Option<IpcMessage> slot.
     pub ipc_send: unsafe extern "C" fn(handle: u64, slot: *mut core::ffi::c_void) -> i32,

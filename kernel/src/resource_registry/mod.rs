@@ -1500,9 +1500,22 @@ pub(crate) fn cleanup_owner_domain(
             },
         );
     }
+    let channels = ipc::cleanup_owner(owner.as_u64());
+    ipc::exchange::cleanup(owner).map_err(|cause| {
+        crate::domain::DomainLifecycleError::ResourceCleanupIncomplete {
+            completed_net_ports: net_ports,
+            retained_net_ports: 0,
+            completed_block_devices: block_devices,
+            retained_block_devices: 0,
+            completed_dma_leases: dma.released_handles,
+            retained_dma_leases: 0,
+            retained_balloon_pages: 0,
+            cause,
+        }
+    })?;
     Ok(OwnerCleanupStats {
         files: fs::cleanup_owner(owner.as_u64()),
-        channels: ipc::cleanup_owner(owner.as_u64()),
+        channels,
         dma,
         direct_blocks: direct_block::cleanup_owner(owner.as_u64()),
         block_devices,

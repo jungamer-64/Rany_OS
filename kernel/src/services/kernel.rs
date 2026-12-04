@@ -503,8 +503,11 @@ impl KernelServices for KernelServiceHost {
         super::storage::sgl_max_entries(device_id)
     }
 
-    fn ipc_create_channel(&self) -> Result<(ChannelHandle, ChannelHandle), KapiError> {
-        super::ipc::create_channel()
+    fn ipc_create_channel(
+        &self,
+        receiver: kernel_api::ipc::DomainId,
+    ) -> Result<(ChannelHandle, ChannelHandle), KapiError> {
+        super::ipc::create_channel(receiver)
     }
 
     fn ipc_close(&self, channel: ChannelHandle) -> Result<(), KapiError> {
@@ -515,31 +518,24 @@ impl KernelServices for KernelServiceHost {
         super::ipc::current_domain()
     }
 
-    fn exchange_alloc_raw(
+    unsafe fn exchange_create(
         &self,
-        size: usize,
-        align: usize,
-    ) -> Result<(NonNull<u8>, kernel_api::ipc::DomainId), KapiError> {
-        super::ipc::exchange_alloc_raw(size, align)
+        init: &mut kernel_api::ipc::ExchangeInit<'_>,
+    ) -> Result<core::num::NonZeroU64, KapiError> {
+        // SAFETY: the calling API binds the typed initializer and destructor.
+        unsafe { super::ipc::exchange_create(init) }
     }
 
-    unsafe fn exchange_dealloc_raw(
+    unsafe fn exchange_visit(
         &self,
-        ptr: NonNull<u8>,
-        owner: kernel_api::ipc::DomainId,
-        size: usize,
-        align: usize,
+        id: core::num::NonZeroU64,
+        visit: &mut kernel_api::ipc::ExchangeVisit<'_>,
     ) -> Result<(), KapiError> {
-        super::ipc::exchange_dealloc_raw(ptr, owner, size, align)
+        super::ipc::exchange_visit(id, visit)
     }
 
-    unsafe fn exchange_transfer_raw(
-        &self,
-        ptr: NonNull<u8>,
-        from: kernel_api::ipc::DomainId,
-        to: kernel_api::ipc::DomainId,
-    ) -> Result<(), KapiError> {
-        super::ipc::exchange_transfer_raw(ptr, from, to)
+    unsafe fn exchange_release(&self, id: core::num::NonZeroU64) {
+        super::ipc::exchange_release(id);
     }
 
     fn ipc_send(&self, channel: ChannelHandle, message: IpcMessage) -> Result<(), KapiError> {
