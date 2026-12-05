@@ -181,6 +181,9 @@ impl<T: ?Sized + Send + 'static> RRef<T> {
 impl<T: Send + 'static> RRef<T> {
     /// # Errors
     /// Returns an error if the Exchange Heap or owner cannot admit the value.
+    /// # Panics
+    /// Panics if a kernel implementation invokes initialization again after
+    /// the first invocation has consumed the supplied value.
     pub fn new(value: T) -> Result<Self, RRefError> {
         unsafe extern "C-unwind" fn destroy<T>(data: NonNull<u8>, _: usize) {
             // SAFETY: initialization stored exactly one T in this allocation.

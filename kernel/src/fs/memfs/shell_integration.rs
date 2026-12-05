@@ -332,6 +332,10 @@ pub fn list_directory(path: &str, cwd: &str) -> FsResult<Vec<DirEntry>> {
 }
 
 /// Snapshot a file's backing pages together with its current EOF.
+///
+/// # Errors
+/// Path resolution can fail, non-file inodes cannot provide a byte snapshot,
+/// and retaining metadata for a multi-page range can exhaust memory.
 pub fn read_file_snapshot(path: &str, cwd: &str) -> FsResult<super::super::page::FileBytes> {
     let inode = resolve_path(path, cwd)?;
     let memory = inode

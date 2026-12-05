@@ -148,6 +148,11 @@ pub fn create(config: &DriverDomainConfig) -> Result<DriverDomainId, DriverDomai
 /// 2. 対応するDomainを作成
 /// 3. リソースクォータを設定
 /// 4. NUMAアフィニティを設定
+///
+/// # Errors
+/// Rejects an unavailable owner or a domain that still has a registered
+/// image. Failure after mapping can leave the image and domain owned by the
+/// DriverCell for explicit unload.
 pub fn load<'a>(
     id: DriverDomainId,
     artifact_data: impl Into<crate::loader::ArtifactBytes<'a>>,
@@ -522,6 +527,11 @@ pub fn unload(id: DriverDomainId) -> Result<(), DriverDomainError> {
 ///
 /// 最も一般的な使用パターン。設定に基づいてドライバドメインを
 /// 完全にセットアップする。
+///
+/// # Errors
+/// A load error can retain the DriverCell if the image cannot be removed.
+/// StartupPending and start errors may retain registered hardware and the
+/// DriverCell's shutdown authority.
 pub fn create_and_start<'a>(
     config: &DriverDomainConfig,
     artifact_data: impl Into<crate::loader::ArtifactBytes<'a>>,
@@ -551,6 +561,11 @@ pub fn create_and_start<'a>(
 }
 
 /// よく使うデフォルト設定で DriverDomain を作成して開始する簡易API
+///
+/// # Errors
+/// Propagates creation, loader and startup failures from the default policy.
+/// A pending startup may already own hardware and requires reconciliation
+/// through the returned startup identity.
 pub fn create_and_start_default<'a>(
     name: &str,
     artifact_data: impl Into<crate::loader::ArtifactBytes<'a>>,

@@ -106,6 +106,11 @@ pub struct CellHealthStatus {
 ///
 /// # Returns
 /// 成功時は `HotSwapResult` を返す
+///
+/// # Errors
+/// Only a running domain with a loaded Cell can enter an update. Loader and
+/// switch errors preserve the current generation or a pending switch owner
+/// that must be reconciled before requesting another update.
 pub fn hot_swap<'a>(
     id: DriverDomainId,
     new_elf_data: impl Into<crate::loader::ArtifactBytes<'a>>,

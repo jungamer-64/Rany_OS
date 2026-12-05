@@ -560,8 +560,8 @@ async fn preflight() -> Result<RuntimeContext, RuntimeCaseError> {
         ));
     }
 
-    let v1_cell = read_fixture_cell("/cells/driver_cell_probe_v1.cell").await?;
-    let v2_cell = read_fixture_cell("/cells/driver_cell_probe_v2.cell").await?;
+    let v1_cell = read_fixture_cell("/cells/driver_cell_probe_v1.cell")?;
+    let v2_cell = read_fixture_cell("/cells/driver_cell_probe_v2.cell")?;
     let too_new_pack = crate::loader::driver_pack::build_unsigned_driver_pack(
         "driver_cell_probe_too_new",
         b"\x7fELF",
@@ -1141,35 +1141,43 @@ fn ensure_running_idle(id: DriverDomainId) -> Result<(), RuntimeCaseError> {
 }
 
 #[cfg(feature = "qemu-test-export")]
-async fn read_fixture_cell(path: &str) -> Result<crate::fs::FileBytes, RuntimeCaseError> {
-    match crate::fs::read_file_snapshot(path, "/") {
-        Ok(data) => Ok(data),
-        Err(fs_err) => {
+fn read_fixture_cell(path: &str) -> Result<crate::fs::FileBytes, RuntimeCaseError> {
+    use crate::fs::{FileMode, FsError, OpenFlags, read_file_snapshot, resolve_path};
+
+    let snapshot = match read_file_snapshot(path, "/") {
+        Err(FsError::NotFound) => {
             let key = path.strip_prefix('/').unwrap_or(path);
-            if let Some(data) = cached_runtime_fixture_cell(key) {
-                runtime_log_line(&format!(
-                    "[driver-cell-runtime] fixture fallback from boot artifact cache: {}",
-                    path
-                ));
-                use crate::fs::{AsyncInode, AsyncMemoryInode, FileMode, Inode, MemoryInode};
-                let inode = MemoryInode::new_file(1, FileMode::DEFAULT_FILE);
-                inode.write(0, data).map_err(|cause| {
-                    RuntimeCaseError::failed(format!("fixture write failed: {cause:?}"))
-                })?;
-                AsyncMemoryInode::new(alloc::sync::Arc::new(inode))
-                    .read_zero_copy(0, data.len())
-                    .await
-                    .map_err(|cause| {
-                        RuntimeCaseError::failed(format!("fixture snapshot failed: {cause:?}"))
-                    })
-            } else {
-                Err(RuntimeCaseError::failed(format!(
-                    "missing {}: {:?}",
-                    path, fs_err
-                )))
-            }
+            let data = cached_runtime_fixture_cell(key)
+                .ok_or_else(|| RuntimeCaseError::failed(format!("missing boot fixture {path}")))?;
+            let (parent, name) = path.rsplit_once('/').ok_or_else(|| {
+                RuntimeCaseError::failed(format!("fixture path has no parent: {path}"))
+            })?;
+            let staged = (|| {
+                let directory = match resolve_path(parent, "/") {
+                    Err(FsError::NotFound) => {
+                        let root = resolve_path("/", "/")?;
+                        root.mkdir(parent.trim_start_matches('/'), FileMode::DEFAULT_DIR)?
+                    }
+                    result => result?,
+                };
+                let inode = directory.create(name, FileMode::DEFAULT_FILE, OpenFlags::default())?;
+                if inode.write(0, data)? != data.len() {
+                    return Err(FsError::IoError);
+                }
+                Ok(())
+            })();
+            staged.map_err(|cause| {
+                RuntimeCaseError::failed(format!("could not stage fixture {path}: {cause:?}"))
+            })?;
+            runtime_log_line(&format!(
+                "[driver-cell-runtime] staged MemFS fixture {path}"
+            ));
+            read_file_snapshot(path, "/")
         }
-    }
+        result => result,
+    };
+    snapshot
+        .map_err(|cause| RuntimeCaseError::failed(format!("could not snapshot {path}: {cause:?}")))
 }
 
 #[cfg(feature = "qemu-test-export")]
