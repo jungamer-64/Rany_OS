@@ -2,11 +2,12 @@
 // kernel/src/net/tests/qemu/tcp_response_tests.rs - TCP control response admission
 // ============================================================================
 
+use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l4::tcp::segment::TcpSegmentBuilder;
 use crate::net::l4::tcp::tcb::tcp_flags;
-use crate::net::l4::tcp::tcp_rx::process_tcp_segment_payload_on;
+use crate::net::l4::tcp::tcp_rx::{TcpAddresses, process_tcp_window_on};
 use crate::net::l4::types::EndpointAddr;
-use crate::net::payload::PacketPayloadView;
+use crate::net::payload::{OwnedPayloadWindow, PacketPayloadView};
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::{
     RawIpv4Transport, RawSendCommand, RuntimeCommand, TransportCommand,
@@ -27,7 +28,15 @@ fn closed_port_response(runtime: NetRuntimeHandle, ack: u32) -> bool {
         .ack_flag()
         .build_checked_packet(remote, local)
         .expect("incoming TCP ACK");
-    process_tcp_segment_payload_on(runtime, if_id, [127, 0, 0, 2], [127, 0, 0, 1], incoming);
+    process_tcp_window_on(
+        runtime,
+        if_id,
+        TcpAddresses::V4 {
+            source: Ipv4Address::new([127, 0, 0, 2]),
+            destination: Ipv4Address::new([127, 0, 0, 1]),
+        },
+        OwnedPayloadWindow::whole(incoming),
+    );
     let Some(command) = resources.command_queue.recv() else {
         return false;
     };

@@ -28,12 +28,16 @@ use super::termination::{
     TcpTermination, abort_connection_handle_in, abort_connection_in, terminate_connection_in,
 };
 use super::window_scale::TcpOptionParser;
+use crate::net::l3::ipv4::{IpProtocol, Ipv4Address, pseudo_header_checksum};
+use crate::net::l3::ipv6::{Ipv6Address, ipv6_pseudo_header_checksum};
 use crate::net::l4::socket::{
     Socket, TcpSocketState, find_listening_tcp_socket_in, lookup_socket_in, unregister_socket_in,
 };
+use crate::net::l4::transport_checksum;
 use crate::net::l4::types::{
     EndpointAddr, EndpointError, SocketId, seq_after, seq_before, seq_leq,
 };
+use crate::net::payload::{FixedPayloadBytes, OwnedPayloadWindow};
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::device::TxBody;
 use crate::net::runtime::manager::NetIfId;
@@ -361,6 +365,123 @@ struct ParsedTcpHeader {
     flags: u8,
     window: u16,
     urgent_ptr: u16,
+}
+
+pub(crate) enum TcpAddresses {
+    V4 {
+        source: Ipv4Address,
+        destination: Ipv4Address,
+    },
+    V6 {
+        source: Ipv6Address,
+        destination: Ipv6Address,
+    },
+}
+
+struct ReceivedSegment {
+    header: ParsedTcpHeader,
+    options: Option<FixedPayloadBytes<40>>,
+    data: Option<PacketPayload>,
+}
+
+impl ReceivedSegment {
+    fn parse(transport: OwnedPayloadWindow, pseudo: u32) -> Option<Self> {
+        let span = transport.span();
+        let header = span.read_array::<20>(0)?;
+        if transport_checksum(span, pseudo) != 0 {
+            log::warn!("[TCP] Checksum verification failed, dropping segment");
+            return None;
+        }
+        let data_offset = usize::from(header[12] >> 4) * 4;
+        let options_len = data_offset.checked_sub(header.len())?;
+        let data_len = span.total_len().checked_sub(data_offset)?;
+        let options = if options_len == 0 {
+            None
+        } else {
+            Some(
+                span.subspan(header.len(), options_len)?
+                    .read_fixed_bytes(options_len)?,
+            )
+        };
+        // Control segments have no body. For data, consume the IP window
+        // once, after the checksum and all header bounds have been checked.
+        let data = if data_len == 0 {
+            None
+        } else {
+            Some(transport.try_into_subpayload(data_offset, data_len).ok()?)
+        };
+        Some(Self {
+            header: ParsedTcpHeader {
+                src_port: u16::from_be_bytes([header[0], header[1]]),
+                dst_port: u16::from_be_bytes([header[2], header[3]]),
+                seq_num: u32::from_be_bytes([header[4], header[5], header[6], header[7]]),
+                ack_num: u32::from_be_bytes([header[8], header[9], header[10], header[11]]),
+                flags: header[13],
+                window: u16::from_be_bytes([header[14], header[15]]),
+                urgent_ptr: u16::from_be_bytes([header[18], header[19]]),
+            },
+            options,
+            data,
+        })
+    }
+}
+
+pub(crate) fn process_tcp_window_on(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+    addresses: TcpAddresses,
+    transport: OwnedPayloadWindow,
+) {
+    let len = transport.span().total_len();
+    let pseudo = match addresses {
+        TcpAddresses::V4 {
+            source,
+            destination,
+        } => {
+            let Ok(len) = u16::try_from(len) else { return };
+            pseudo_header_checksum(source, destination, IpProtocol::Tcp, len)
+        }
+        TcpAddresses::V6 {
+            source,
+            destination,
+        } => {
+            let Ok(len) = u32::try_from(len) else { return };
+            ipv6_pseudo_header_checksum(&source, &destination, IpProtocol::Tcp, len)
+        }
+    };
+    let Some(ReceivedSegment {
+        header,
+        options,
+        data,
+    }) = ReceivedSegment::parse(transport, pseudo)
+    else {
+        return;
+    };
+    let (local, remote) = match addresses {
+        TcpAddresses::V4 {
+            source,
+            destination,
+        } => (
+            EndpointAddr::new(destination.octets(), header.dst_port),
+            EndpointAddr::new(source.octets(), header.src_port),
+        ),
+        TcpAddresses::V6 {
+            source,
+            destination,
+        } => (
+            EndpointAddr::new_v6(destination.octets(), header.dst_port),
+            EndpointAddr::new_v6(source.octets(), header.src_port),
+        ),
+    };
+    process_parsed_tcp_segment(
+        runtime,
+        local,
+        remote,
+        if_id,
+        header,
+        options.as_ref().map_or(&[], FixedPayloadBytes::as_slice),
+        data,
+    );
 }
 
 fn process_parsed_tcp_segment(
@@ -1970,4 +2091,50 @@ fn receive_window_intersects_both_edges_and_wraps() {
     assert_eq!(receive_window_slice(100, 10, 110, 20), 0..0);
     assert_eq!(receive_window_slice(100, 0, 100, 1), 0..0);
     assert_eq!(receive_window_slice(u32::MAX - 2, 5, 0, 4), 0..2);
+}
+
+#[cfg(test)]
+#[test]
+fn tcp_header_bounds_exclude_frame_padding() {
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::payload::OwnedPayloadBounds;
+
+    let parse = |words: u8, len: usize| {
+        let mut frame = [0xa5; 72];
+        let tcp = &mut frame[5..5 + len];
+        tcp.fill(0);
+        tcp[12] = words << 4;
+        tcp[13] = tcp_flags::ACK;
+        if len >= 60 {
+            tcp[20..50].fill(1);
+            tcp[50..60].copy_from_slice(&[8, 10, 0, 0, 0, 7, 0, 0, 0, 3]);
+        }
+        let pseudo = 0x1_ffff;
+        let checksum = crate::net::l3::ipv4::data_checksum(tcp, pseudo);
+        tcp[16..18].copy_from_slice(&checksum.to_be_bytes());
+        let payload = PacketPayload::try_from_segments(
+            frame.chunks(3).map(packet_fixture_with_data).collect(),
+        )
+        .unwrap();
+        let transport = OwnedPayloadBounds::checked(&payload, 5, len)
+            .unwrap()
+            .take_from(payload)
+            .unwrap();
+        ReceivedSegment::parse(transport, pseudo)
+    };
+
+    assert!(parse(5, 19).is_none());
+    assert!(parse(4, 20).is_none());
+    assert!(parse(15, 59).is_none());
+    let ack = parse(5, 20).expect("fixed header only");
+    assert!(ack.options.is_none() && ack.data.is_none());
+    let ack = parse(15, 60).expect("maximum options, no body");
+    assert!(ack.data.is_none());
+    assert_eq!(
+        TcpOptionParser::new(ack.options.unwrap().as_slice()).find_timestamps(),
+        Some((7, 3))
+    );
+    let body = parse(15, 61).unwrap().data.unwrap();
+    assert_eq!(body.total_len(), 1);
+    assert_eq!(body.segments()[0].data(), &[0]);
 }

@@ -210,36 +210,39 @@ impl<'a> PayloadSpanRef<'a> {
     }
 
     pub fn subspan(self, offset: usize, len: usize) -> Option<Self> {
-        if offset > self.len || len > self.len.saturating_sub(offset) {
+        if offset > self.len || len > self.len - offset {
             return None;
         }
-        Self::from_range(
-            self.payload,
-            PayloadRange::checked(self.payload, self.offset.checked_add(offset)?, len)?,
-        )
+        Some(Self {
+            payload: self.payload,
+            offset: self.offset + offset,
+            len,
+        })
     }
 
     pub fn byte_at(&self, index: usize) -> Option<u8> {
-        if index >= self.len {
-            return None;
-        }
-        PacketPayloadView::new(self.payload)
-            .read_array::<1>(self.offset + index)
-            .map(|bytes| bytes[0])
+        self.read_u8(index)
     }
 
     pub fn read_array<const N: usize>(&self, index: usize) -> Option<[u8; N]> {
-        if index.checked_add(N)? > self.len {
-            return None;
-        }
-        PacketPayloadView::new(self.payload).read_array(self.offset + index)
+        let mut bytes = [0; N];
+        self.subspan(index, N)?.copy_into(&mut bytes);
+        Some(bytes)
     }
 
     pub fn read_fixed_bytes<const N: usize>(&self, len: usize) -> Option<FixedPayloadBytes<N>> {
-        if len > self.len || len > N {
-            return None;
-        }
-        PacketPayloadView::new(self.payload).read_fixed_bytes(self.offset, len)
+        let mut bytes = [0; N];
+        self.subspan(0, len)?.copy_into(bytes.get_mut(..len)?);
+        Some(FixedPayloadBytes { bytes, len })
+    }
+
+    fn copy_into(&self, out: &mut [u8]) {
+        let mut copied = 0;
+        self.for_each_chunk(|chunk| {
+            out[copied..copied + chunk.len()].copy_from_slice(chunk);
+            copied += chunk.len();
+        });
+        debug_assert_eq!(copied, out.len());
     }
 
     pub fn read_u8(&self, index: usize) -> Option<u8> {
@@ -256,25 +259,21 @@ impl<'a> PayloadSpanRef<'a> {
     }
 
     pub fn for_each_chunk(&self, mut f: impl FnMut(&[u8])) {
-        let span_start = self.offset;
-        let span_end = self.offset.saturating_add(self.len);
-        let mut cursor = 0usize;
-
-        PacketPayloadView::new(self.payload).for_each_chunk(|chunk| {
-            let chunk_start = cursor;
-            let chunk_end = cursor.saturating_add(chunk.len());
-            cursor = chunk_end;
-
-            if chunk_end <= span_start || chunk_start >= span_end {
-                return;
+        let mut skip = self.offset;
+        let mut remaining = self.len;
+        for segment in self.payload.segments() {
+            if remaining == 0 {
+                break;
             }
-
-            let local_start = span_start.saturating_sub(chunk_start);
-            let local_end = chunk.len().min(span_end.saturating_sub(chunk_start));
-            if local_start < local_end {
-                f(&chunk[local_start..local_end]);
+            if skip >= segment.len() {
+                skip -= segment.len();
+                continue;
             }
-        });
+            let take = (segment.len() - skip).min(remaining);
+            f(&segment.data()[skip..skip + take]);
+            remaining -= take;
+            skip = 0;
+        }
     }
 
     pub fn eq_bytes(&self, bytes: &[u8]) -> bool {
@@ -391,10 +390,7 @@ impl<'a> PayloadSpanRef<'a> {
             end -= 1;
         }
 
-        Self::from_range(
-            self.payload,
-            PayloadRange::checked(self.payload, self.offset.checked_add(start)?, end - start)?,
-        )
+        self.subspan(start, end - start)
     }
 }
 
@@ -419,8 +415,11 @@ impl OwnedPayloadWindow {
     }
 
     pub fn span(&self) -> PayloadSpanRef<'_> {
-        PayloadSpanRef::from_range(&self.payload, self.range)
-            .expect("OwnedPayloadWindow bounds are validated at construction")
+        PayloadSpanRef {
+            payload: &self.payload,
+            offset: self.range.offset(),
+            len: self.range.total_len(),
+        }
     }
 
     pub fn into_original_payload(self) -> PacketPayload {
@@ -545,39 +544,7 @@ impl<'a> PacketPayloadView<'a> {
     }
 
     pub fn read_array<const N: usize>(&self, offset: usize) -> Option<[u8; N]> {
-        if offset.checked_add(N)? > self.total_len() {
-            return None;
-        }
-
-        let mut out = [0u8; N];
-        let mut payload_cursor = 0usize;
-        let mut copied = 0usize;
-
-        self.for_each_chunk(|chunk| {
-            if copied == N {
-                return;
-            }
-
-            let chunk_start = payload_cursor;
-            let chunk_end = payload_cursor.saturating_add(chunk.len());
-            payload_cursor = chunk_end;
-
-            if chunk_end <= offset {
-                return;
-            }
-
-            let local_start = offset.saturating_sub(chunk_start);
-            let available = chunk.len().saturating_sub(local_start);
-            let take = available.min(N.saturating_sub(copied));
-            if take == 0 {
-                return;
-            }
-
-            out[copied..copied + take].copy_from_slice(&chunk[local_start..local_start + take]);
-            copied += take;
-        });
-
-        (copied == N).then_some(out)
+        PayloadSpanRef::from_payload(self.payload).read_array(offset)
     }
 
     pub fn read_fixed_bytes<const N: usize>(
@@ -585,39 +552,9 @@ impl<'a> PacketPayloadView<'a> {
         offset: usize,
         len: usize,
     ) -> Option<FixedPayloadBytes<N>> {
-        if len > N || offset.checked_add(len)? > self.total_len() {
-            return None;
-        }
-
-        let mut bytes = [0u8; N];
-        let mut payload_cursor = 0usize;
-        let mut copied = 0usize;
-
-        self.for_each_chunk(|chunk| {
-            if copied == len {
-                return;
-            }
-
-            let chunk_start = payload_cursor;
-            let chunk_end = payload_cursor.saturating_add(chunk.len());
-            payload_cursor = chunk_end;
-
-            if chunk_end <= offset {
-                return;
-            }
-
-            let local_start = offset.saturating_sub(chunk_start);
-            let available = chunk.len().saturating_sub(local_start);
-            let take = available.min(len.saturating_sub(copied));
-            if take == 0 {
-                return;
-            }
-
-            bytes[copied..copied + take].copy_from_slice(&chunk[local_start..local_start + take]);
-            copied += take;
-        });
-
-        (copied == len).then_some(FixedPayloadBytes { bytes, len })
+        PayloadSpanRef::from_payload(self.payload)
+            .subspan(offset, len)?
+            .read_fixed_bytes(len)
     }
 
     pub fn read_u8(&self, offset: usize) -> Option<u8> {
@@ -806,6 +743,32 @@ pub fn ipv6_transport_payload(payload: &PacketPayload) -> Option<(IpProtocol, Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subpayload_rejection_returns_the_frame_with_its_padding() {
+        use crate::net::l4::test_support::packet_fixture_with_data;
+
+        let frame = packet_fixture_with_data(b"IPbodypad");
+        let start = frame.as_ptr();
+        let mut payload = PacketPayload::try_single(frame).unwrap();
+        for (offset, len, expected) in [
+            (1, 4, PacketPayloadError::OutOfBounds),
+            (usize::MAX, 1, PacketPayloadError::OutOfBounds),
+            (4, 0, PacketPayloadError::EmptyPayload),
+        ] {
+            let window = OwnedPayloadBounds::checked(&payload, 2, 4)
+                .unwrap()
+                .take_from(payload)
+                .unwrap();
+            assert_eq!(window.span().read_array::<4>(0), Some(*b"body"));
+            assert!(window.span().read_array::<2>(3).is_none());
+            let error = window.try_into_subpayload(offset, len).unwrap_err();
+            assert_eq!(error.cause(), expected);
+            payload = error.into_owner();
+            assert_eq!(payload.segments()[0].as_ptr(), start);
+            assert_eq!(payload.segments()[0].data(), b"IPbodypad");
+        }
+    }
 
     #[test]
     fn payload_range_checked_end_rejects_overflow() {

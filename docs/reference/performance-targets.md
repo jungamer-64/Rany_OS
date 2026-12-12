@@ -30,7 +30,7 @@ Accepted ADR を優先してください。
 
 - 実装:
   [../../kernel/src/test/benchmark.rs](../../kernel/src/test/benchmark.rs)
-- TSC ベースの micro benchmark、throughput benchmark、summary 出力を持つ。network datapath は `rx_to_udp_endpoint` と `tcp_payload_to_driver_completion` を別々に測定し、packet backing identity、pool 容量差分、packet-pool lease 回数、kernel heap 割当回数の差分、処理 byte 数、cycle throughput を同じ record に含める。
+- TSC ベースの micro benchmark、throughput benchmark、summary 出力を持つ。network datapath は `rx_to_udp_endpoint`、`rx_to_tcp_endpoint`、`tcp_payload_to_driver_completion` を別々に測定し、packet backing identity、pool 容量差分、packet-pool lease 回数、kernel heap 割当回数の差分、処理 byte 数、cycle throughput を同じ record に含める。
 - heap 差分は allocator 境界の成功回数であり、warmup 後の測定区間に他 CPU / task が行った割当も含む。pool 容量差分がゼロでも heap 無割当の証明にはならない。
 
 ### 2. Runtime / full-boot validation

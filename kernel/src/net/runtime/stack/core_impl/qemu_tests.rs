@@ -687,6 +687,132 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
         assert!(socket.try_recv_udp_payload().is_err());
     }
     assert_eq!(rx_errors(&stack), errors_before + 2);
+
+    set_default_policy_in(runtime, FirewallDirection::Ingress, FirewallAction::Allow)
+        .expect("admit IPv6 TCP");
+    reassembled_tcp_preserves_data_across_options(&mut stack, if_id, src, dst);
+}
+
+fn reassembled_tcp_preserves_data_across_options(
+    stack: &mut NetworkStack,
+    if_id: NetIfId,
+    src: Ipv6Address,
+    dst: Ipv6Address,
+) {
+    use crate::net::l3::ipv6::ipv6_pseudo_header_checksum;
+    use crate::net::l4::socket::{Socket, TcpSocketState};
+    use crate::net::l4::tcp::TcpConnection;
+    use crate::net::l4::tcp::segment::TcpSegmentBuilder;
+    use crate::net::l4::tcp::tcb::TcpControlBlock;
+    use crate::net::l4::tcp::tcp_rx::{TcpAddresses, process_tcp_window_on};
+    use crate::net::l4::types::EndpointAddr;
+    use crate::net::payload::{GeneratedPacketWriter, OwnedPayloadWindow};
+    use crate::net::runtime::command::{IngressCommand, RuntimeCommand};
+    use crate::net::runtime::transport::tcp_table_in;
+    use crate::net::types::InterfaceScope;
+    use core::task::{Context, Poll, Waker};
+    use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
+
+    let runtime = stack.runtime;
+    let local = EndpointAddr::new_v6(dst.octets(), 30_003);
+    let remote = EndpointAddr::new_v6(src.octets(), 30_002);
+    let socket = Socket::new_registered_tcp_in(runtime, TcpSocketState::Connecting);
+    socket
+        .with_inner_mut(|inner| {
+            inner.local_addr = Some(local);
+            inner.remote_addr = Some(remote);
+            inner.scope = InterfaceScope::Pinned(if_id);
+        })
+        .unwrap();
+    let table = tcp_table_in(runtime);
+    table
+        .insert(TcpControlBlock::start_connect(
+            socket.socket_id(),
+            local,
+            remote,
+            1000,
+            true,
+            if_id,
+        ))
+        .unwrap();
+    assert!(table.mark_syn_sent(if_id, local, remote));
+    let syn_ack = TcpSegmentBuilder::new(remote.port(), local.port())
+        .seq(5000)
+        .ack(1001)
+        .syn()
+        .ack_flag()
+        .window(65535)
+        .build_checked_packet(remote, local)
+        .unwrap();
+    process_tcp_window_on(
+        runtime,
+        if_id,
+        TcpAddresses::V6 {
+            source: src,
+            destination: dst,
+        },
+        OwnedPayloadWindow::whole(syn_ack),
+    );
+    let connection = TcpConnection::from_socket(socket);
+
+    let mut packet = [0u8; 85];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&45u16.to_be_bytes());
+    packet[6] = 60;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(src.as_bytes());
+    packet[24..40].copy_from_slice(dst.as_bytes());
+    packet[40] = 6;
+    let tcp = &mut packet[48..];
+    tcp[..2].copy_from_slice(&remote.port().to_be_bytes());
+    tcp[2..4].copy_from_slice(&local.port().to_be_bytes());
+    tcp[4..8].copy_from_slice(&5001u32.to_be_bytes());
+    tcp[8..12].copy_from_slice(&1001u32.to_be_bytes());
+    tcp[12..16].copy_from_slice(&[0x80, 0x18, 0xff, 0xff]);
+    tcp[20..32].copy_from_slice(&[1, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 0]);
+    tcp[32..].copy_from_slice(b"abcde");
+    let pseudo = ipv6_pseudo_header_checksum(&src, &dst, IpProtocol::Tcp, 37);
+    let checksum = crate::net::l3::ipv4::data_checksum(tcp, pseudo);
+    tcp[16..18].copy_from_slice(&checksum.to_be_bytes());
+
+    let handler = crate::net::runtime::command_handler::RuntimeCommandHandler::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut corrupt = packet;
+    corrupt[84] ^= 1;
+    for bytes in [&corrupt, &packet] {
+        // Split Destination Options, the fixed TCP header, TSopt and the body.
+        let piece = |range: core::ops::Range<usize>| {
+            let mut writer =
+                GeneratedPacketWriter::new(range.len(), DEFAULT_PACKET_HEADROOM).unwrap();
+            writer.write_generated_bytes(&bytes[range]).unwrap();
+            writer.finish().unwrap()
+        };
+        let payload = [41..53, 53..71, 71..82, 82..85]
+            .into_iter()
+            .fold(piece(0..41), |payload, range| {
+                payload.try_append(piece(range)).unwrap()
+            });
+        let first = payload.segments()[3].as_ptr().wrapping_add(9);
+        let second = payload.segments()[4].as_ptr();
+        let _ = handler.dispatch(
+            runtime,
+            RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 { if_id, payload }),
+            Some(stack),
+        );
+        let received = connection.poll_recv_payload(&mut cx);
+        if bytes == &corrupt {
+            assert!(received.is_pending());
+            continue;
+        }
+        let Poll::Ready(Ok(Some(body))) = received else {
+            panic!("valid TCP data must follow checksum rejection at the same sequence");
+        };
+        assert_eq!(body.segments().len(), 2);
+        assert_eq!(body.segments()[0].as_ptr(), first);
+        assert_eq!(body.segments()[1].as_ptr(), second);
+        assert_eq!(body.segments()[0].data(), b"ab");
+        assert_eq!(body.segments()[1].data(), b"cde");
+    }
 }
 
 fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {

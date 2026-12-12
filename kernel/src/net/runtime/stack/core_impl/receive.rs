@@ -10,6 +10,7 @@
 use super::*;
 use crate::net::l3::delivery::IpDelivery;
 use crate::net::l3::ipv6::Ipv6IngressPacket;
+use crate::net::l4::tcp::tcp_rx::{TcpAddresses, process_tcp_window_on};
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::transport::tcp_table_in;
 
@@ -155,17 +156,15 @@ impl NetworkStack {
             IpProtocol::Udp => {
                 self.process_udp_payload(if_id, transport, source, destination, hop_limit, now);
             }
-            IpProtocol::Tcp => {
-                if let Ok(payload) = transport.into_payload() {
-                    crate::net::l4::tcp::tcp_rx::process_tcp_segment_payload_on(
-                        self.runtime,
-                        if_id,
-                        source.octets(),
-                        destination.octets(),
-                        payload,
-                    );
-                }
-            }
+            IpProtocol::Tcp => process_tcp_window_on(
+                self.runtime,
+                if_id,
+                TcpAddresses::V4 {
+                    source,
+                    destination,
+                },
+                transport,
+            ),
             IpProtocol::Icmp => {
                 if let Ok(payload) = transport.into_payload() {
                     self.process_icmp_payload(
@@ -206,16 +205,16 @@ impl NetworkStack {
             IpProtocol::Udp => {
                 self.process_udp_payload_v6(if_id, transport, source, destination, hop_limit);
             }
-            IpProtocol::Tcp => match transport.into_payload() {
-                Ok(payload) => crate::net::l4::tcp::tcp_rx::process_tcp_segment_v6_payload_on(
-                    self.runtime,
-                    if_id,
+            IpProtocol::Tcp if transport.span().is_empty() => self.record_rx_error_on(if_id),
+            IpProtocol::Tcp => process_tcp_window_on(
+                self.runtime,
+                if_id,
+                TcpAddresses::V6 {
                     source,
                     destination,
-                    payload,
-                ),
-                Err(_) => self.record_rx_error_on(if_id),
-            },
+                },
+                transport,
+            ),
             IpProtocol::Icmpv6 => match transport.into_payload() {
                 Ok(payload) => self.process_icmpv6_data(
                     self.runtime,

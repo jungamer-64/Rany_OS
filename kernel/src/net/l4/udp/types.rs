@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::net::l4::socket::find_udp_by_port_in;
+use crate::net::l4::transport_checksum;
 use crate::net::payload::{PayloadSpanRef, alloc_packet_with_headroom_in};
 use crate::net::runtime::NetRuntimeHandle;
 
@@ -55,7 +56,7 @@ pub(crate) fn build_datagram(
         .map_err(|_| NetworkError::BufferTooSmall)?
         .try_append(data)
         .map_err(|_| NetworkError::ResourceExhausted)?;
-    let checksum = datagram_checksum(
+    let checksum = transport_checksum(
         PayloadSpanRef::from_payload(&datagram),
         pseudo_header_checksum,
     );
@@ -83,7 +84,7 @@ impl UdpProcessor {
             |port| EndpointAddr::new(src_ip.octets(), port),
             |segment, length, checksum| {
                 checksum == 0
-                    || datagram_checksum(
+                    || transport_checksum(
                         segment,
                         pseudo_header_checksum(src_ip, dst_ip, IpProtocol::Udp, length),
                     ) == 0
@@ -107,7 +108,7 @@ impl UdpProcessor {
             |port| EndpointAddr::new_v6(src_ip.octets(), port),
             |segment, length, checksum| {
                 checksum != 0
-                    && datagram_checksum(
+                    && transport_checksum(
                         segment,
                         ipv6_pseudo_header_checksum(
                             &src_ip,

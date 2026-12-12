@@ -2,13 +2,14 @@
 // kernel/src/net/tests/qemu/tcp_close_tests.rs - TCP connection release
 // ============================================================================
 
+use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l4::socket::{Socket, TcpSocketState, lookup_socket_in};
 use crate::net::l4::tcp::TcpConnection;
 use crate::net::l4::tcp::segment::TcpSegmentBuilder;
 use crate::net::l4::tcp::tcb::{TcpConnectionState, TcpControlBlock, tcp_flags};
-use crate::net::l4::tcp::tcp_rx::process_tcp_segment_payload_on;
+use crate::net::l4::tcp::tcp_rx::{TcpAddresses, process_tcp_window_on};
 use crate::net::l4::types::EndpointAddr;
-use crate::net::payload::{GeneratedPacketWriter, PacketPayloadView};
+use crate::net::payload::{GeneratedPacketWriter, OwnedPayloadWindow, PacketPayloadView};
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::{
     RawIpv4Transport, RawSendCommand, RuntimeCommand, TransportCommand,
@@ -25,6 +26,10 @@ use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};
 const IF_ID: NetIfId = NetIfId(65_030);
 const LOCAL_IP: [u8; 4] = [127, 0, 0, 1];
 const REMOTE_IP: [u8; 4] = [127, 0, 0, 2];
+const PEER_ADDRESSES: TcpAddresses = TcpAddresses::V4 {
+    source: Ipv4Address::new(REMOTE_IP),
+    destination: Ipv4Address::new(LOCAL_IP),
+};
 const LOCAL_ISN: u32 = 1000;
 const PEER_ISN: u32 = 5000;
 
@@ -111,7 +116,12 @@ impl Fixture {
             .window(65535)
             .build_checked_packet(remote, local)
             .expect("SYN-ACK");
-        process_tcp_segment_payload_on(runtime, IF_ID, REMOTE_IP, LOCAL_IP, syn_ack);
+        process_tcp_window_on(
+            runtime,
+            IF_ID,
+            PEER_ADDRESSES,
+            OwnedPayloadWindow::whole(syn_ack),
+        );
         assert_eq!(fixture.tcb_state(), Some(TcpConnectionState::Established));
         assert_eq!(fixture.take_segments().len(), 1);
         fixture
@@ -147,7 +157,12 @@ impl Fixture {
         let segment = builder
             .build_checked_packet(self.remote, self.local)
             .expect("peer TCP segment");
-        process_tcp_segment_payload_on(self.runtime, IF_ID, REMOTE_IP, LOCAL_IP, segment);
+        process_tcp_window_on(
+            self.runtime,
+            IF_ID,
+            PEER_ADDRESSES,
+            OwnedPayloadWindow::whole(segment),
+        );
     }
 
     fn tcb_state(&self) -> Option<TcpConnectionState> {
@@ -162,7 +177,12 @@ impl Fixture {
             .window(window)
             .build_checked_packet(self.remote, self.local)
             .expect("peer window ACK");
-        process_tcp_segment_payload_on(self.runtime, IF_ID, REMOTE_IP, LOCAL_IP, segment);
+        process_tcp_window_on(
+            self.runtime,
+            IF_ID,
+            PEER_ADDRESSES,
+            OwnedPayloadWindow::whole(segment),
+        );
     }
 
     fn drive_data_ready(&self) {
@@ -189,10 +209,43 @@ fn data_payload(data: &[u8]) -> PacketPayload {
     writer.finish().expect("exact data payload")
 }
 
+fn overlapping_data_precedes_queued_fin() {
+    use core::task::{Context, Poll, Waker};
+    let fixture = Fixture::established(58_105);
+    let first = data_payload(b"abc");
+    let later = data_payload(b"fghij");
+    let gap = data_payload(b"cdefg");
+    let expected = [
+        (first.segments()[0].as_ptr(), &b"abc"[..]),
+        (gap.segments()[0].as_ptr().wrapping_add(1), &b"defg"[..]),
+        (later.segments()[0].as_ptr().wrapping_add(2), &b"hij"[..]),
+    ];
+    fixture.peer_segment(PEER_ISN + 1, LOCAL_ISN + 1, false, Some(first));
+    fixture.peer_segment(PEER_ISN + 6, LOCAL_ISN + 1, true, Some(later));
+    assert_eq!(fixture.tcb_state(), Some(TcpConnectionState::Established));
+    fixture.peer_segment(PEER_ISN + 3, LOCAL_ISN + 1, false, Some(gap));
+    let connection = TcpConnection::from_socket(fixture.socket);
+    let mut cx = Context::from_waker(Waker::noop());
+    for (start, bytes) in expected {
+        let Poll::Ready(Ok(Some(payload))) = connection.poll_recv_payload(&mut cx) else {
+            panic!("all non-overlapping bytes must be readable before EOF");
+        };
+        assert_eq!(payload.total_len(), bytes.len());
+        assert_eq!(payload.segments()[0].as_ptr(), start);
+        assert_eq!(payload.segments()[0].data(), bytes);
+    }
+    assert!(matches!(
+        connection.poll_recv_payload(&mut cx),
+        Poll::Ready(Ok(None))
+    ));
+    assert_eq!(fixture.tcb_state(), Some(TcpConnectionState::CloseWait));
+}
+
 /// Passive close: releasing the handle through `close` in CLOSE-WAIT leaves
 /// the socket to the runtime, which sends the queued data and then the FIN.
 /// The peer's ACK of the FIN ends the TCB and unregisters the socket.
 pub fn tcp_close_hands_connection_to_runtime_until_fin_ack_smoke() -> bool {
+    overlapping_data_precedes_queued_fin();
     let fixture = Fixture::established(58_100);
     fixture.peer_segment(
         PEER_ISN + 1,
