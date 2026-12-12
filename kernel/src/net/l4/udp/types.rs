@@ -33,7 +33,7 @@ pub(crate) fn build_datagram(
     runtime: NetRuntimeHandle,
     ports: UdpPorts,
     length: u16,
-    data: PacketPayload,
+    data: UdpPayload,
     pseudo_header_checksum: u32,
 ) -> Result<PacketPayload, NetworkError> {
     let mut packet = alloc_packet_with_headroom_in(
@@ -52,10 +52,13 @@ pub(crate) fn build_datagram(
     header.set_length(length);
     header.set_checksum(0);
 
-    let mut datagram = PacketPayload::try_single(packet)
-        .map_err(|_| NetworkError::BufferTooSmall)?
-        .try_append(data)
-        .map_err(|_| NetworkError::ResourceExhausted)?;
+    let header = PacketPayload::try_single(packet).map_err(|_| NetworkError::BufferTooSmall)?;
+    let mut datagram = match data {
+        UdpPayload::Empty => header,
+        UdpPayload::Data(data) => header
+            .try_append(data)
+            .map_err(|_| NetworkError::ResourceExhausted)?,
+    };
     let checksum = transport_checksum(
         PayloadSpanRef::from_payload(&datagram),
         pseudo_header_checksum,
@@ -154,12 +157,20 @@ impl UdpProcessor {
         };
 
         let data_len = usize::from(length) - UdpHeader::SIZE;
+        let source = source_endpoint(u16::from_be_bytes([header[0], header[1]]));
+        if data_len == 0 {
+            return endpoint
+                .deliver_udp_payload(if_id, source, ttl, UdpPayload::Empty)
+                .map_err(|_| (UdpResult::Invalid, packet.into_original_payload()));
+        }
         let data = packet
             .try_into_subpayload(UdpHeader::SIZE, data_len)
             .map_err(|error| (UdpResult::Invalid, error.into_owner()))?;
-        let source_port = u16::from_be_bytes([header[0], header[1]]);
         endpoint
-            .deliver_udp_payload(if_id, source_endpoint(source_port), ttl, data)
-            .map_err(|(_, payload)| (UdpResult::Invalid, payload))
+            .deliver_udp_payload(if_id, source, ttl, UdpPayload::Data(data))
+            .map_err(|(_, payload)| match payload {
+                UdpPayload::Data(owner) => (UdpResult::Invalid, owner),
+                UdpPayload::Empty => unreachable!("rejection returns the original data owner"),
+            })
     }
 }

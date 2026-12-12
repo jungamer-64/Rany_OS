@@ -3,6 +3,8 @@
 // ============================================================================
 //! Socket value handle backed by registry-owned socket state.
 
+use super::state::UdpWaiterId;
+use crate::net::l4::udp::UdpPayload;
 use core::task::{Poll, Waker};
 
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId, SocketResult};
@@ -254,8 +256,8 @@ impl Socket {
         if_id: NetIfId,
         addr: EndpointAddr,
         ttl: u8,
-        payload: PacketPayload,
-    ) -> Result<(), (EndpointError, PacketPayload)> {
+        payload: UdpPayload,
+    ) -> Result<(), (EndpointError, UdpPayload)> {
         let mut owner = Some(payload);
         let result = self
             .with_inner_mut(|inner| {
@@ -268,15 +270,20 @@ impl Socket {
                 let payload = owner
                     .as_ref()
                     .expect("UDP delivery retains its owner before admission");
+                // Empty datagrams have no backing to charge, but consume a queue entry.
+                if udp.pending_packets.len() >= super::RX_SOCKET_RETENTION_LIMIT {
+                    return Err(EndpointError::BufferFull);
+                }
                 udp.pending_packets
                     .try_reserve(1)
                     .map_err(|_| EndpointError::ResourceExhausted)?;
-                if !self
-                    .runtime
-                    .context()
-                    .sockets
-                    .retention()
-                    .try_charge(payload)
+                if let UdpPayload::Data(payload) = payload
+                    && !self
+                        .runtime
+                        .context()
+                        .sockets
+                        .retention()
+                        .try_charge(payload)
                 {
                     return Err(EndpointError::BufferFull);
                 }
@@ -286,11 +293,10 @@ impl Socket {
                     ttl,
                     payload: owner.take().expect("accepted UDP payload owner is present"),
                 });
-                inner.recv_waker.wake();
-                Ok(())
+                Ok(core::mem::take(&mut udp.waiters))
             })
             .unwrap_or(Err(EndpointError::NotFound));
-        result.map_err(|error| {
+        result.map(|waiters| waiters.wake()).map_err(|error| {
             (
                 error,
                 owner.expect("rejected UDP delivery preserves the payload owner"),
@@ -346,7 +352,7 @@ impl Socket {
 
     fn dequeue_udp_payload(
         inner: &mut SocketState,
-    ) -> SocketResult<(NetIfId, EndpointAddr, u8, PacketPayload)> {
+    ) -> SocketResult<(NetIfId, EndpointAddr, u8, UdpPayload)> {
         if !inner.is_udp_bound() {
             return Err(EndpointError::NotConnected);
         }
@@ -362,9 +368,46 @@ impl Socket {
         ))
     }
 
-    pub fn try_recv_udp_payload(&self) -> SocketResult<(NetIfId, EndpointAddr, u8, PacketPayload)> {
+    pub fn try_recv_udp_payload(&self) -> SocketResult<(NetIfId, EndpointAddr, u8, UdpPayload)> {
         self.with_inner_mut(Self::dequeue_udp_payload)
             .unwrap_or(Err(EndpointError::NotFound))
+    }
+
+    pub(in crate::net::l4) fn cancel_udp_receive(&self, id: UdpWaiterId) {
+        let _ = self.with_inner_mut(|inner| {
+            if let Some(udp) = inner.udp_mut() {
+                udp.waiters.cancel(id);
+            }
+        });
+    }
+
+    pub(in crate::net::l4) fn poll_recv_udp_payload(
+        &self,
+        waiter: &mut Option<UdpWaiterId>,
+        waker: &Waker,
+    ) -> Poll<SocketResult<(NetIfId, EndpointAddr, u8, UdpPayload)>> {
+        self.with_inner_mut(|inner| {
+            let Some(udp) = inner.udp_mut() else {
+                return Poll::Ready(Err(EndpointError::NotConnected));
+            };
+            if let Some(id) = waiter.take() {
+                udp.waiters.cancel(id);
+            }
+            match Self::dequeue_udp_payload(inner) {
+                Err(EndpointError::Timeout) => {
+                    // The socket lock covers both the empty check and registration.
+                    *waiter = Some(
+                        inner
+                            .udp_mut()
+                            .ok_or(EndpointError::NotConnected)?
+                            .register(waker)?,
+                    );
+                    Poll::Pending
+                }
+                result => Poll::Ready(result),
+            }
+        })
+        .unwrap_or(Poll::Ready(Err(EndpointError::NotFound)))
     }
 
     pub(crate) fn close_immediate(&self) -> SocketResult<()> {

@@ -366,6 +366,7 @@ impl<T> CommandReplyTicket<T> {
 }
 
 pub(crate) enum CommandReplyValue {
+    UdpSend(Result<usize, crate::net::types::NetworkError>),
     TcpConnection(Result<crate::net::l4::tcp::TcpConnection, crate::net::l4::tcp::TcpError>),
     TcpAcceptor(Result<crate::net::l4::tcp::TcpAcceptor, crate::net::l4::tcp::TcpError>),
     Bool(bool),
@@ -398,6 +399,7 @@ impl CommandReplyValue {
         match self {
             Self::TcpConnection(_) => "TcpConnection",
             Self::TcpAcceptor(_) => "TcpAcceptor",
+            Self::UdpSend(_) => "UdpSend",
             Self::Bool(_) => "Bool",
             Self::IcmpEcho(_) => "IcmpEcho",
             Self::OptionBool(_) => "OptionBool",
@@ -459,6 +461,7 @@ command_reply_payload!(
     Result<crate::net::l4::tcp::TcpAcceptor, crate::net::l4::tcp::TcpError>,
     TcpAcceptor
 );
+command_reply_payload!(Result<usize, crate::net::types::NetworkError>, UdpSend);
 command_reply_payload!(bool, Bool);
 command_reply_payload!(Result<u64, ()>, IcmpEcho);
 command_reply_payload!(Option<bool>, OptionBool);

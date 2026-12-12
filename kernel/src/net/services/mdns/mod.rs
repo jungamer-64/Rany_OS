@@ -206,11 +206,16 @@ impl MdnsService {
                     continue;
                 };
                 let dst = UdpAddr::new(MDNS_MULTICAST_GROUP, MDNS_PORT);
-                let _ = socket.send(payload, dst).await;
+                let _ = socket
+                    .send(crate::net::l4::udp::UdpPayload::Data(payload), dst)
+                    .await;
             }
             // パケット受信を待機
             match crate::task::with_timeout(socket.recv(), 100).await {
                 crate::task::TimeoutResult::Completed(Some((_if_id, src, ttl, packet))) => {
+                    let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
+                        continue;
+                    };
                     let now = crate::task::current_tick() / 1000;
 
                     // SECURITY: RFC 6762 Section 11 に従い、IP TTL / Hop Limit が
@@ -235,7 +240,9 @@ impl MdnsService {
                     match result {
                         MdnsResult::SendResponse { payload } => {
                             let dst = UdpAddr::new(MDNS_MULTICAST_GROUP, MDNS_PORT);
-                            let _ = socket.send(payload, dst).await;
+                            let _ = socket
+                                .send(crate::net::l4::udp::UdpPayload::Data(payload), dst)
+                                .await;
                         }
                         _ => {}
                     }

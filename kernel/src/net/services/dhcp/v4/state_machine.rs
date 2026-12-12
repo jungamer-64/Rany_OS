@@ -363,7 +363,7 @@ impl DhcpClient {
                     Some(lease.ip_address),
                     lease.server_ip,
                     UdpPorts::new(DHCP_CLIENT_PORT, DHCP_SERVER_PORT),
-                    payload,
+                    crate::net::l4::udp::UdpPayload::Data(payload),
                     64,
                 )
                 .is_ok()

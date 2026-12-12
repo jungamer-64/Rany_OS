@@ -13,7 +13,6 @@ use crate::net::runtime::command::{
     ControlCommand, IngressCommand, RuntimeCommand, TransportCommand,
 };
 use crate::net::runtime::stack::NetworkStack;
-use kernel_api::resource::net::PacketPayload;
 
 mod common;
 mod control;
@@ -69,9 +68,16 @@ impl RuntimeCommandHandler {
                 socket_id,
                 payload,
                 remote,
-            }) => with_stack(stack, |stack| {
-                self.handle_send_to_with_stack(runtime, socket_id, remote, payload, stack)
-            }),
+                reply,
+            }) => {
+                let result = match stack {
+                    Some(stack) => {
+                        self.handle_send_to_with_stack(runtime, socket_id, remote, payload, stack)
+                    }
+                    None => Err(crate::net::types::NetworkError::ResourceExhausted),
+                };
+                common::finish_command(reply, result)
+            }
             RuntimeCommand::Transport(TransportCommand::RawSend(command)) => {
                 self.handle_raw_send_command(runtime, stack, command)
             }

@@ -194,7 +194,10 @@ pub async fn sync_time_in(
         .ok_or(EndpointError::Internal)?;
 
     socket
-        .send(writer.finish().ok_or(EndpointError::Internal)?, remote)
+        .send(
+            crate::net::l4::udp::UdpPayload::Data(writer.finish().ok_or(EndpointError::Internal)?),
+            remote,
+        )
         .await
         .map_err(|_| EndpointError::Internal)?;
 
@@ -203,6 +206,9 @@ pub async fn sync_time_in(
 
     match with_timeout(socket.recv(), NTP_TIMEOUT_MS).await {
         TimeoutResult::Completed(Some((_if_id, src, _ttl, packet))) => {
+            let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
+                return Err(EndpointError::Internal);
+            };
             if src.ip_v4() != Some(server) || src.port() != NTP_PORT {
                 return Err(EndpointError::Internal);
             }

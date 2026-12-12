@@ -379,6 +379,56 @@ fn complete_probe(
     Ok(())
 }
 
+fn send_header_only_datagram(
+    stack: &mut NetworkStack,
+    if_id: NetIfId,
+    remote: crate::net::l4::EndpointAddr,
+) {
+    use crate::net::l4::udp::{UdpEndpoint, UdpPayload};
+    use crate::net::runtime::command::{RuntimeCommand, TransportCommand, new_command_channel_in};
+    use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    let runtime = stack.runtime;
+    let endpoint = UdpEndpoint::bind_in(
+        runtime,
+        crate::net::types::InterfaceScope::Pinned(if_id),
+        42555,
+        None,
+    )
+    .unwrap();
+    endpoint.set_ttl(255);
+    let socket = crate::net::l4::socket::find_udp_by_port_in(runtime, 42555, if_id).unwrap();
+    socket
+        .deliver_udp_payload(if_id, remote, 63, UdpPayload::Empty)
+        .unwrap();
+    assert!(matches!(
+        endpoint.try_recv(),
+        Some((_, _, 63, UdpPayload::Empty))
+    ));
+    let (reply, mut response) = new_command_channel_in(runtime);
+    let command = RuntimeCommand::Transport(TransportCommand::UdpSendTo {
+        socket_id: socket.socket_id(),
+        remote,
+        payload: UdpPayload::Empty,
+        reply,
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        core::pin::Pin::new(&mut response)
+            .poll(&mut cx)
+            .is_pending()
+    );
+    assert!(matches!(
+        RuntimeCommandHandler::new().dispatch(runtime, command, Some(stack)),
+        EventHandleResult::Success
+    ));
+    assert_eq!(
+        core::pin::Pin::new(&mut response).poll(&mut cx),
+        Poll::Ready(Ok(0))
+    );
+}
+
 fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
     use crate::net::l3::ipv6::Ipv6Config;
     use crate::net::l3::ipv6::address_state::AddressLifetimes;
@@ -429,7 +479,12 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
                 assert_eq!(&packet[..6], &ROUTER_MAC);
                 assert_eq!(&packet[22..38], SOURCE.as_bytes());
                 assert_eq!(&packet[38..54], DESTINATION.as_bytes());
-                DATAGRAMS.fetch_add(1, Ordering::Relaxed);
+                let ordinal = DATAGRAMS.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(packet[21], if ordinal == 0 { 64 } else { 255 });
+                assert_eq!(
+                    u16::from_be_bytes([packet[18], packet[19]]),
+                    if ordinal == 0 { 12 } else { 8 }
+                );
             }
             protocol => panic!("unexpected IPv6 protocol {protocol}"),
         }
@@ -498,7 +553,7 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
             Ipv6Address::UNSPECIFIED,
             DESTINATION,
             UdpPorts::new(5000, 5001),
-            writer.finish().unwrap(),
+            crate::net::l4::udp::UdpPayload::Data(writer.finish().unwrap()),
             64,
         ),
         Ok(IpSendOutcome::WaitingForNeighbor),
@@ -527,6 +582,12 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
     stack.drain_ndp_pending_on(if_id, &ROUTER);
     stack.drain_ndp_pending_on(if_id, &ROUTER);
     assert_eq!(DATAGRAMS.load(Ordering::Relaxed), 1);
+    send_header_only_datagram(
+        &mut stack,
+        if_id,
+        crate::net::l4::EndpointAddr::new_v6(DESTINATION.octets(), 5001),
+    );
+    assert_eq!(DATAGRAMS.load(Ordering::Relaxed), 2);
     let link_local = Ipv6Address::from_eui64(config.mac.as_bytes());
     assert_eq!(
         manager::assigned_ipv6_link_local_in(runtime, if_id),
@@ -654,6 +715,9 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
         Some(&mut stack),
     );
     let (received_if, _, _, payload) = socket.try_recv_udp_payload().expect("allowed UDP delivery");
+    let crate::net::l4::udp::UdpPayload::Data(payload) = payload else {
+        panic!("expected UDP data")
+    };
     assert_eq!(received_if, if_id);
     assert_eq!(payload.total_len(), 4);
     assert_eq!(payload.segments()[0].as_ptr(), data_start);
@@ -894,6 +958,9 @@ fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
     datagram[8..].copy_from_slice(b"fragment");
     let backing = ingress(0, false, &datagram, 8);
     let (received_if, _, _, payload) = endpoint.try_recv_udp_payload().expect("unfragmented UDP");
+    let crate::net::l4::udp::UdpPayload::Data(payload) = payload else {
+        panic!("expected UDP data")
+    };
     assert_eq!(received_if, if_id);
     assert_eq!(payload.total_len(), 8, "Ethernet padding stays outside UDP");
     assert_eq!(
@@ -920,6 +987,9 @@ fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
     assert!(endpoint.try_recv_udp_payload().is_err());
     let backing = ingress(1, false, &datagram[8..], 0);
     let (received_if, _, _, payload) = endpoint.try_recv_udp_payload().expect("reassembled UDP");
+    let crate::net::l4::udp::UdpPayload::Data(payload) = payload else {
+        panic!("expected UDP data")
+    };
     assert_eq!(received_if, if_id);
     assert_eq!(
         payload
@@ -1000,7 +1070,11 @@ fn ipv4_queue_resolves_the_gateway_and_preserves_the_datagram() {
         if bytes[12..14] == [0x08, 0x00] {
             assert_eq!(&bytes[..6], &GATEWAY_MAC);
             assert_eq!(&bytes[30..34], DESTINATION.as_bytes());
-            DELIVERED.fetch_add(1, Ordering::Relaxed);
+            let ordinal = DELIVERED.fetch_add(1, Ordering::Relaxed);
+            if ordinal == ARP_PENDING_QUEUE_SIZE {
+                assert_eq!(bytes[22], 255);
+                assert_eq!(u16::from_be_bytes([bytes[16], bytes[17]]), 28);
+            }
         }
         Ok(())
     }
@@ -1032,7 +1106,7 @@ fn ipv4_queue_resolves_the_gateway_and_preserves_the_datagram() {
                 None,
                 DESTINATION,
                 UdpPorts::new(5000, 5001),
-                payload(),
+                crate::net::l4::udp::UdpPayload::Data(payload()),
                 64
             ),
             Ok(IpSendOutcome::WaitingForNeighbor),
@@ -1044,7 +1118,7 @@ fn ipv4_queue_resolves_the_gateway_and_preserves_the_datagram() {
             None,
             DESTINATION,
             UdpPorts::new(5000, 5001),
-            payload(),
+            crate::net::l4::udp::UdpPayload::Data(payload()),
             64
         ),
         Err(NetworkError::ResourceExhausted),
@@ -1053,6 +1127,15 @@ fn ipv4_queue_resolves_the_gateway_and_preserves_the_datagram() {
     stack.arp_cache_insert_on(if_id, GATEWAY, MacAddress::new(GATEWAY_MAC), now);
     stack.drain_arp_pending_on(if_id, &GATEWAY);
     assert_eq!(DELIVERED.load(Ordering::Relaxed), ARP_PENDING_QUEUE_SIZE);
+    send_header_only_datagram(
+        &mut stack,
+        if_id,
+        crate::net::l4::EndpointAddr::new(DESTINATION.octets(), 5001),
+    );
+    assert_eq!(
+        DELIVERED.load(Ordering::Relaxed),
+        ARP_PENDING_QUEUE_SIZE + 1
+    );
 }
 
 fn fragment_rejection_preserves_port_admission_progress() {

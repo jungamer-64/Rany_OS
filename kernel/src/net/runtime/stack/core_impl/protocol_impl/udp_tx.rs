@@ -49,7 +49,7 @@ impl NetworkStack {
         source: Option<Ipv4Address>,
         destination: Ipv4Address,
         ports: UdpPorts,
-        data: PacketPayload,
+        data: crate::net::l4::udp::UdpPayload,
         ttl: u8,
     ) -> Result<IpSendOutcome, NetworkError> {
         let (config, source) = self

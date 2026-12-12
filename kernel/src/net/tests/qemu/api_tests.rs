@@ -125,6 +125,18 @@ pub async fn api_queries_complete_through_service_consumers_smoke() -> bool {
             .await
             .starts_with("Firewall: ENABLED\n")
     );
+    {
+        use crate::net::l4::udp::{UdpAddr, UdpEndpoint, UdpPayload};
+        let endpoint =
+            UdpEndpoint::bind_in(runtime, crate::net::types::InterfaceScope::Any, 42123, None)
+                .unwrap();
+        let peer = UdpAddr::new(Ipv4Address::LOOPBACK, 42124);
+        // The command queue is live, but the consumer has no stack yet.
+        assert_eq!(
+            complete(endpoint.send(UdpPayload::Empty, peer)).await,
+            Err(crate::net::types::NetworkError::ResourceExhausted)
+        );
+    }
     crate::net::runtime::stack::init_in(runtime).expect("runtime stack admission");
     complete(firewall::firewall_disable_in(runtime))
         .await

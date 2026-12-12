@@ -28,7 +28,11 @@ impl DnsClient {
                 Ok(payload) => payload,
                 Err(error) => return Err((name, error)),
             };
-            if socket.send(payload, dest).await.is_err() {
+            if socket
+                .send(crate::net::l4::udp::UdpPayload::Data(payload), dest)
+                .await
+                .is_err()
+            {
                 return Err((name, "UDP send failed"));
             }
 
@@ -38,6 +42,9 @@ impl DnsClient {
                 loop {
                     let Some((if_id, src, _ttl, packet)) = socket.recv().await else {
                         return None;
+                    };
+                    let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
+                        continue;
                     };
                     if Self::source_matches_server(src, server)
                         && src.port() == DNS_PORT

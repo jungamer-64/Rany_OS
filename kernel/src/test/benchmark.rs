@@ -907,6 +907,9 @@ async fn measure_interrupt_rx(
             crate::task::TimeoutResult::TimedOut => return Err("benchmark RX wake timed out"),
         };
     let (received_if_id, _, _, packet) = received.ok_or("benchmark UDP receiver closed")?;
+    let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
+        return Err("expected UDP benchmark bytes");
+    };
     let payload_offset = (ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN) as u64;
     if received_if_id != if_id
         || packet.segments().len() != 1
@@ -1245,7 +1248,7 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
                 let rx_burst = || measure_rx_burst(
                     &state, core::iter::repeat_n(frame.as_slice(), burst),
                     ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN, drain,
-                    || endpoint.try_recv().map(|(_, _, _, packet)| packet),
+                    || endpoint.try_recv().and_then(|(_, _, _, packet)| match packet {crate::net::l4::udp::UdpPayload::Data(data)=>Some(data),crate::net::l4::udp::UdpPayload::Empty=>None}),
                 );
                 let tx_burst = async |sequence| {
                     send_benchmark_tcp_burst(

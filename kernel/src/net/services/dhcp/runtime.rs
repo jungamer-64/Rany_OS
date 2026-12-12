@@ -413,6 +413,9 @@ async fn dhcp_v4_dispatcher_task(runtime: NetRuntimeHandle) {
     loop {
         match socket.recv().await {
             Some((if_id, _src, _ttl, packet)) => {
+                let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
+                    continue;
+                };
                 let now = crate::task::current_tick();
                 let process = interface_runtime_in(runtime, if_id)
                     .filter(|interface_runtime| {
@@ -498,6 +501,9 @@ async fn dhcp_v6_dispatcher_task(runtime: NetRuntimeHandle) {
     loop {
         match socket.recv().await {
             Some((if_id, src, _ttl, packet)) => {
+                let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
+                    continue;
+                };
                 let src_v6 = match src {
                     crate::net::l4::udp::UdpAddr::V6 { ip, .. } => ip,
                     _ => continue,

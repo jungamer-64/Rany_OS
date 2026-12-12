@@ -10,7 +10,8 @@ use crate::net::l3::ipv4::{IpProtocol, Ipv4Address, pseudo_header_checksum};
 use crate::net::l3::ipv6::{Ipv6Address, ipv6_pseudo_header_checksum};
 use crate::net::l4::EndpointAddr;
 use crate::net::l4::socket::{
-    Socket, allocate_udp_ephemeral_port_in, bind_udp_dual_stack_in, unregister_socket_in,
+    Socket, UdpWaiterId, allocate_udp_ephemeral_port_in, bind_udp_dual_stack_in,
+    unregister_socket_in,
 };
 use crate::net::l4::types::EndpointError;
 use crate::net::payload::OwnedPayloadWindow;
@@ -27,6 +28,24 @@ extern crate alloc;
 
 mod types;
 pub use types::*;
+
+/// A UDP message may consist solely of its header. PacketPayload always
+/// denotes at least one real byte and never needs a sentinel packet.
+#[derive(Debug)]
+pub enum UdpPayload {
+    Empty,
+    Data(PacketPayload),
+}
+
+impl UdpPayload {
+    pub fn total_len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Data(data) => data.total_len(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 #[repr(C, packed)]
 pub struct UdpHeader {
@@ -220,7 +239,6 @@ fn configure_udp_socket(
             let Some(udp) = inner.udp_mut() else {
                 return Err(NetworkError::InvalidAddress);
             };
-            udp.ttl = 64;
             udp.grant = grant.take();
             Ok(())
         })
@@ -295,7 +313,7 @@ impl UdpEndpoint {
     pub fn set_ttl(&self, ttl: u8) {
         let _ = self.socket.with_inner_mut(|inner| {
             if let Some(udp) = inner.udp_mut() {
-                udp.ttl = ttl;
+                udp.send_ttl = ttl;
             }
         });
     }
@@ -303,6 +321,7 @@ impl UdpEndpoint {
     pub fn recv(&self) -> UdpRecvFuture {
         UdpRecvFuture {
             socket: self.socket,
+            waiter: None,
         }
     }
 
@@ -357,6 +376,26 @@ impl UdpEndpoint {
         }
     }
 
+    /// Success means IP accepted the datagram, possibly for deferred neighbor
+    /// resolution. Cancelling after enqueue abandons the reply, not the send.
+    pub async fn send(&self, payload: UdpPayload, dst: UdpAddr) -> Result<usize, NetworkError> {
+        use crate::net::runtime::command::{
+            RuntimeCommand, TransportCommand, new_command_channel_in, send_command_in,
+        };
+        let (reply, result) = new_command_channel_in(self.runtime);
+        send_command_in(
+            self.runtime,
+            RuntimeCommand::Transport(TransportCommand::UdpSendTo {
+                socket_id: self.socket.socket_id(),
+                remote: socket_addr_from_udp(dst),
+                payload,
+                reply,
+            }),
+        )
+        .await
+        .map_err(socket_error_to_network)?;
+        result.await
+    }
 }
 
 impl Drop for UdpEndpoint {
@@ -370,15 +409,26 @@ pub struct UdpRecvFuture {
     waiter: Option<UdpWaiterId>,
 }
 
+impl Drop for UdpRecvFuture {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter.take() {
+            self.socket.cancel_udp_receive(id);
+        }
+    }
+}
+
 impl Future for UdpRecvFuture {
     type Output = Option<(NetIfId, UdpAddr, u8, UdpPayload)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.socket.poll_recv_udp_payload(cx.waker()).map(|result| {
-            result.ok().map(|(if_id, addr, ttl, payload)| {
-                (if_id, udp_addr_from_socket(addr), ttl, payload)
+        let this = self.get_mut();
+        this.socket
+            .poll_recv_udp_payload(&mut this.waiter, cx.waker())
+            .map(|result| {
+                result.ok().map(|(if_id, addr, ttl, payload)| {
+                    (if_id, udp_addr_from_socket(addr), ttl, payload)
+                })
             })
-        })
     }
 }
 
@@ -407,7 +457,10 @@ mod tests {
 
         let runtime = crate::net::runtime::context::tests::runtime_fixture();
         let socket = Socket::new_udp_in(runtime);
-        let mut recv = UdpRecvFuture { socket };
+        let mut recv = UdpRecvFuture {
+            socket,
+            waiter: None,
+        };
         let old_waiter = Arc::new(WakeCount(AtomicUsize::new(0)));
         let waiter = Arc::new(WakeCount(AtomicUsize::new(0)));
         let old_waker = Waker::from(Arc::clone(&old_waiter));
@@ -425,12 +478,17 @@ mod tests {
         for bytes in [b"first".as_slice(), b"second".as_slice()] {
             let packet = crate::net::l4::test_support::packet_fixture_with_data(bytes);
             socket
-                .deliver_udp_payload(if_id, peer, 63, PacketPayload::try_single(packet).unwrap())
+                .deliver_udp_payload(
+                    if_id,
+                    peer,
+                    63,
+                    UdpPayload::Data(PacketPayload::try_single(packet).unwrap()),
+                )
                 .unwrap();
         }
         assert_eq!(old_waiter.0.load(Ordering::Relaxed), 0);
         assert_eq!(waiter.0.load(Ordering::Relaxed), 1);
-        let Poll::Ready(Some((received_if, source, ttl, first))) =
+        let Poll::Ready(Some((received_if, source, ttl, UdpPayload::Data(first)))) =
             Pin::new(&mut recv).poll(&mut cx)
         else {
             panic!("first datagram must be ready");
@@ -440,7 +498,9 @@ mod tests {
             (if_id, udp_addr_from_socket(peer), 63)
         );
         assert_eq!(first.segments()[0].data(), b"first");
-        let second = socket.try_recv_udp_payload().unwrap().3;
+        let UdpPayload::Data(second) = socket.try_recv_udp_payload().unwrap().3 else {
+            panic!("missing second datagram")
+        };
         assert_eq!(second.segments()[0].data(), b"second");
 
         assert!(Pin::new(&mut recv).poll(&mut cx).is_pending());
@@ -543,5 +603,129 @@ mod tests {
             Err(NetworkError::PermissionDenied)
         ));
         assert_eq!(manager.in_flight_count(expired), 0);
+    }
+}
+#[cfg(test)]
+mod datagram_tests {
+    use super::*;
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::runtime::context::tests::runtime_fixture;
+    #[test]
+    fn header_only_datagram_to_bound_port() {
+        let runtime = runtime_fixture();
+        let socket = Socket::new_udp_in(runtime);
+        let if_id = NetIfId(3);
+        bind_udp_dual_stack_in(runtime, 8080, InterfaceScope::Any, socket.socket_id()).unwrap();
+        let owner = packet_fixture_with_data(&[0x30, 0x39, 0x1f, 0x90, 0, 8, 0, 0]);
+        let payload = PacketPayload::try_single(owner).unwrap();
+        let window = crate::net::payload::OwnedPayloadBounds::checked(&payload, 0, 8)
+            .unwrap()
+            .take_from(payload)
+            .unwrap();
+        let result = UdpProcessor::process_window_on(
+            runtime,
+            if_id,
+            window,
+            Ipv4Address::new([192, 0, 2, 2]),
+            Ipv4Address::new([192, 0, 2, 1]),
+            64,
+        );
+        assert_eq!(result.map_err(|(error, _)| error), Ok(()));
+        let (received_if, source, ttl, body) = socket.try_recv_udp_payload().unwrap();
+        assert_eq!((received_if, source.port(), ttl), (if_id, 12345, 64));
+        assert!(matches!(body, UdpPayload::Empty));
+        let v6 =
+            |last| Ipv6Address::new([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]);
+        // IPv6 pseudo-header for 2001:db8::2 -> 2001:db8::1, UDP 12345 -> 8080.
+        let bytes = [0x30, 0x39, 0x1f, 0x90, 0, 8, 0x54, 0xa0];
+        let payload = PacketPayload::try_single(packet_fixture_with_data(&bytes)).unwrap();
+        let window = crate::net::payload::OwnedPayloadBounds::checked(&payload, 0, 8)
+            .unwrap()
+            .take_from(payload)
+            .unwrap();
+        let result = UdpProcessor::process_window_v6_on(runtime, if_id, window, v6(2), v6(1), 255);
+        assert_eq!(result.map_err(|(error, _)| error), Ok(()));
+        let (received_if, source, ttl, body) = socket.try_recv_udp_payload().unwrap();
+        assert_eq!((received_if, source.port(), ttl), (if_id, 12345, 255));
+        assert!(matches!(body, UdpPayload::Empty));
+    }
+
+    #[test]
+    fn empty_datagrams_have_bounded_queue_admission() {
+        let socket = Socket::new_udp_in(runtime_fixture());
+        let deliver = || {
+            socket.deliver_udp_payload(
+                NetIfId(2),
+                EndpointAddr::new([192, 0, 2, 2], 12345),
+                64,
+                UdpPayload::Empty,
+            )
+        };
+        for _ in 0..crate::net::l4::socket::RX_SOCKET_RETENTION_LIMIT {
+            deliver().unwrap();
+        }
+        assert!(matches!(
+            deliver(),
+            Err((EndpointError::BufferFull, UdpPayload::Empty))
+        ));
+        socket.try_recv_udp_payload().unwrap();
+        deliver().unwrap();
+    }
+
+    #[test]
+    fn cancelled_second_waiter_leaves_first_eligible() {
+        use alloc::sync::Arc;
+        use alloc::task::Wake;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::task::Waker;
+        struct Wakes(AtomicUsize);
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let runtime = runtime_fixture();
+        let socket = Socket::new_udp_in(runtime);
+        let endpoint = UdpEndpoint {
+            runtime,
+            socket,
+            registered: true,
+        };
+        endpoint.set_ttl(255);
+        let mut first = endpoint.recv();
+        let count = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        assert!(
+            Pin::new(&mut first)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        {
+            let mut other = endpoint.recv();
+            assert!(
+                Pin::new(&mut other)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        socket
+            .deliver_udp_payload(
+                NetIfId(3),
+                EndpointAddr::new([192, 0, 2, 2], 80),
+                63,
+                UdpPayload::Data(
+                    PacketPayload::try_single(packet_fixture_with_data(b"hello")).unwrap(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            socket.with_inner(|inner| inner.udp().unwrap().send_ttl),
+            Some(255)
+        );
+        assert_eq!(
+            count.0.load(Ordering::Relaxed),
+            1,
+            "first waiter wake count"
+        );
     }
 }

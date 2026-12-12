@@ -42,7 +42,7 @@ impl RuntimeCommandHandler {
                                 Some(Ipv4Address::new(src)),
                                 dst,
                                 ports,
-                                payload,
+                                crate::net::l4::udp::UdpPayload::Data(payload),
                                 ttl,
                             )
                             .map(|_| ())
@@ -78,7 +78,14 @@ impl RuntimeCommandHandler {
                         ttl,
                         payload,
                     } => stack
-                        .send_udp_v6_payload(scope, Ipv6Address::new(src), dst, ports, payload, ttl)
+                        .send_udp_v6_payload(
+                            scope,
+                            Ipv6Address::new(src),
+                            dst,
+                            ports,
+                            crate::net::l4::udp::UdpPayload::Data(payload),
+                            ttl,
+                        )
                         .map(|_| ())
                         .map_err(super::common::endpoint_error_from_network),
                     RawIpv6Transport::Tcp { src, segment } => stack

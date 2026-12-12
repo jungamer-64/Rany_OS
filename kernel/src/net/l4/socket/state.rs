@@ -5,6 +5,7 @@
 
 use alloc::collections::VecDeque;
 use core::ops::{Deref, DerefMut};
+use core::task::Waker;
 
 use crate::net::l4::tcp::TcpStats;
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId, SocketResult};
@@ -317,20 +318,68 @@ pub(crate) struct ReceivedDatagram {
     pub payload: crate::net::l4::udp::UdpPayload,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::net::l4) struct UdpWaiterId(u64);
+
+/// The common single-reader case needs no allocation. A registration belongs
+/// to one receive future even when multiple futures use the same task waker.
+#[derive(Default)]
+pub(super) struct UdpWaiters {
+    first: Option<(UdpWaiterId, Waker)>,
+    others: alloc::vec::Vec<(UdpWaiterId, Waker)>,
+}
+
+impl UdpWaiters {
+    pub(super) fn cancel(&mut self, id: UdpWaiterId) {
+        if self.first.as_ref().is_some_and(|(key, _)| *key == id) {
+            self.first = self.others.pop();
+        } else if let Some(index) = self.others.iter().position(|(key, _)| *key == id) {
+            self.others.swap_remove(index);
+        }
+    }
+
+    pub(super) fn wake(self) {
+        for (_, waker) in self.first.into_iter().chain(self.others) {
+            waker.wake();
+        }
+    }
+}
+
 pub(crate) struct UdpSocketEntry {
     pub state: UdpSocketState,
     pub pending_packets: VecDeque<ReceivedDatagram>,
-    pub waiters: UdpWaiters,
-    pub ttl: u8,
+    pub(super) waiters: UdpWaiters,
+    next_waiter: u64,
+    pub send_ttl: u8,
     pub grant: Option<crate::security::capability::TokenUse<'static>>,
 }
 
 impl UdpSocketEntry {
+    pub(super) fn register(&mut self, waker: &Waker) -> SocketResult<UdpWaiterId> {
+        let id = UdpWaiterId(self.next_waiter);
+        self.next_waiter = self
+            .next_waiter
+            .checked_add(1)
+            .ok_or(EndpointError::ResourceExhausted)?;
+        if self.waiters.first.is_none() {
+            self.waiters.first = Some((id, waker.clone()));
+        } else {
+            self.waiters
+                .others
+                .try_reserve(1)
+                .map_err(|_| EndpointError::ResourceExhausted)?;
+            self.waiters.others.push((id, waker.clone()));
+        }
+        Ok(id)
+    }
+
     pub fn new(state: UdpSocketState) -> Self {
         Self {
             state,
             pending_packets: VecDeque::with_capacity(16),
-            ttl: 64,
+            send_ttl: 64,
+            waiters: UdpWaiters::default(),
+            next_waiter: 0,
             grant: None,
         }
     }
@@ -535,6 +584,7 @@ impl SocketState {
             SocketEntry::Udp(udp) => {
                 udp.state = UdpSocketState::Closed;
                 udp.pending_packets.clear();
+                core::mem::take(&mut udp.waiters).wake();
             }
             SocketEntry::Raw(raw) => {
                 raw.state = RawSocketState::Closed;

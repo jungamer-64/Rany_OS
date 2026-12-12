@@ -78,9 +78,7 @@ pub fn ndp_build_na_smoke() -> bool {
     true
 }
 
-fn poll_neighbor_future<F: core::future::Future + Unpin>(
-    future: &mut F,
-) -> core::task::Poll<F::Output> {
+fn poll_once<F: core::future::Future + Unpin>(future: &mut F) -> core::task::Poll<F::Output> {
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
     core::pin::Pin::new(future).poll(&mut cx)
 }
@@ -98,14 +96,13 @@ pub fn neighbor_resolution_completion_smoke() -> bool {
     let mac = [2, 0x11, 0x22, 0x33, 0x44, 0x55];
     let mut arp = ArpResolveFuture::new_in(runtime, if_id, Ipv4Address::new(ip4));
     let mut ndp = NdpResolveFuture::new_on_in(runtime, if_id, Ipv6Address::new(ip6));
-    if !poll_neighbor_future(&mut arp).is_pending() || !poll_neighbor_future(&mut ndp).is_pending()
-    {
+    if !poll_once(&mut arp).is_pending() || !poll_once(&mut ndp).is_pending() {
         return false;
     }
     notify_arp_resolved_in(runtime, if_id, ip4, mac);
     notify_ndp_resolved_in(runtime, if_id, ip6, mac);
-    matches!(poll_neighbor_future(&mut arp), Poll::Ready(Ok(resolved)) if *resolved.as_bytes() == mac)
-        && matches!(poll_neighbor_future(&mut ndp), Poll::Ready(Ok(resolved)) if *resolved.as_bytes() == mac)
+    matches!(poll_once(&mut arp), Poll::Ready(Ok(resolved)) if *resolved.as_bytes() == mac)
+        && matches!(poll_once(&mut ndp), Poll::Ready(Ok(resolved)) if *resolved.as_bytes() == mac)
 }
 
 pub async fn neighbor_resolution_elapsed_timeout_smoke() -> bool {
@@ -123,9 +120,7 @@ pub async fn neighbor_resolution_elapsed_timeout_smoke() -> bool {
         Ipv6Address::new([0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 43]),
     );
     for _ in 0..100 {
-        if !poll_neighbor_future(&mut arp).is_pending()
-            || !poll_neighbor_future(&mut ndp).is_pending()
-        {
+        if !poll_once(&mut arp).is_pending() || !poll_once(&mut ndp).is_pending() {
             return false;
         }
     }
@@ -135,10 +130,10 @@ pub async fn neighbor_resolution_elapsed_timeout_smoke() -> bool {
     cleanup_arp_waiters_in(runtime);
     cleanup_ndp_waiters_in(runtime);
     matches!(
-        poll_neighbor_future(&mut arp),
+        poll_once(&mut arp),
         Poll::Ready(Err(ArpResolveError::Timeout))
     ) && matches!(
-        poll_neighbor_future(&mut ndp),
+        poll_once(&mut ndp),
         Poll::Ready(Err(NdpResolveError::Timeout))
     )
 }
@@ -670,19 +665,13 @@ fn udp_datagram(src_port: u16, dst_port: u16, data: &[u8]) -> Option<Vec<u8>> {
     Some(packet)
 }
 
-struct CommandDrainSummary {
-    processed: usize,
-    stopped_udp_rejections: usize,
-}
-
 fn process_runtime_commands(
     runtime: crate::net::runtime::NetRuntimeHandle,
     handler: &crate::net::runtime::command_handler::RuntimeCommandHandler,
     online: &crate::cpu::CpuSet,
     mut observe_packet: impl FnMut(crate::cpu::CpuId, NetIfId, u8),
-) -> Option<CommandDrainSummary> {
+) -> Option<usize> {
     let mut total = 0usize;
-    let mut stopped_udp_rejections = 0usize;
     for _ in 0..8 {
         let mut processed = 0usize;
         for cpu_id in online {
@@ -703,30 +692,9 @@ fn process_runtime_commands(
                     ) if packet.data().len() >= 24 => Some((*if_id, packet.data()[23])),
                     _ => None,
                 };
-                let stopped_udp_interface = match &command {
-                    crate::net::runtime::command::RuntimeCommand::Transport(
-                        crate::net::runtime::command::TransportCommand::UdpSendTo { socket_id, .. },
-                    ) => runtime.context().sockets.with_socket_state(*socket_id, |state| state.scope)
-                        .and_then(|scope| match scope {
-                            InterfaceScope::Pinned(if_id)
-                                if crate::net::runtime::manager::get_interface_in(runtime, if_id)
-                                    .ok().flatten().is_some()
-                                    && !crate::net::runtime::manager::is_interface_operational_in(runtime, if_id) => Some(if_id),
-                            _ => None,
-                        }),
-                    _ => None,
-                };
                 let result = handler.dispatch(runtime, command, Some(core_stack));
                 match result {
                     crate::net::runtime::command_handler::EventHandleResult::Success => {}
-                    crate::net::runtime::command_handler::EventHandleResult::ProtocolError(
-                        crate::net::l4::types::EndpointError::NetworkUnreachable,
-                    ) if stopped_udp_interface.is_some() => {
-                        // Queue admission precedes link loss. The consumer must
-                        // reject the pinned egress, including DHCP work already
-                        // queued when this fixture stops its interface.
-                        stopped_udp_rejections += 1;
-                    }
                     _ => {
                         log::error!(target: "qemu::net", "runtime command failed: cpu={cpu_id} result={result:?}");
                         return None;
@@ -740,16 +708,16 @@ fn process_runtime_commands(
         }
         total = total.saturating_add(processed);
         if processed == 0 {
-            return Some(CommandDrainSummary {
-                processed: total,
-                stopped_udp_rejections,
-            });
+            return Some(total);
         }
     }
     None
 }
 
-fn packet_payload_eq(payload: &PacketPayload, expected: &[u8]) -> bool {
+fn packet_payload_eq(payload: &crate::net::l4::udp::UdpPayload, expected: &[u8]) -> bool {
+    let crate::net::l4::udp::UdpPayload::Data(payload) = payload else {
+        return expected.is_empty();
+    };
     let view = crate::net::payload::PacketPayloadView::new(payload);
     if view.total_len() != expected.len() {
         return false;
@@ -793,7 +761,7 @@ fn verify_unavailable_egress_rejection(
             None,
             Ipv4Address::LOOPBACK,
             UdpPorts::new(40_000, 40_001),
-            payload,
+            crate::net::l4::udp::UdpPayload::Data(payload),
             64,
         )
         .is_err()
@@ -804,7 +772,7 @@ fn verify_unavailable_egress_rejection(
         Ipv6Address::LOOPBACK,
         Ipv6Address::LOOPBACK,
         UdpPorts::new(40_000, 40_001),
-        payload,
+        crate::net::l4::udp::UdpPayload::Data(payload),
         64,
     ) == Err(crate::net::types::NetworkError::NetworkUnreachable))
     .then_some(())
@@ -865,7 +833,7 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
                 Some(remote_ip),
                 local_ip,
                 crate::net::l4::udp::UdpPorts::new(40_000, 40_001),
-                payload,
+                crate::net::l4::udp::UdpPayload::Data(payload),
                 64,
             )
             .is_err()
@@ -984,7 +952,7 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
     log::info!(
         target: "qemu::net",
         "fragment commands processed: total={} if_a={fragments_a} if_b={fragments_b} cpu={fragment_cpu:?}",
-        processed_fragments.processed
+        processed_fragments
     );
     (fragments_a == 2 && fragments_b == 2).then_some(())?;
     let received_a = socket_a.try_recv_udp_payload();
@@ -1097,7 +1065,7 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
     log::info!(
         target: "qemu::net",
         "per-core commands processed: total={} udp={saw_udp:?} icmp={saw_icmp:?}",
-        processed_per_core.processed
+        processed_per_core
     );
     for member_index in 0..cpu_count {
         (saw_udp[member_index] && saw_icmp[member_index]).then_some(())?;
@@ -1181,7 +1149,7 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
         }
     });
     let queued_socket_id = queued_socket_id?;
-    let queued_payload = PacketPayload::try_single(allocate_frame(runtime, 8)?).ok()?;
+    let (reply, mut completion) = crate::net::runtime::command::new_command_channel_in(runtime);
     {
         // Preserve the order between admission and link loss on the command's
         // owning CPU. The normal command consumer performs the later check.
@@ -1191,7 +1159,8 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
             crate::net::runtime::command::RuntimeCommand::Transport(
                 crate::net::runtime::command::TransportCommand::UdpSendTo {
                     socket_id: queued_socket_id,
-                    payload: queued_payload,
+                    reply,
+                    payload: crate::net::l4::udp::UdpPayload::Empty,
                     remote: crate::net::l4::EndpointAddr::new(remote_ip.octets(), 40_000),
                 },
             ),
@@ -1221,13 +1190,17 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
             )
             .then_some(())?;
         }
+        poll_once(&mut completion).is_pending().then_some(())?;
         state_a.update_link(false).ok()?;
         let mut stack = resources.stack.lock().ok()?;
         matches!(
             handler.dispatch(runtime, admitted_send?, stack.as_mut()),
-            crate::net::runtime::command_handler::EventHandleResult::ProtocolError(
-                crate::net::l4::types::EndpointError::NetworkUnreachable
-            )
+            crate::net::runtime::command_handler::EventHandleResult::Success
+        )
+        .then_some(())?;
+        matches!(
+            poll_once(&mut completion),
+            core::task::Poll::Ready(Err(crate::net::types::NetworkError::NetworkUnreachable))
         )
         .then_some(())?;
     }
@@ -1281,7 +1254,7 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
     log::info!(target: "qemu::net", "stopped interface RX and TX rejection verified");
 
     let drained = process_runtime_commands(runtime, &handler, &online, |_, _, _| {})?;
-    log::info!(target: "qemu::net", "stopped-interface commands processed: total={} rejected_udp={}", drained.processed, drained.stopped_udp_rejections);
+    log::info!(target: "qemu::net", "stopped-interface commands processed: total={}", drained);
     for cpu_id in &online {
         let stack_lock = crate::net::runtime::stack::stack_for_cpu_in(runtime, cpu_id).ok()?;
         let mut stack_guard = stack_lock.lock().ok()?;

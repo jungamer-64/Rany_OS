@@ -547,7 +547,7 @@ impl NetworkStack {
         src_ip: Ipv6Address,
         dst: Ipv6Address,
         ports: crate::net::l4::udp::UdpPorts,
-        data: PacketPayload,
+        data: crate::net::l4::udp::UdpPayload,
         ttl: u8,
     ) -> Result<IpSendOutcome, NetworkError> {
         let data_total_len = data.total_len();
