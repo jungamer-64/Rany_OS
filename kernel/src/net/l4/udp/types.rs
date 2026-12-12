@@ -21,46 +21,6 @@ pub enum UdpResult {
     Invalid,
 }
 
-fn datagram_checksum(span: PayloadSpanRef<'_>, initial: u32) -> u16 {
-    let mut sum = initial;
-    let mut trailing = None;
-
-    span.for_each_chunk(|chunk| {
-        let mut index = 0usize;
-        if let Some(prev) = trailing.take() {
-            if let Some((&first, rest)) = chunk.split_first() {
-                sum = sum.saturating_add(u16::from_be_bytes([prev, first]) as u32);
-                index = 1;
-                if rest.is_empty() {
-                    return;
-                }
-            } else {
-                trailing = Some(prev);
-                return;
-            }
-        }
-
-        // LOOP_PROOF: mode=bounded; reason=index advances by two through the finite UDP payload chunk and leaves at most one trailing byte.;
-        while index + 1 < chunk.len() {
-            sum = sum.saturating_add(u16::from_be_bytes([chunk[index], chunk[index + 1]]) as u32);
-            index += 2;
-        }
-        if index < chunk.len() {
-            trailing = Some(chunk[index]);
-        }
-    });
-
-    if let Some(last) = trailing {
-        sum = sum.saturating_add(u16::from_be_bytes([last, 0]) as u32);
-    }
-
-    // LOOP_PROOF: mode=condition; reason=Carry folding reduces the high half of this 32-bit checksum until the accumulator fits in 16 bits.;
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
 pub(crate) fn datagram_length(data_len: usize) -> Result<u16, NetworkError> {
     data_len
         .checked_add(UdpHeader::SIZE)

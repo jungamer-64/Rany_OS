@@ -5,7 +5,7 @@
 use crate::net::l3::ipv4::IpProtocol;
 #[cfg(feature = "qemu-test-export")]
 use alloc::vec::Vec;
-use kernel_api::resource::net::{PacketByteCount, PacketPayload, PacketPayloadFront, PacketRef};
+use kernel_api::resource::net::{PacketByteCount, PacketPayload, PacketRef};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PayloadSpanRef<'a> {
@@ -449,54 +449,6 @@ impl OwnedPayloadWindow {
         self.into_payload()
     }
 
-    pub fn into_payload(
-        self,
-    ) -> Result<PacketPayload, kernel_api::resource::net::PacketPayloadOwnershipError<PacketPayload>>
-    {
-        let offset = self.range.offset();
-        let len = self.range.total_len();
-        if len == 0 {
-            return Err(kernel_api::resource::net::PacketPayloadOwnershipError::new(
-                kernel_api::resource::net::PacketPayloadError::EmptyPayload,
-                self.payload,
-            ));
-        }
-
-        let payload = if offset == 0 {
-            self.payload
-        } else {
-            let Some(prefix_len) = PacketByteCount::new(offset) else {
-                return Err(kernel_api::resource::net::PacketPayloadOwnershipError::new(
-                    kernel_api::resource::net::PacketPayloadError::EmptyPayload,
-                    self.payload,
-                ));
-            };
-            match self.payload.try_take_front(prefix_len)? {
-                PacketPayloadFront::Whole(payload) => {
-                    return Err(kernel_api::resource::net::PacketPayloadOwnershipError::new(
-                        kernel_api::resource::net::PacketPayloadError::OutOfBounds,
-                        payload,
-                    ));
-                }
-                PacketPayloadFront::Prefix { remainder, .. } => remainder,
-            }
-        };
-
-        if payload.total_len() == len {
-            return Ok(payload);
-        }
-
-        let Some(front_len) = PacketByteCount::new(len) else {
-            return Err(kernel_api::resource::net::PacketPayloadOwnershipError::new(
-                kernel_api::resource::net::PacketPayloadError::EmptyPayload,
-                payload,
-            ));
-        };
-        match payload.try_take_front(front_len)? {
-            PacketPayloadFront::Whole(payload) => Ok(payload),
-            PacketPayloadFront::Prefix { front, .. } => Ok(front),
-        }
-    }
 }
 
 impl GeneratedPacketWriter {

@@ -3,8 +3,6 @@
 // ============================================================================
 //! # TCP受信処理 - 3ウェイハンドシェイク・データ受信
 //!
-//! process_tcp_segment_payload_on
-//!
 //! ## 最適化
 //! - **TCP Fast Path**: ESTABLISHED状態で期待通りのseq/ackを受信した場合、
 //!   フルプロトコル処理をバイパスして高速にデータを受信バッファに投入する。
@@ -36,7 +34,6 @@ use crate::net::l4::socket::{
 use crate::net::l4::types::{
     EndpointAddr, EndpointError, SocketId, seq_after, seq_before, seq_leq,
 };
-use crate::net::payload::PacketPayloadView;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::device::TxBody;
 use crate::net::runtime::manager::NetIfId;
@@ -355,86 +352,6 @@ pub(super) fn send_control_segment(
     true
 }
 
-/// TCPチェックサム検証（IPv4疑似ヘッダ込み）
-fn payload_checksum_fold(view: &PacketPayloadView<'_>, initial: u32) -> u16 {
-    let mut sum = initial;
-    let mut trailing = None;
-
-    view.for_each_chunk(|chunk| {
-        let mut index = 0usize;
-        if let Some(prev) = trailing.take() {
-            if let Some((&first, rest)) = chunk.split_first() {
-                sum += u16::from_be_bytes([prev, first]) as u32;
-                index = 1;
-                if rest.is_empty() {
-                    return;
-                }
-            } else {
-                trailing = Some(prev);
-                return;
-            }
-        }
-
-        // LOOP_PROOF: mode=bounded; reason=index advances by two through the finite TCP payload chunk and leaves at most one trailing byte.;
-        while index + 1 < chunk.len() {
-            sum += u16::from_be_bytes([chunk[index], chunk[index + 1]]) as u32;
-            index += 2;
-        }
-        if index < chunk.len() {
-            trailing = Some(chunk[index]);
-        }
-    });
-
-    if let Some(last) = trailing {
-        sum += u16::from_be_bytes([last, 0]) as u32;
-    }
-
-    // LOOP_PROOF: mode=condition; reason=Carry folding reduces the high half of this 32-bit checksum until the accumulator fits in 16 bits.;
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-
-    sum as u16
-}
-
-fn verify_tcp_checksum(segment: &PacketPayload, src_ip: [u8; 4], dst_ip: [u8; 4]) -> bool {
-    let view = PacketPayloadView::new(segment);
-    if view.total_len() < 20 {
-        return false;
-    }
-
-    let mut sum: u32 = 0;
-
-    // 疑似ヘッダ
-    sum += u16::from_be_bytes([src_ip[0], src_ip[1]]) as u32;
-    sum += u16::from_be_bytes([src_ip[2], src_ip[3]]) as u32;
-    sum += u16::from_be_bytes([dst_ip[0], dst_ip[1]]) as u32;
-    sum += u16::from_be_bytes([dst_ip[2], dst_ip[3]]) as u32;
-    sum += 6u32; // Protocol (TCP)
-    sum += view.total_len() as u32;
-
-    payload_checksum_fold(&view, sum) == 0xFFFF
-}
-
-/// TCPチェックサム検証（IPv6疑似ヘッダ込み）
-fn verify_tcp_checksum_v6(
-    segment: &PacketPayload,
-    src_ip: crate::net::l3::ipv6::Ipv6Address,
-    dst_ip: crate::net::l3::ipv6::Ipv6Address,
-) -> bool {
-    let view = PacketPayloadView::new(segment);
-    if view.total_len() < 20 {
-        return false;
-    }
-
-    use crate::net::l3::ipv4::IpProtocol;
-    use crate::net::l3::ipv6::ipv6_pseudo_header_checksum;
-
-    let pseudo =
-        ipv6_pseudo_header_checksum(&src_ip, &dst_ip, IpProtocol::Tcp, view.total_len() as u32);
-    payload_checksum_fold(&view, pseudo) == 0xFFFF
-}
-
 #[derive(Clone, Copy)]
 struct ParsedTcpHeader {
     src_port: u16,
@@ -444,63 +361,6 @@ struct ParsedTcpHeader {
     flags: u8,
     window: u16,
     urgent_ptr: u16,
-}
-
-struct TcpOptionsScratch {
-    len: usize,
-    bytes: [u8; 40],
-}
-
-impl TcpOptionsScratch {
-    fn parse(segment: PacketPayload) -> Option<(ParsedTcpHeader, Self, Option<PacketPayload>)> {
-        let view = PacketPayloadView::new(&segment);
-        let header = view.read_array::<20>(0)?;
-        let data_off_flags = u16::from_be_bytes([header[12], header[13]]);
-        let data_offset = ((data_off_flags >> 12) & 0x0F) as usize * 4;
-        if data_offset < 20 || data_offset > view.total_len() || data_offset > 60 {
-            return None;
-        }
-
-        let options_len = data_offset.saturating_sub(20);
-        let mut scratch = Self {
-            len: options_len,
-            bytes: [0u8; 40],
-        };
-        if options_len > 0 {
-            let options = view.read_fixed_bytes::<40>(20, options_len)?;
-            scratch.bytes[..options_len].copy_from_slice(options.as_slice());
-        }
-
-        let payload_len = view.total_len().saturating_sub(data_offset);
-        let payload = if payload_len == 0 {
-            None
-        } else {
-            let bounds = crate::net::payload::OwnedPayloadBounds::checked(
-                &segment,
-                data_offset,
-                payload_len,
-            )?;
-            Some(bounds.take_from(segment)?.into_payload().ok()?)
-        };
-
-        Some((
-            ParsedTcpHeader {
-                src_port: u16::from_be_bytes([header[0], header[1]]),
-                dst_port: u16::from_be_bytes([header[2], header[3]]),
-                seq_num: u32::from_be_bytes([header[4], header[5], header[6], header[7]]),
-                ack_num: u32::from_be_bytes([header[8], header[9], header[10], header[11]]),
-                flags: data_off_flags as u8,
-                window: u16::from_be_bytes([header[14], header[15]]),
-                urgent_ptr: u16::from_be_bytes([header[18], header[19]]),
-            },
-            scratch,
-            payload,
-        ))
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
 }
 
 fn process_parsed_tcp_segment(
@@ -707,66 +567,6 @@ fn try_fast_path(
     complete_receive_progress(runtime, tcb, new_rcv_nxt, timestamp_echo);
 
     Ok(())
-}
-
-pub fn process_tcp_segment_v6_payload_on(
-    runtime: NetRuntimeHandle,
-    if_id: NetIfId,
-    src_ip: crate::net::l3::ipv6::Ipv6Address,
-    dst_ip: crate::net::l3::ipv6::Ipv6Address,
-    segment: PacketPayload,
-) {
-    if !verify_tcp_checksum_v6(&segment, src_ip, dst_ip) {
-        log::warn!("[TCP] IPv6 Checksum verification failed, dropping segment");
-        return;
-    }
-
-    let Some((header, options, data_payload)) = TcpOptionsScratch::parse(segment) else {
-        return;
-    };
-
-    let remote = EndpointAddr::new_v6(src_ip.octets(), header.src_port);
-    let local = EndpointAddr::new_v6(dst_ip.octets(), header.dst_port);
-    let ingress_if_id = if_id;
-    process_parsed_tcp_segment(
-        runtime,
-        local,
-        remote,
-        ingress_if_id,
-        header,
-        options.as_slice(),
-        data_payload,
-    );
-}
-
-pub fn process_tcp_segment_payload_on(
-    runtime: NetRuntimeHandle,
-    if_id: NetIfId,
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    segment: PacketPayload,
-) {
-    if !verify_tcp_checksum(&segment, src_ip, dst_ip) {
-        log::warn!("[TCP] Checksum verification failed, dropping segment");
-        return;
-    }
-
-    let Some((header, options, data_payload)) = TcpOptionsScratch::parse(segment) else {
-        return;
-    };
-
-    let remote = EndpointAddr::new(src_ip, header.src_port);
-    let local = EndpointAddr::new(dst_ip, header.dst_port);
-    let ingress_if_id = if_id;
-    process_parsed_tcp_segment(
-        runtime,
-        local,
-        remote,
-        ingress_if_id,
-        header,
-        options.as_slice(),
-        data_payload,
-    );
 }
 
 /// ファストパス用の軽量ACK送信
