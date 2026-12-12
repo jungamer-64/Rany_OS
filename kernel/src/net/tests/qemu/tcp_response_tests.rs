@@ -14,7 +14,6 @@ use crate::net::runtime::command::{
     command_resources_for_cpu_in,
 };
 use crate::net::runtime::manager::NetIfId;
-use crate::net::runtime::transport::tcp_table_in;
 
 fn closed_port_response(runtime: NetRuntimeHandle, ack: u32) -> bool {
     let current = crate::cpu::CurrentCpu::acquire().expect("TCP response CPU");
@@ -26,7 +25,7 @@ fn closed_port_response(runtime: NetRuntimeHandle, ack: u32) -> bool {
         .seq(123)
         .ack(ack)
         .ack_flag()
-        .build_checked_packet(remote, local)
+        .build_checked_packet(runtime, remote, local)
         .expect("incoming TCP ACK");
     process_tcp_window_on(
         runtime,
@@ -68,8 +67,6 @@ pub async fn tcp_stateless_reset_budget_uses_system_uptime_smoke() -> bool {
     crate::task::sleep_ms(1100)
         .await
         .expect("response window elapsed");
-    assert_eq!(tcp_table_in(first).get_current_tick(), 0);
-    assert_eq!(tcp_table_in(second).get_current_tick(), 0);
     for ack in 0..10 {
         let runtime = if ack % 2 == 0 { first } else { second };
         assert!(closed_port_response(runtime, ack));
@@ -80,8 +77,6 @@ pub async fn tcp_stateless_reset_budget_uses_system_uptime_smoke() -> bool {
     crate::task::sleep_ms(1100)
         .await
         .expect("response budget renewed");
-    assert_eq!(tcp_table_in(first).get_current_tick(), 0);
-    assert_eq!(tcp_table_in(second).get_current_tick(), 0);
     assert!(closed_port_response(second, 12));
     true
 }

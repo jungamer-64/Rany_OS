@@ -8,7 +8,6 @@
 use crate::sync::PoisonLock;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
 use kernel_api::resource::net::{PacketPayload, RetainedPayload};
 
 use super::segment::send_tcp_segment_payload_in;
@@ -197,7 +196,7 @@ impl RetransmitQueue {
         remote: EndpointAddr,
         seq: u32,
     ) -> bool {
-        let current_tick = tcp_table_in(runtime).current_tick.load(Ordering::Relaxed);
+        let current_tick = crate::time::get_uptime_ms();
         self.transmit_ready_inner(runtime, if_id, local, remote, seq, current_tick, false)
     }
 
@@ -437,7 +436,7 @@ pub(crate) fn retransmit_queue_admit(
 ) -> Result<Option<u32>, EndpointError> {
     let key = TcpFlowKey::new(if_id, local, remote);
     let idx = retransmit_shard_index(key);
-    let current_tick = tcp_table_in(runtime).current_tick.load(Ordering::Relaxed);
+    let current_tick = crate::time::get_uptime_ms();
     let state = tcp_runtime_in(runtime).retransmit();
     let mut queues = state.queues[idx].lock().unwrap_or_else(|e| e.into_inner());
     let queue = queues.get_mut(&key).ok_or(EndpointError::NotConnected)?;
@@ -483,7 +482,7 @@ pub fn retransmit_queue_ack(
 ) {
     let key = TcpFlowKey::new(if_id, local, remote);
     let idx = retransmit_shard_index(key);
-    let current_tick = tcp_table_in(runtime).current_tick.load(Ordering::Relaxed);
+    let current_tick = crate::time::get_uptime_ms();
     let state = tcp_runtime_in(runtime).retransmit();
     let mut queues = state.queues[idx].lock().unwrap_or_else(|e| e.into_inner());
     if let Some(queue) = queues.get_mut(&key) {
@@ -551,7 +550,7 @@ pub fn retransmit_queue_fast_retransmit(
 ) -> RetransmitAttempt {
     let key = TcpFlowKey::new(if_id, local, remote);
     let idx = retransmit_shard_index(key);
-    let current_tick = tcp_table_in(runtime).current_tick.load(Ordering::Relaxed);
+    let current_tick = crate::time::get_uptime_ms();
     let state = tcp_runtime_in(runtime).retransmit();
     let mut queues = state.queues[idx].lock().unwrap_or_else(|e| e.into_inner());
     if let Some(queue) = queues.get_mut(&key) {
@@ -562,9 +561,7 @@ pub fn retransmit_queue_fast_retransmit(
 }
 
 /// タイマー駆動の再送チェック
-pub fn check_retransmit_timeouts(runtime: NetRuntimeHandle) {
-    let current_tick = tcp_table_in(runtime).current_tick.load(Ordering::Relaxed);
-
+pub fn check_retransmit_timeouts(runtime: NetRuntimeHandle, current_tick: u64) {
     let expired: Vec<TcpFlowKey> = {
         let state = tcp_runtime_in(runtime).retransmit();
         let mut tw_guard = state.timer_wheel.lock().unwrap_or_else(|e| e.into_inner());

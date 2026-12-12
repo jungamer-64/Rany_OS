@@ -65,8 +65,8 @@ const DELAYED_ACK_TIMEOUT_MS: u64 = 200;
 const DELAYED_ACK_SEGMENTS: u8 = 2;
 
 /// RFC 7323準拠のTCPタイムスタンプ生成
-pub(crate) fn generate_tcp_timestamp_in(runtime: NetRuntimeHandle) -> u32 {
-    let ms = tcp_table_in(runtime).get_current_tick();
+pub(crate) fn generate_tcp_timestamp() -> u32 {
+    let ms = crate::time::get_uptime_ms();
     (ms / 10) as u32
 }
 
@@ -143,7 +143,7 @@ fn apply_acceptable_ack(
     tcb: &TcpControlBlockSnapshot,
     segment: AckSegment,
 ) {
-    let current_time_ms = tcp_table_in(runtime).get_current_tick();
+    let current_time_ms = crate::time::get_uptime_ms();
     let (should_remove, action) = tcp_table_in(runtime)
         .record_ack_and_close_progress(tcb.if_id, tcb.local, tcb.remote, segment, current_time_ms)
         .unwrap_or((false, CongestionAction::None));
@@ -319,10 +319,10 @@ fn send_challenge_ack(runtime: NetRuntimeHandle, tcb: &TcpControlBlockSnapshot) 
         builder = builder
             .nop()
             .nop()
-            .timestamp(generate_tcp_timestamp_in(runtime), tcb.ts_ecr);
+            .timestamp(generate_tcp_timestamp(), tcb.ts_ecr);
     }
 
-    let Ok(ack) = builder.build_checked_packet(tcb.local, tcb.remote) else {
+    let Ok(ack) = builder.build_checked_packet(runtime, tcb.local, tcb.remote) else {
         return;
     };
     // Challenge ACKs are best effort; rejection returns the unsubmitted packet.
@@ -337,6 +337,41 @@ fn send_challenge_ack(runtime: NetRuntimeHandle, tcb: &TcpControlBlockSnapshot) 
     }
 }
 
+pub(crate) fn active_syn(local: EndpointAddr, remote: EndpointAddr, isn: u32) -> TcpSegmentBuilder {
+    TcpSegmentBuilder::new(local.port(), remote.port())
+        .seq(isn)
+        .syn()
+        .window(65535)
+        .syn_options(
+            1460,
+            Some(super::window_scale::DEFAULT_WINDOW_SCALE),
+            true,
+            Some(generate_tcp_timestamp()),
+        )
+}
+
+pub(super) fn syn_ack_segment(
+    local: EndpointAddr,
+    remote: EndpointAddr,
+    ack: u32,
+    offer: super::tcb::PassiveOpenSynAck,
+) -> TcpSegmentBuilder {
+    let mut builder = TcpSegmentBuilder::new(local.port(), remote.port())
+        .seq(offer.isn)
+        .ack(ack)
+        .syn()
+        .ack_flag()
+        .window(65535)
+        .syn_options(1460, offer.window_scale, offer.sack_enabled, None);
+    if let Some((_, peer)) = offer.timestamp {
+        builder = builder
+            .nop()
+            .nop()
+            .timestamp(generate_tcp_timestamp(), peer);
+    }
+    builder
+}
+
 pub(super) fn send_control_segment(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
@@ -344,7 +379,7 @@ pub(super) fn send_control_segment(
     remote: EndpointAddr,
     builder: TcpSegmentBuilder,
 ) -> bool {
-    let Ok(segment) = builder.build_checked_packet(local, remote) else {
+    let Ok(segment) = builder.build_checked_packet(runtime, local, remote) else {
         return false;
     };
     if let Err((cause, _returned)) =
@@ -493,6 +528,7 @@ fn process_parsed_tcp_segment(
     options: &[u8],
     data_payload: Option<PacketPayload>,
 ) {
+    let _flow = tcp_table_in(runtime).lock_ingress(ingress_if_id, local, remote);
     if let Some(tcb) = tcp_table_in(runtime).read(ingress_if_id, local, remote, |entry| {
         TcpControlBlockSnapshot::from(entry)
     }) {
@@ -682,9 +718,7 @@ fn try_fast_path(
 
     apply_acceptable_ack(runtime, tcb, segment);
 
-    let timestamp_echo = timestamp
-        .0
-        .map(|peer| (peer, generate_tcp_timestamp_in(runtime)));
+    let timestamp_echo = timestamp.0.map(|peer| (peer, generate_tcp_timestamp()));
     complete_receive_progress(runtime, tcb, new_rcv_nxt, timestamp_echo);
 
     Ok(())
@@ -719,7 +753,7 @@ fn send_ack_for_fast_path(
         builder = builder
             .nop()
             .nop()
-            .timestamp(generate_tcp_timestamp_in(runtime), tcb.ts_ecr);
+            .timestamp(generate_tcp_timestamp(), tcb.ts_ecr);
     }
 
     if send_control_segment(runtime, tcb.if_id, tcb.local, tcb.remote, builder) {
@@ -734,37 +768,32 @@ fn send_ack_for_fast_path(
 ///
 /// 定期的に呼び出され、遅延中のACKを送信する。
 /// `DELAYED_ACK_TIMEOUT_MS` 経過した接続の保留ACKをフラッシュする。
-pub fn flush_delayed_acks_in(runtime: NetRuntimeHandle) {
-    let now = tcp_table_in(runtime).get_current_tick();
-
-    // Step 1: 期限切れの保留ACKがある接続を収集（読み取りロック）
-    let mut pending: alloc::vec::Vec<(
-        NetIfId,
-        EndpointAddr,
-        EndpointAddr,
-        u32,
-        u32,
-        u16,
-        bool,
-        u32,
-    )> = alloc::vec::Vec::new();
-    tcp_table_in(runtime).for_each_connected(|entry| {
+pub fn flush_delayed_acks_in(runtime: NetRuntimeHandle, now: u64) {
+    let table = tcp_table_in(runtime);
+    let mut pending = alloc::vec::Vec::new();
+    table.for_each_connected(|entry| {
         if let Some(due) = entry.delayed_ack_due(now, DELAYED_ACK_TIMEOUT_MS) {
-            pending.push((
-                due.if_id,
-                due.local,
-                due.remote,
-                due.rcv_nxt,
-                due.snd_nxt,
-                due.window,
-                due.timestamp_enabled,
-                due.timestamp_echo,
-            ));
+            pending.push((due.if_id, due.local, due.remote));
         }
     });
-
-    // Step 2: 収集した接続にACKを送信（ロック解放後）
-    for (if_id, local, remote, rcv_nxt, snd_nxt, window, ts_enabled, ts_ecr) in pending {
+    for (if_id, local, remote) in pending {
+        let _flow = table.lock_ingress(if_id, local, remote);
+        let Some(due) = table
+            .read(if_id, local, remote, |entry| {
+                entry.delayed_ack_due(now, DELAYED_ACK_TIMEOUT_MS)
+            })
+            .flatten()
+        else {
+            continue;
+        };
+        let super::tcb::DelayedAckDue {
+            rcv_nxt,
+            snd_nxt,
+            window,
+            timestamp_enabled: ts_enabled,
+            timestamp_echo: ts_ecr,
+            ..
+        } = due;
         let mut builder = TcpSegmentBuilder::new(local.port(), remote.port())
             .seq(snd_nxt)
             .ack(rcv_nxt)
@@ -775,7 +804,7 @@ pub fn flush_delayed_acks_in(runtime: NetRuntimeHandle) {
             builder = builder
                 .nop()
                 .nop()
-                .timestamp(generate_tcp_timestamp_in(runtime), ts_ecr);
+                .timestamp(generate_tcp_timestamp(), ts_ecr);
         }
 
         if send_control_segment(runtime, if_id, local, remote, builder) {
@@ -875,28 +904,22 @@ fn handle_simultaneous_syn_received(
         seq_num,
         TcpHandshakeOptions {
             peer_ts_val: peer_ts.map(|(peer_ts_val, _)| peer_ts_val),
-            local_ts_val: peer_ts.map(|_| generate_tcp_timestamp_in(runtime)),
+            local_ts_val: peer_ts.map(|_| generate_tcp_timestamp()),
             sack_permitted,
             peer_mss: None,
             peer_window_scale: None,
         },
     );
 
-    // SYN-ACKを送信
-    let mut builder = TcpSegmentBuilder::new(tcb.local.port(), tcb.remote.port())
-        .seq(tcb.snd_una) // 自分の初期ISN
-        .ack(seq_num.wrapping_add(1))
-        .syn()
-        .ack_flag()
-        .window(65535);
-
-    if let Some((peer_ts_val, _)) = peer_ts {
-        builder = builder
-            .nop()
-            .nop()
-            .timestamp(generate_tcp_timestamp_in(runtime), peer_ts_val);
-    }
-
+    let Some(offer) = tcp_table_in(runtime)
+        .read(tcb.if_id, tcb.local, tcb.remote, |entry| {
+            entry.passive_open_syn_ack()
+        })
+        .flatten()
+    else {
+        return;
+    };
+    let builder = syn_ack_segment(tcb.local, tcb.remote, seq_num.wrapping_add(1), offer);
     send_control_segment(runtime, tcb.if_id, tcb.local, tcb.remote, builder);
 }
 
@@ -985,7 +1008,7 @@ fn handle_synchronized_segment(
                 tcb.local,
                 tcb.remote,
                 peer_ts_val,
-                generate_tcp_timestamp_in(runtime),
+                generate_tcp_timestamp(),
             );
         }
     }
@@ -1168,7 +1191,7 @@ fn complete_receive_progress(
                 tcb.local,
                 tcb.remote,
                 new_rcv_nxt,
-                tcp_table_in(runtime).get_current_tick(),
+                crate::time::get_uptime_ms(),
                 timestamp_echo,
             )
             .map(|pending| pending >= DELAYED_ACK_SEGMENTS)
@@ -1528,7 +1551,7 @@ fn handle_syn_ack_received(
         },
         TcpHandshakeOptions {
             peer_ts_val: peer_ts.map(|(peer_ts_val, _)| peer_ts_val),
-            local_ts_val: peer_ts.map(|_| generate_tcp_timestamp_in(runtime)),
+            local_ts_val: peer_ts.map(|_| generate_tcp_timestamp()),
             sack_permitted,
             peer_mss,
             peer_window_scale: peer_ws,
@@ -1684,7 +1707,7 @@ fn process_tcp_new_connection(
             tcp_table_in(runtime).generate_isn(local, remote),
             TcpHandshakeOptions {
                 peer_ts_val: peer_ts.map(|(peer_ts_val, _)| peer_ts_val),
-                local_ts_val: peer_ts.map(|_| generate_tcp_timestamp_in(runtime)),
+                local_ts_val: peer_ts.map(|_| generate_tcp_timestamp()),
                 sack_permitted,
                 peer_mss,
                 peer_window_scale: peer_ws,
@@ -1723,21 +1746,7 @@ fn process_tcp_new_connection(
         log::info!("[TCP] SYN Cookie sent to {} (SYN flood protection)", remote);
     }
 
-    // SYN-ACK送信 (TCPオプション付き)
-    // MSS=1460 (標準的なイーサネットMTU 1500 - IPヘッダ20 - TCPヘッダ20)
-    let mut builder = TcpSegmentBuilder::new(local.port(), remote.port())
-        .seq(syn_ack.isn)
-        .ack(seq_num.wrapping_add(1))
-        .syn()
-        .ack_flag()
-        .window(65535)
-        .syn_options(1460, syn_ack.window_scale, syn_ack.sack_enabled, None);
-
-    // TSopt付きSYN-ACK (RFC 7323 Section 3.2)
-    if let Some((our_ts, peer_ts_val)) = syn_ack.timestamp {
-        builder = builder.nop().nop().timestamp(our_ts, peer_ts_val);
-    }
-
+    let builder = syn_ack_segment(local, remote, seq_num.wrapping_add(1), syn_ack);
     // パケット送信
     send_control_segment(runtime, ingress_if_id, local, remote, builder);
     log::info!("TCP: SYN-ACK sent {} -> {}", local, remote);
@@ -1839,7 +1848,7 @@ fn handle_fin_in_order(
         tcb.local,
         tcb.remote,
         rcv_nxt_at_fin,
-        tcp_table_in(runtime).get_current_tick(),
+        crate::time::get_uptime_ms(),
     ) else {
         return;
     };
@@ -1978,7 +1987,6 @@ fn active_and_simultaneous_open_publish_the_connecting_socket() {
                 if_id,
             ))
             .unwrap();
-        assert!(table.mark_syn_sent(if_id, local, remote));
         let snapshot = || {
             table
                 .read(if_id, local, remote, |entry| {
@@ -2137,4 +2145,64 @@ fn tcp_header_bounds_exclude_frame_padding() {
     let body = parse(15, 61).unwrap().data.unwrap();
     assert_eq!(body.total_len(), 1);
     assert_eq!(body.segments()[0].data(), &[0]);
+}
+
+#[test]
+fn concurrent_copies_of_a_tcp_segment_deliver_once() {
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let table = tcp_table_in(runtime);
+    let if_id = NetIfId(7);
+    let local = EndpointAddr::new([192, 0, 2, 1], 12345);
+    let remote = EndpointAddr::new([192, 0, 2, 2], 80);
+    let socket = Socket::new_tcp_in(runtime, TcpSocketState::Connected);
+    let segment = AckSegment {
+        seq: 4001,
+        ack: 9001,
+        window: 65535,
+        occupies_sequence_space: true,
+    };
+    table
+        .insert(TcpControlBlock::established_from_syncookie(
+            socket.socket_id(),
+            local,
+            remote,
+            segment,
+            1460,
+            if_id,
+        ))
+        .unwrap();
+    let snapshot = || {
+        table
+            .read(if_id, local, remote, |entry| {
+                TcpControlBlockSnapshot::from(entry)
+            })
+            .unwrap()
+    };
+    let header = ParsedTcpHeader {
+        src_port: remote.port(),
+        dst_port: local.port(),
+        seq_num: segment.seq,
+        ack_num: segment.ack,
+        flags: tcp_flags::ACK,
+        window: segment.window,
+        urgent_ptr: 0,
+    };
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let body =
+                    PacketPayload::try_single(packet_fixture_with_data(b"abcdefgh")).unwrap();
+                barrier.wait();
+                process_parsed_tcp_segment(runtime, local, remote, if_id, header, &[], Some(body));
+            });
+        }
+    });
+    assert_eq!(snapshot().rcv_nxt, 4009);
+    assert_eq!(
+        socket.with_inner(|inner| inner.recv_payload_bytes()),
+        Some(8),
+        "TCP queued bytes after overlapping snapshots of one data segment"
+    );
 }

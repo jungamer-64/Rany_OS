@@ -735,14 +735,13 @@ fn reassembled_tcp_preserves_data_across_options(
             if_id,
         ))
         .unwrap();
-    assert!(table.mark_syn_sent(if_id, local, remote));
     let syn_ack = TcpSegmentBuilder::new(remote.port(), local.port())
         .seq(5000)
         .ack(1001)
         .syn()
         .ack_flag()
         .window(65535)
-        .build_checked_packet(remote, local)
+        .build_checked_packet(runtime, remote, local)
         .unwrap();
     process_tcp_window_on(
         runtime,

@@ -11,7 +11,6 @@ use core::task::{Context, Poll};
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::{CommandFuture, CommandReplyTicket, new_command_channel_in};
 use crate::net::runtime::manager::{self, NetIfId};
-use crate::net::runtime::transport::tcp_table_in;
 use crate::net::services::dhcp;
 
 extern crate alloc;
@@ -73,7 +72,7 @@ pub fn lease_remaining_secs(total: u32, obtained_at: u64, now: u64, tick_rate: u
 }
 
 fn snapshot_for_interface_in(runtime: NetRuntimeHandle, if_id: NetIfId) -> DhcpRuntimeState {
-    let now = tcp_table_in(runtime).get_current_tick();
+    let now = crate::time::get_uptime_ms();
     let tick_rate = 1000u64;
     let mut out = unconfigured_snapshot();
 

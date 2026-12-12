@@ -157,10 +157,11 @@ impl RuntimeCommandHandler {
                 }
                 // --- RFC Compliance: Process TCP periodic tasks ---
                 // 1. TCB table maintenance (RTO, TimeWait, FinWait2, etc.)
-                tcp_table_in(runtime).tick(runtime);
+                let now_ms = crate::time::get_uptime_ms();
+                tcp_table_in(runtime).maintain(runtime, now_ms);
                 // 2. Delayed ACK flushing (RFC 1122 Section 4.2.3.2)
                 if has_stack {
-                    crate::net::l4::tcp::tcp_rx::flush_delayed_acks_in(runtime);
+                    crate::net::l4::tcp::tcp_rx::flush_delayed_acks_in(runtime, now_ms);
                 }
                 EventHandleResult::Success
             }

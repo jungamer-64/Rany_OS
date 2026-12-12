@@ -104,6 +104,36 @@ pub(in crate::net::l4::tcp) struct AckSegment {
 }
 
 #[derive(Debug)]
+struct HandshakeTimer {
+    next_ms: u64,
+    interval_ms: u64,
+    expires_ms: u64,
+}
+
+impl HandshakeTimer {
+    fn new(now_ms: u64, lifetime_ms: u64) -> Self {
+        Self {
+            next_ms: now_ms.saturating_add(1000),
+            interval_ms: 1000,
+            expires_ms: now_ms.saturating_add(lifetime_ms),
+        }
+    }
+
+    fn due(&self, now_ms: u64) -> bool {
+        now_ms >= self.next_ms.min(self.expires_ms)
+    }
+
+    fn take_retry(&mut self, now_ms: u64) -> bool {
+        if now_ms < self.next_ms || now_ms >= self.expires_ms {
+            return false;
+        }
+        self.interval_ms = (self.interval_ms * 2).min(60_000);
+        self.next_ms = now_ms.saturating_add(self.interval_ms);
+        true
+    }
+}
+
+#[derive(Debug)]
 struct TcpHandshakeData {
     seq: TcpSequenceSpace,
     rcv_wnd: u16,
@@ -304,14 +334,15 @@ pub(in crate::net::l4::tcp) struct DelayedAckDue {
 }
 
 impl TcpHandshakeData {
-    fn new(isn: u32, nodelay: bool) -> Self {
+    fn new(isn: u32, nodelay: bool, lifetime_ms: u64) -> Self {
         Self {
             seq: TcpSequenceSpace {
-                snd_nxt: isn,
+                snd_nxt: isn.wrapping_add(1),
                 snd_una: isn,
                 rcv_nxt: 0,
             },
             rcv_wnd: 65535,
+            timer: HandshakeTimer::new(crate::time::get_uptime_ms(), lifetime_ms),
             window_scale: WindowScaleOption::default_enabled(),
             mss: 536,
             sack_enabled: false,
@@ -348,7 +379,7 @@ impl TcpHandshakeData {
         let mut congestion = TcpCongestionController::with_iss(self.seq.snd_una);
         congestion.update_mss(self.mss);
         let mut flow_control = FlowController::new();
-        flow_control.update_peer_window(peer_window.bytes);
+        flow_control.update_peer_window(peer_window.bytes, crate::time::get_uptime_ms());
         TcpConnectionData {
             seq: self.seq,
             peer_window,
@@ -378,7 +409,7 @@ impl TcpConnectionData {
         let mut congestion = TcpCongestionController::with_iss(iss);
         congestion.update_mss(mss);
         let mut flow_control = FlowController::new();
-        flow_control.update_peer_window(peer_window.bytes);
+        flow_control.update_peer_window(peer_window.bytes, crate::time::get_uptime_ms());
         Self {
             seq: TcpSequenceSpace {
                 snd_nxt: iss.wrapping_add(1),
@@ -457,7 +488,8 @@ impl TcpConnectionData {
         if self.peer_window.admits_update(segment.seq, segment.ack) {
             self.peer_window
                 .update(window_bytes, segment.seq, segment.ack);
-            self.flow_control.update_peer_window(window_bytes);
+            self.flow_control
+                .update_peer_window(window_bytes, current_time_ms);
         }
         action
     }
@@ -637,7 +669,7 @@ impl TcpControlBlock {
         if_id: NetIfId,
     ) -> Self {
         let mut tcb = Self::closed(socket_id, if_id, local, remote);
-        tcb.state = TcpTcbState::SynSent(TcpHandshakeData::new(isn, nodelay));
+        tcb.state = TcpTcbState::SynSent(TcpHandshakeData::new(isn, nodelay, 183_000));
         tcb
     }
 
@@ -687,10 +719,9 @@ impl TcpControlBlock {
         if_id: NetIfId,
         options: TcpHandshakeOptions,
     ) -> Self {
-        let mut handshake = TcpHandshakeData::new(isn, nodelay);
+        let mut handshake = TcpHandshakeData::new(isn, nodelay, 3_000);
         handshake.seq.rcv_nxt = seq_num.wrapping_add(1);
         handshake.apply_options(options);
-        handshake.seq.snd_nxt = handshake.seq.snd_nxt.wrapping_add(1);
         let mut tcb = Self::closed(socket_id, if_id, local, remote);
         tcb.state = TcpTcbState::SynReceived {
             data: handshake,
@@ -780,8 +811,7 @@ impl TcpControlBlock {
 
     pub fn on_send(&mut self, bytes: u32) {
         if let Some(data) = self.state.connection_data_mut() {
-            let tick = data.last_send_tick;
-            data.congestion.on_send(bytes, tick);
+            data.congestion.on_send(bytes, crate::time::get_uptime_ms());
             data.delayed_ack_pending = 0;
         }
     }
@@ -807,7 +837,10 @@ impl TcpControlBlock {
 
 const TCB_BUCKET_COUNT: usize = 1024;
 
+const INGRESS_STRIPES: usize = 128;
+
 pub struct TcbTable {
+    ingress: [PoisonLock<()>; INGRESS_STRIPES],
     storage: PoisonLock<Option<TcbStorage>>,
     seq_counter: AtomicU32,
     total_count: AtomicUsize,
@@ -938,6 +971,7 @@ impl TcbStorage {
 impl TcbTable {
     pub const fn new() -> Self {
         Self {
+            ingress: [const { PoisonLock::new(()) }; INGRESS_STRIPES],
             storage: PoisonLock::new(None),
             seq_counter: AtomicU32::new(0),
             total_count: AtomicUsize::new(0),
@@ -998,7 +1032,7 @@ impl TcbTable {
         data.extend_from_slice(&client_isn.to_be_bytes());
 
         // 5ビットのタイムスタンプ（分単位、32分でループ）
-        let time_bits = ((self.current_tick.load(Ordering::Relaxed) / 60000) & 0x1F) as u32;
+        let time_bits = ((crate::time::get_uptime_ms() / 60000) & 0x1F) as u32;
         data.extend_from_slice(&time_bits.to_be_bytes());
 
         // HMAC-SHA256 でハッシュ生成 (RFC 4987)
@@ -1027,7 +1061,7 @@ impl TcbTable {
         let mss_idx = (cookie & 0x07) as u8;
         let time_bits_received = (cookie >> 3) & 0x1F;
 
-        let current_tick = self.current_tick.load(Ordering::Relaxed);
+        let current_tick = crate::time::get_uptime_ms();
         let time_bits_now = (current_tick / 60000) & 0x1F;
 
         // タイムスタンプ有効期限チェック（最大数分間）
@@ -1063,7 +1097,7 @@ impl TcbTable {
 
         // ISN = M + F(local, remote, secret)
         // M: 4マイクロ秒精度のタイマー (ここでは tick * 250 で近似)
-        let m = (self.current_tick.load(Ordering::Relaxed) as u32).wrapping_mul(250);
+        let m = (crate::time::get_uptime_ms() as u32).wrapping_mul(250);
 
         let mut data = Vec::with_capacity(64);
         data.extend_from_slice(&local.as_bytes());
@@ -1078,6 +1112,95 @@ impl TcbTable {
 
         let counter = self.seq_counter.fetch_add(1, Ordering::Relaxed);
         m.wrapping_add(hash_f).wrapping_add(counter)
+    }
+
+    // A reassembled segment can arrive on a different worker from ordinary
+    // traffic. Serialize before reading sequence state, never under a socket
+    // or table lock. No entry borrow crosses socket delivery or transmission.
+    pub(super) fn lock_ingress(
+        &self,
+        if_id: NetIfId,
+        local: EndpointAddr,
+        remote: EndpointAddr,
+    ) -> impl Drop + '_ {
+        let bucket = TcbStorage::bucket_for(TcpFlowKey::new(if_id, local, remote));
+        self.ingress[bucket % INGRESS_STRIPES]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn maintain(&self, runtime: NetRuntimeHandle, now_ms: u64) {
+        use super::termination::{TcpTermination, finish_connection_in};
+
+        super::retransmit::check_retransmit_timeouts(runtime, now_ms);
+        self.maintain_handshakes(runtime, now_ms);
+        self.schedule_pending_sends(runtime, now_ms);
+        for removed in self.scavenge_time_wait(now_ms) {
+            finish_connection_in(runtime, removed, TcpTermination::Completed);
+        }
+        for removed in self.scavenge_fin_wait_2(now_ms) {
+            finish_connection_in(runtime, removed, TcpTermination::Completed);
+        }
+    }
+
+    fn maintain_handshakes(&self, runtime: NetRuntimeHandle, now_ms: u64) {
+        use super::tcp_rx::{active_syn, send_control_segment, syn_ack_segment};
+        use super::termination::{TcpTermination, finish_connection_in};
+
+        let due: Vec<_> = {
+            let guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(storage) = guard.as_ref() else {
+                return;
+            };
+            storage
+                .entries
+                .iter()
+                .filter(|item| {
+                    item.entry
+                        .state
+                        .handshake_data()
+                        .is_some_and(|data| data.timer.due(now_ms))
+                })
+                .map(|item| item.key)
+                .collect()
+        };
+        for TcpFlowKey {
+            if_id,
+            local,
+            remote,
+        } in due
+        {
+            let _flow = self.lock_ingress(if_id, local, remote);
+            if let Some(removed) = self.remove_matching(if_id, local, remote, |entry| {
+                entry
+                    .state
+                    .handshake_data()
+                    .is_some_and(|data| now_ms >= data.timer.expires_ms)
+            }) {
+                finish_connection_in(runtime, removed, TcpTermination::TimedOut);
+                continue;
+            }
+            let mut retry = None;
+            self.mutate_entry(if_id, local, remote, |entry| {
+                let Some(data) = entry.state.handshake_data_mut() else {
+                    return;
+                };
+                if !data.timer.take_retry(now_ms) {
+                    return;
+                }
+                let seq = data.seq;
+                retry = if entry.is_syn_received() {
+                    entry
+                        .passive_open_syn_ack()
+                        .map(|offer| syn_ack_segment(local, remote, seq.rcv_nxt, offer))
+                } else {
+                    Some(active_syn(local, remote, seq.snd_una))
+                };
+            });
+            if let Some(segment) = retry {
+                send_control_segment(runtime, if_id, local, remote, segment);
+            }
+        }
     }
 
     /// Remove up to `limit` TCBs selected by `expired`, keeping the table
@@ -1113,11 +1236,10 @@ impl TcbTable {
     }
 
     fn scavenge_fin_wait_2(&self, current_tick: u64) -> Vec<TcpControlBlock> {
-        const FIN_WAIT_2_TIMEOUT_TICKS: u64 = 60_000;
+        const FIN_WAIT_2_TIMEOUT_MS: u64 = 60_000;
         const MAX_SCAVENGE_FIN_WAIT_2: usize = 128;
         self.remove_expired(MAX_SCAVENGE_FIN_WAIT_2, |entry| {
-            entry.is_state(TcpConnectionState::FinWait2)
-                && current_tick.saturating_sub(entry.last_send_tick()) > FIN_WAIT_2_TIMEOUT_TICKS
+            matches!(&entry.state, TcpTcbState::FinWait2(_, since) if current_tick.saturating_sub(*since) > FIN_WAIT_2_TIMEOUT_MS)
         })
     }
 
@@ -1180,11 +1302,10 @@ impl TcbTable {
     }
 
     fn scavenge_time_wait(&self, current_tick: u64) -> Vec<TcpControlBlock> {
-        const TIME_WAIT_TIMEOUT_TICKS: u64 = 240_000;
+        const TIME_WAIT_TIMEOUT_MS: u64 = 240_000;
         const MAX_SCAVENGE_TIME_WAIT: usize = 256;
         self.remove_expired(MAX_SCAVENGE_TIME_WAIT, |entry| {
-            entry.is_state(TcpConnectionState::TimeWait)
-                && current_tick.saturating_sub(entry.last_send_tick()) > TIME_WAIT_TIMEOUT_TICKS
+            matches!(&entry.state, TcpTcbState::TimeWait(_, since) if current_tick.saturating_sub(*since) > TIME_WAIT_TIMEOUT_MS)
         })
     }
 
@@ -1596,10 +1717,11 @@ impl TcbTable {
 
             let old = core::mem::replace(&mut entry.state, TcpTcbState::Closed);
             entry.state = match old {
-                TcpTcbState::FinWait1(data) if fin_acked => TcpTcbState::FinWait2(data),
-                TcpTcbState::Closing(mut data) if fin_acked => {
-                    data.last_send_tick = current_time_ms;
-                    TcpTcbState::TimeWait(data)
+                TcpTcbState::FinWait1(data) if fin_acked => {
+                    TcpTcbState::FinWait2(data, current_time_ms)
+                }
+                TcpTcbState::Closing(data) if fin_acked => {
+                    TcpTcbState::TimeWait(data, current_time_ms)
                 }
                 TcpTcbState::LastAck(_) if fin_acked => {
                     should_remove = true;
@@ -1682,15 +1804,14 @@ impl TcbTable {
                     );
                     TcpTcbState::Closing(data)
                 }
-                TcpTcbState::FinWait2(mut data) => {
-                    data.last_send_tick = current_tick;
+                TcpTcbState::FinWait2(data, _) => {
                     should_ack = true;
                     log::info!(
                         "[TCP] FIN received in FIN_WAIT_2: {} <- {} -> TIME_WAIT",
                         entry.local,
                         entry.remote
                     );
-                    TcpTcbState::TimeWait(data)
+                    TcpTcbState::TimeWait(data, current_tick)
                 }
                 other => {
                     should_ack = true;
@@ -1730,7 +1851,8 @@ impl TcbTable {
         self.mutate_entry(if_id, local, remote, |entry| {
             entry.on_send(bytes);
             if probe && let Some(data) = entry.state.connection_data_mut() {
-                data.flow_control.on_probe_sent(self.get_current_tick());
+                data.flow_control
+                    .on_probe_sent(crate::time::get_uptime_ms());
             }
             if let Some(seq) = entry.state.sequence_mut() {
                 seq.snd_nxt = seq.snd_nxt.wrapping_add(bytes);
@@ -1978,7 +2100,6 @@ pub mod tests {
             TEST_IF,
         );
         table.insert(tcb).expect("insert syn-sent tcb");
-        assert!(table.mark_syn_sent(TEST_IF, local, remote));
 
         assert!(table.establish_from_syn_ack(
             TEST_IF,
@@ -2066,7 +2187,6 @@ pub mod tests {
             TEST_IF,
         );
         table.insert(tcb).expect("insert syn-sent tcb");
-        assert!(table.mark_syn_sent(TEST_IF, local, remote));
         assert!(table.establish_from_syn_ack(
             TEST_IF,
             local,
@@ -2113,7 +2233,6 @@ pub mod tests {
                 socket_id, local, remote, 9000, false, TEST_IF,
             ))
             .expect("insert syn-sent tcb");
-        assert!(table.mark_syn_sent(TEST_IF, local, remote));
         assert!(table.establish_from_syn_ack(
             TEST_IF,
             local,
@@ -2470,5 +2589,137 @@ pub mod tests {
         assert_eq!(tcp_flags::ACK, 0x10);
         let syn_ack = tcp_flags::SYN | tcp_flags::ACK;
         assert_eq!(syn_ack, 0x12);
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+    use crate::net::l4::socket::{Socket, TcpSocketState};
+    use crate::net::runtime::context::tests::runtime_fixture;
+    use crate::net::runtime::transport::tcp_table_in;
+    const IF: NetIfId = NetIfId(7);
+    const LOCAL: EndpointAddr = EndpointAddr::new([192, 0, 2, 1], 12345);
+    const REMOTE: EndpointAddr = EndpointAddr::new([192, 0, 2, 2], 80);
+    fn standard_ack(ack: u32) -> AckSegment {
+        AckSegment {
+            seq: 4000,
+            ack,
+            window: 65535,
+            occupies_sequence_space: false,
+        }
+    }
+    fn establish(table: &TcbTable) {
+        table
+            .insert(TcpControlBlock::start_connect(
+                SocketId::from_raw(4),
+                LOCAL,
+                REMOTE,
+                9000,
+                false,
+                IF,
+            ))
+            .unwrap();
+        assert!(table.establish_from_syn_ack(
+            IF,
+            LOCAL,
+            REMOTE,
+            standard_ack(9001),
+            TcpHandshakeOptions::default()
+        ));
+    }
+    #[test]
+    fn delayed_ack_uses_elapsed_milliseconds() {
+        let runtime = runtime_fixture();
+        let table = tcp_table_in(runtime);
+        establish(table);
+        assert_eq!(
+            table.record_receive_progress_with_delayed_ack(IF, LOCAL, REMOTE, 4002, 70_000, None),
+            Some(1)
+        );
+        let due = |now| {
+            table
+                .read(IF, LOCAL, REMOTE, |tcb| {
+                    tcb.delayed_ack_due(now, 200).is_some()
+                })
+                .unwrap()
+        };
+        assert!(!due(70_199));
+        assert!(due(70_200));
+    }
+    #[test]
+    fn lone_passive_open_expires() {
+        let runtime = runtime_fixture();
+        let table = tcp_table_in(runtime);
+        table
+            .insert(TcpControlBlock::passive_open(
+                SocketId::from_raw(3),
+                LOCAL,
+                REMOTE,
+                9000,
+                4000,
+                false,
+                IF,
+                TcpHandshakeOptions::default(),
+            ))
+            .unwrap();
+        let start = crate::time::get_uptime_ms();
+        table.maintain_handshakes(runtime, start + 999);
+        assert_eq!(table.syn_recv_count(), 1);
+        table.maintain_handshakes(runtime, start + 3000);
+        assert_eq!(table.syn_recv_count(), 0);
+    }
+    #[test]
+    fn fin_wait_2_survives_first_tick_after_fin_ack() {
+        let table = TcbTable::new();
+        establish(&table);
+        let fin = table.begin_close(IF, LOCAL, REMOTE).unwrap();
+        table
+            .record_ack_and_close_progress(IF, LOCAL, REMOTE, standard_ack(fin.seq + 1), 70_000)
+            .unwrap();
+        assert_eq!(
+            table.read(IF, LOCAL, REMOTE, |tcb| tcb.state()),
+            Some(TcpConnectionState::FinWait2)
+        );
+        assert!(
+            table.scavenge_fin_wait_2(70_001).is_empty(),
+            "new FIN-WAIT-2 TCB was removed"
+        );
+        assert_eq!(table.scavenge_fin_wait_2(130_001).len(), 1);
+    }
+    #[test]
+    fn unanswered_syn_eventually_finishes() {
+        let runtime = runtime_fixture();
+        let table = tcp_table_in(runtime);
+        let socket = Socket::new_registered_tcp_in(runtime, TcpSocketState::Connecting);
+        table
+            .insert(TcpControlBlock::start_connect(
+                socket.socket_id(),
+                LOCAL,
+                REMOTE,
+                9000,
+                false,
+                IF,
+            ))
+            .unwrap();
+        let now = crate::time::get_uptime_ms();
+        table.maintain_handshakes(runtime, now + 999);
+        table.maintain_handshakes(runtime, now + 183_000);
+        assert_eq!(
+            socket.with_inner(|inner| inner.last_error),
+            Some(Some(crate::net::l4::types::EndpointError::Timeout))
+        );
+        assert_eq!(table.read(IF, LOCAL, REMOTE, |tcb| tcb.state()), None);
+    }
+
+    #[test]
+    fn syn_backoff_is_relative_to_the_send_even_after_late_maintenance() {
+        let mut timer = HandshakeTimer::new(90_000, 183_000);
+        assert!(!timer.take_retry(90_999));
+        for now in [91_000, 93_100, 97_100, 105_100, 121_100, 153_100, 213_100] {
+            assert!(timer.take_retry(now));
+            assert!(!timer.take_retry(now + 1));
+        }
+        assert!(!timer.take_retry(273_100));
     }
 }

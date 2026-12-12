@@ -74,7 +74,7 @@ impl Fixture {
     /// An ESTABLISHED connection whose socket is held by its application
     /// handle. The fixture assembles the transmit state an established
     /// connection owns.
-    fn established(local_port: u16) -> Self {
+    fn connecting(local_port: u16) -> Self {
         let runtime = crate::net::runtime::create_runtime().expect("close runtime");
         let current = crate::cpu::CurrentCpu::acquire().expect("close CPU");
         let resources =
@@ -100,21 +100,30 @@ impl Fixture {
                 IF_ID,
             ))
             .expect("connection TCB");
-        assert!(table.mark_syn_sent(IF_ID, local, remote));
-        let fixture = Self {
+        Self {
             runtime,
             resources,
             socket,
             local,
             remote,
-        };
+        }
+    }
+
+    fn established(local_port: u16) -> Self {
+        let fixture = Self::connecting(local_port);
+        let Self {
+            runtime,
+            local,
+            remote,
+            ..
+        } = fixture;
         let syn_ack = TcpSegmentBuilder::new(remote.port(), local.port())
             .seq(PEER_ISN)
             .ack(LOCAL_ISN + 1)
             .syn()
             .ack_flag()
             .window(65535)
-            .build_checked_packet(remote, local)
+            .build_checked_packet(runtime, remote, local)
             .expect("SYN-ACK");
         process_tcp_window_on(
             runtime,
@@ -155,7 +164,7 @@ impl Fixture {
             builder = builder.payload_packet(payload);
         }
         let segment = builder
-            .build_checked_packet(self.remote, self.local)
+            .build_checked_packet(self.runtime, self.remote, self.local)
             .expect("peer TCP segment");
         process_tcp_window_on(
             self.runtime,
@@ -175,7 +184,7 @@ impl Fixture {
             .ack(ack)
             .ack_flag()
             .window(window)
-            .build_checked_packet(self.remote, self.local)
+            .build_checked_packet(self.runtime, self.remote, self.local)
             .expect("peer window ACK");
         process_tcp_window_on(
             self.runtime,
@@ -245,6 +254,24 @@ fn overlapping_data_precedes_queued_fin() {
 /// the socket to the runtime, which sends the queued data and then the FIN.
 /// The peer's ACK of the FIN ends the TCB and unregisters the socket.
 pub fn tcp_close_hands_connection_to_runtime_until_fin_ack_smoke() -> bool {
+    {
+        let pending = Fixture::connecting(58_103);
+        let table = tcp_table_in(pending.runtime);
+        let now = crate::time::get_uptime_ms();
+        table.maintain(pending.runtime, now + 1_000);
+        let retry = pending.take_segments();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].seq(), LOCAL_ISN);
+        assert_eq!(retry[0].flags(), tcp_flags::SYN);
+        table.maintain(pending.runtime, now + 1_001);
+        assert!(pending.take_segments().is_empty());
+        table.maintain(pending.runtime, now + 183_000);
+        assert!(pending.tcb_state().is_none());
+        assert_eq!(
+            pending.socket.with_inner(|inner| inner.last_error),
+            Some(Some(crate::net::l4::types::EndpointError::Timeout))
+        );
+    }
     overlapping_data_precedes_queued_fin();
     let fixture = Fixture::established(58_100);
     fixture.peer_segment(
@@ -329,9 +356,8 @@ pub fn tcp_drop_without_close_resets_connection_smoke() -> bool {
 
 /// A full peer window does not prevent local admission. A persist probe and
 /// the reopening ACK drive all queued bytes without another application send.
-pub fn tcp_zero_window_send_and_resume_smoke() -> bool {
+pub async fn tcp_zero_window_send_and_resume_smoke() -> bool {
     use core::future::Future;
-    use core::sync::atomic::Ordering;
     use core::task::{Context, Poll, Waker};
 
     let fixture = Fixture::established(58_102);
@@ -346,8 +372,8 @@ pub fn tcp_zero_window_send_and_resume_smoke() -> bool {
     assert!(fixture.take_segments().is_empty());
 
     let table = tcp_table_in(fixture.runtime);
-    table.current_tick.store(500, Ordering::Relaxed);
-    table.tick(fixture.runtime);
+    crate::task::sleep_ms(510).await.expect("persist timeout");
+    table.maintain(fixture.runtime, crate::time::get_uptime_ms());
     fixture.drive_data_ready();
     let probe = fixture.take_segments();
     assert_eq!(probe.len(), 1);

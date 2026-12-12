@@ -51,7 +51,7 @@ impl RuntimeCommandHandler {
                 let Some((tcb, probe)) = tcb_table.read_by_socket_id(fd, |entry| {
                     (
                         TcpControlBlockSnapshot::from(entry),
-                        entry.zero_window_probe_due(tcb_table.get_current_tick()),
+                        entry.zero_window_probe_due(crate::time::get_uptime_ms()),
                     )
                 }) else {
                     return Ok(None);
@@ -94,7 +94,7 @@ impl RuntimeCommandHandler {
                     .window(tcb.advertised_recv_window());
                 if tcb.ts_enabled {
                     builder = builder.nop().nop().timestamp(
-                        crate::net::l4::tcp::tcp_rx::generate_tcp_timestamp_in(runtime),
+                        crate::net::l4::tcp::tcp_rx::generate_tcp_timestamp(),
                         tcb.ts_ecr,
                     );
                 }
@@ -116,7 +116,7 @@ impl RuntimeCommandHandler {
                         let data_len = payload.total_len() as u32;
                         match builder
                             .payload_packet(payload)
-                            .build_checked_packet(local, remote)
+                            .build_checked_packet(runtime, local, remote)
                         {
                             Ok(segment) => Ok(Some((data_len, segment))),
                             Err((error, payload)) => {
@@ -195,7 +195,7 @@ impl RuntimeCommandHandler {
                 .window(tcb.advertised_recv_window());
             if tcb.ts_enabled {
                 builder = builder.nop().nop().timestamp(
-                    crate::net::l4::tcp::tcp_rx::generate_tcp_timestamp_in(runtime),
+                    crate::net::l4::tcp::tcp_rx::generate_tcp_timestamp(),
                     tcb.ts_ecr,
                 );
             }
@@ -209,7 +209,7 @@ impl RuntimeCommandHandler {
                 tcb.snd_nxt,
                 || {
                     builder
-                        .build_checked_packet(local, remote)
+                        .build_checked_packet(runtime, local, remote)
                         .map(|segment| Some((1, segment)))
                         .map_err(|(error, _)| error)
                 },
@@ -415,19 +415,8 @@ impl RuntimeCommandHandler {
             return EventHandleResult::ProtocolError(EndpointError::ResourceExhausted);
         }
 
-        let syn_segment = TcpSegmentBuilder::new(local_port, remote.port())
-            .seq(isn)
-            .syn()
-            .window(65535)
-            .syn_options(
-                1460,
-                Some(crate::net::l4::tcp::window_scale::DEFAULT_WINDOW_SCALE),
-                true,
-                Some(crate::net::l4::tcp::tcp_rx::generate_tcp_timestamp_in(
-                    runtime,
-                )),
-            )
-            .build_checked_packet(local_addr, remote);
+        let syn_segment = crate::net::l4::tcp::tcp_rx::active_syn(local_addr, remote, isn)
+            .build_checked_packet(runtime, local_addr, remote);
 
         let syn_segment = match syn_segment {
             Ok(segment) => segment,
@@ -443,8 +432,6 @@ impl RuntimeCommandHandler {
                 _ => EndpointError::Internal,
             });
         }
-
-        let _ = tcb_table.mark_syn_sent(resolved_if, local_addr, remote);
 
         log::info!("TCP: SYN sent {} -> {} (seq={})", local_addr, remote, isn);
         EventHandleResult::Success

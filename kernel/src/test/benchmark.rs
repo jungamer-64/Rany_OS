@@ -477,7 +477,7 @@ fn verify_tcp_segment_vectors(runtime: NetRuntimeHandle) -> Result<(), &'static 
                     .window(4096)
                     .mss(1460)
                     .payload_packet(payload)
-                    .build_checked_packet(local, remote)
+                    .build_checked_packet(runtime, local, remote)
                     .map_err(|_| "TCP vector segment construction")?;
                 let view = crate::net::payload::PacketPayloadView::new(&segment);
                 if segment.total_len() != 29
@@ -782,9 +782,6 @@ impl TcpRxPeer {
             true,
             if_id,
         ))?;
-        if !table.mark_syn_sent(if_id, local, remote) {
-            return Err("benchmark TCP SYN state unavailable");
-        }
         state.submit_rx_frame(&self.frame(PeerSegment::SynAck)?)?;
         drain()?;
         if table.read(if_id, local, remote, TcpControlBlock::state)
@@ -1041,7 +1038,7 @@ async fn send_benchmark_tcp_burst(
                 .ack_flag()
                 .psh()
                 .payload_packet(payload)
-                .build_checked_packet(local, remote)
+                .build_checked_packet(runtime, local, remote)
                 .map_err(|_| "network benchmark TCP segment construction failed")?;
             expected.push_back(start..end);
             segments.push(segment);

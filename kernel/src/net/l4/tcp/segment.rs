@@ -186,7 +186,7 @@ impl TcpSegmentBuilder {
         }
     }
 
-    /// A failed construction returns the original body, if any.
+    #[cfg(feature = "qemu-test-export")]
     pub fn build_packet(self) -> Result<PacketPayload, (EndpointError, Option<PacketPayload>)> {
         self.build_packet_with(crate::net::payload::alloc_packet_with_headroom)
     }
@@ -257,6 +257,7 @@ impl TcpSegmentBuilder {
 
     pub fn build_checked_packet(
         mut self,
+        runtime: crate::net::runtime::NetRuntimeHandle,
         local: EndpointAddr,
         remote: EndpointAddr,
     ) -> Result<PacketPayload, (EndpointError, Option<PacketPayload>)> {
@@ -268,7 +269,9 @@ impl TcpSegmentBuilder {
             };
             return Err((EndpointError::InvalidArgument, body));
         }
-        let mut payload = self.build_packet()?;
+        let mut payload = self.build_packet_with(|len, headroom| {
+            crate::net::payload::alloc_packet_with_headroom_in(runtime, len, headroom)
+        })?;
         if let Some((src_v4, dst_v4)) = endpoint_ipv4_pair(local, remote) {
             Self::calculate_checksum(&mut payload, src_v4, dst_v4);
             return Ok(payload);

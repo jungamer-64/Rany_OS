@@ -114,10 +114,11 @@ impl FlowController {
     }
 
     /// 相手の広告ウィンドウ更新
-    pub fn update_peer_window(&mut self, window: u32) {
+    pub fn update_peer_window(&mut self, window: u32, now_ms: u64) {
         let prev = self.peer_window;
         self.peer_window = window;
         if (prev == 0) != (window == 0) {
+            self.last_probe_tick = now_ms;
             self.probe_count = 0;
         }
     }

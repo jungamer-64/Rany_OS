@@ -9,7 +9,6 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
-use crate::net::runtime::transport::tcp_table_in;
 
 /// Each CPU drains its own command queue. The stack guard ends at the
 /// batch boundary, before a full batch yields or the worker awaits more work.
@@ -41,10 +40,7 @@ pub(crate) async fn runtime_command_task_in(
                 let Some(event) = next.take().or_else(|| resources.command_queue.recv()) else {
                     break;
                 };
-                process_handle_result(
-                    runtime,
-                    handler.dispatch(runtime, event, stack.as_deref_mut()),
-                );
+                process_handle_result(handler.dispatch(runtime, event, stack.as_deref_mut()));
                 count += 1;
             }
             count
@@ -56,7 +52,7 @@ pub(crate) async fn runtime_command_task_in(
 }
 
 /// イベント処理結果の共通対応
-fn process_handle_result(runtime: NetRuntimeHandle, result: EventHandleResult) {
+fn process_handle_result(result: EventHandleResult) {
     match result {
         EventHandleResult::Success => {}
         EventHandleResult::SocketNotFound(fd) => {
@@ -65,7 +61,7 @@ fn process_handle_result(runtime: NetRuntimeHandle, result: EventHandleResult) {
         EventHandleResult::ProtocolError(e) => {
             static PROTO_ERR_COUNT: AtomicU32 = AtomicU32::new(0);
             static PROTO_ERR_LAST_LOG: AtomicU64 = AtomicU64::new(0);
-            let now = tcp_table_in(runtime).get_current_tick();
+            let now = crate::time::get_uptime_ms();
             let last = PROTO_ERR_LAST_LOG.load(Ordering::Relaxed);
             if now.saturating_sub(last) >= 5000 {
                 let suppressed = PROTO_ERR_COUNT.swap(0, Ordering::Relaxed);

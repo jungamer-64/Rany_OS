@@ -40,7 +40,7 @@ pub fn tcp_retransmit_queue_rejection_and_return_smoke() -> bool {
     let payload = TcpSegmentBuilder::new(local.port(), remote.port())
         .seq(100)
         .syn()
-        .build_checked_packet(local, remote)
+        .build_checked_packet(runtime, local, remote)
         .expect("retransmit packet");
     let backing = payload.segments()[0].data().as_ptr();
     assert_eq!(
@@ -106,7 +106,7 @@ pub fn tcp_retransmit_ack_before_completion_smoke() -> bool {
     let payload = TcpSegmentBuilder::new(local.port(), remote.port())
         .seq(200)
         .syn()
-        .build_checked_packet(local, remote)
+        .build_checked_packet(runtime, local, remote)
         .expect("ACK packet");
     let backing = payload.segments()[0].data().as_ptr();
     assert_eq!(
