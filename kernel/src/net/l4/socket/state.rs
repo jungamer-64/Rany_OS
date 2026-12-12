@@ -314,12 +314,13 @@ pub(crate) struct ReceivedDatagram {
     pub if_id: NetIfId,
     pub source: EndpointAddr,
     pub ttl: u8,
-    pub payload: PacketPayload,
+    pub payload: crate::net::l4::udp::UdpPayload,
 }
 
 pub(crate) struct UdpSocketEntry {
     pub state: UdpSocketState,
     pub pending_packets: VecDeque<ReceivedDatagram>,
+    pub waiters: UdpWaiters,
     pub ttl: u8,
     pub grant: Option<crate::security::capability::TokenUse<'static>>,
 }

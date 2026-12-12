@@ -280,7 +280,6 @@ impl Socket {
                 {
                     return Err(EndpointError::BufferFull);
                 }
-                udp.ttl = ttl;
                 udp.pending_packets.push_back(ReceivedDatagram {
                     if_id,
                     source: addr,
@@ -366,22 +365,6 @@ impl Socket {
     pub fn try_recv_udp_payload(&self) -> SocketResult<(NetIfId, EndpointAddr, u8, PacketPayload)> {
         self.with_inner_mut(Self::dequeue_udp_payload)
             .unwrap_or(Err(EndpointError::NotFound))
-    }
-
-    pub(in crate::net::l4) fn poll_recv_udp_payload(
-        &self,
-        waker: &Waker,
-    ) -> Poll<SocketResult<(NetIfId, EndpointAddr, u8, PacketPayload)>> {
-        self.with_inner_mut(|inner| match Self::dequeue_udp_payload(inner) {
-            Err(EndpointError::Timeout) => {
-                // Delivery and close use the same socket guard. A notification
-                // cannot reach a previous waiter after this poll sees an empty queue.
-                inner.recv_waker.register(waker);
-                Poll::Pending
-            }
-            result => Poll::Ready(result),
-        })
-        .unwrap_or(Poll::Ready(Err(EndpointError::NotFound)))
     }
 
     pub(crate) fn close_immediate(&self) -> SocketResult<()> {

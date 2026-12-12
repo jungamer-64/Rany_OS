@@ -408,7 +408,7 @@ pub(crate) enum PendingIpv6Payload {
         src_port: u16,
         dst_port: u16,
         hop_limit: u8,
-        data: PacketPayload,
+        data: crate::net::l4::udp::UdpPayload,
     },
     Tcp {
         segment: crate::net::runtime::device::TxBody,
@@ -504,7 +504,7 @@ pub(crate) enum PendingIpv4Payload {
         src_port: u16,
         dst_port: u16,
         ttl: u8,
-        data: PacketPayload,
+        data: crate::net::l4::udp::UdpPayload,
     },
     Tcp {
         ttl: u8,

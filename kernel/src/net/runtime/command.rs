@@ -57,7 +57,8 @@ pub(crate) enum TransportCommand {
     },
     UdpSendTo {
         socket_id: SocketId,
-        payload: PacketPayload,
+        reply: CommandReplyTicket<Result<usize, crate::net::types::NetworkError>>,
+        payload: crate::net::l4::udp::UdpPayload,
         remote: EndpointAddr,
     },
     RawSend(RawSendCommand),

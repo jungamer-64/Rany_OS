@@ -15,7 +15,6 @@ use crate::net::l4::socket::{
 use crate::net::l4::types::EndpointError;
 use crate::net::payload::OwnedPayloadWindow;
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::command::CommandDispatch;
 use crate::net::runtime::manager::NetIfId;
 use crate::net::types::InterfaceScope;
 use crate::net::types::NetworkError;
@@ -307,7 +306,7 @@ impl UdpEndpoint {
         }
     }
 
-    pub fn try_recv(&self) -> Option<(NetIfId, UdpAddr, u8, PacketPayload)> {
+    pub fn try_recv(&self) -> Option<(NetIfId, UdpAddr, u8, UdpPayload)> {
         self.socket
             .try_recv_udp_payload()
             .ok()
@@ -358,16 +357,6 @@ impl UdpEndpoint {
         }
     }
 
-    pub fn send(&self, payload: PacketPayload, dst: UdpAddr) -> UdpSendFuture {
-        let payload_len = payload.total_len();
-        UdpSendFuture {
-            socket: self.socket,
-            payload: Some(payload),
-            payload_len,
-            dst: socket_addr_from_udp(dst),
-            dispatch: CommandDispatch::new_in(self.runtime),
-        }
-    }
 }
 
 impl Drop for UdpEndpoint {
@@ -378,10 +367,11 @@ impl Drop for UdpEndpoint {
 
 pub struct UdpRecvFuture {
     socket: Socket,
+    waiter: Option<UdpWaiterId>,
 }
 
 impl Future for UdpRecvFuture {
-    type Output = Option<(NetIfId, UdpAddr, u8, PacketPayload)>;
+    type Output = Option<(NetIfId, UdpAddr, u8, UdpPayload)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.socket.poll_recv_udp_payload(cx.waker()).map(|result| {
@@ -389,48 +379,6 @@ impl Future for UdpRecvFuture {
                 (if_id, udp_addr_from_socket(addr), ttl, payload)
             })
         })
-    }
-}
-
-pub struct UdpSendFuture {
-    socket: Socket,
-    payload: Option<PacketPayload>,
-    payload_len: usize,
-    dst: EndpointAddr,
-    dispatch: CommandDispatch,
-}
-
-impl Future for UdpSendFuture {
-    type Output = Result<usize, NetworkError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-
-        {
-            let Some(is_bound) = this.socket.with_inner(|inner| inner.is_udp_bound()) else {
-                return Poll::Ready(Err(NetworkError::Unknown));
-            };
-            if !is_bound {
-                return Poll::Ready(Err(NetworkError::ConnectionClosed));
-            }
-        }
-
-        match this.dispatch.poll(cx, || {
-            crate::net::runtime::command::RuntimeCommand::Transport(
-                crate::net::runtime::command::TransportCommand::UdpSendTo {
-                    socket_id: this.socket.socket_id(),
-                    payload: this
-                        .payload
-                        .take()
-                        .expect("UdpSendFuture payload already dispatched"),
-                    remote: this.dst,
-                },
-            )
-        }) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(this.payload_len)),
-            Poll::Ready(Err(err)) => Poll::Ready(Err(socket_error_to_network(err))),
-            Poll::Pending => Poll::Pending,
-        }
     }
 }
 
