@@ -3,9 +3,10 @@
 // ============================================================================
 //! Transport-layer state owned by a network runtime.
 
-use crate::net::l4::tcp::ooo_queue::OooRuntimeState;
+use crate::net::l4::tcp::ooo_queue::MAX_OOO_SLOTS;
 use crate::net::l4::tcp::retransmit::RetransmitRuntimeState;
 use crate::net::l4::tcp::tcb::TcbTable;
+use crate::net::payload::RxSlotBudget;
 use crate::net::runtime::NetRuntimeHandle;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -27,7 +28,7 @@ impl TransportState {
 
 pub(crate) struct TcpRuntimeState {
     tcbs: TcbTable,
-    ooo: OooRuntimeState,
+    ooo: RxSlotBudget,
     retransmit: RetransmitRuntimeState,
     initialized: AtomicBool,
 }
@@ -36,7 +37,7 @@ impl TcpRuntimeState {
     const fn new() -> Self {
         Self {
             tcbs: TcbTable::new(),
-            ooo: OooRuntimeState::new(),
+            ooo: RxSlotBudget::new(MAX_OOO_SLOTS),
             retransmit: RetransmitRuntimeState::new(),
             initialized: AtomicBool::new(false),
         }
@@ -46,7 +47,7 @@ impl TcpRuntimeState {
         &self.tcbs
     }
 
-    pub(crate) const fn ooo(&self) -> &OooRuntimeState {
+    pub(crate) const fn ooo(&self) -> &RxSlotBudget {
         &self.ooo
     }
 

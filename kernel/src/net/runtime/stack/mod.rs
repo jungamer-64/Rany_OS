@@ -271,6 +271,7 @@ pub struct NetworkStack {
 
 /// Per-interface stack state used by multi-interface APIs.
 pub struct InterfaceStackState {
+    ipv6_fragments: &'static crate::net::payload::RxSlotBudget,
     config: NetworkConfig,
     ethernet: EthernetProcessor,
     ipv4: Ipv4Processor,
@@ -288,13 +289,17 @@ pub struct InterfaceStackState {
 }
 
 impl InterfaceStackState {
-    pub fn new(config: NetworkConfig) -> Self {
+    fn new(
+        config: NetworkConfig,
+        ipv4_fragments: &'static crate::net::payload::RxSlotBudget,
+        ipv6_fragments: &'static crate::net::payload::RxSlotBudget,
+    ) -> Self {
         let mac = config.mac;
         let ip = config.ipv4.address;
         let (ipv6_proc, icmpv6_proc, ndp_proc) = if let Some(ref ipv6_config) = config.ipv6 {
             let ndp = NdpProcessor::new(*mac.as_bytes(), ipv6_config.addresses);
             (
-                Some(Ipv6Processor::new(*ipv6_config)),
+                Some(Ipv6Processor::new(*ipv6_config, ipv6_fragments)),
                 Some(Icmpv6Processor::new(config.icmp_echo_enabled)),
                 Some(ndp),
             )
@@ -304,7 +309,8 @@ impl InterfaceStackState {
 
         Self {
             ethernet: EthernetProcessor::new(mac),
-            ipv4: Ipv4Processor::new(config.ipv4),
+            ipv6_fragments,
+            ipv4: Ipv4Processor::new(config.ipv4, ipv4_fragments),
             ipv6: ipv6_proc,
             arp: ArpProcessor::new(mac, ip),
             icmp: IcmpProcessor::new(ip),
@@ -329,7 +335,7 @@ impl InterfaceStackState {
             if let Some(ipv6) = &mut self.ipv6 {
                 ipv6.set_config(*ipv6_config);
             } else {
-                self.ipv6 = Some(Ipv6Processor::new(*ipv6_config));
+                self.ipv6 = Some(Ipv6Processor::new(*ipv6_config, self.ipv6_fragments));
             }
             if self.icmpv6.is_none() || self.config.icmp_echo_enabled != config.icmp_echo_enabled {
                 self.icmpv6 = Some(Icmpv6Processor::new(config.icmp_echo_enabled));

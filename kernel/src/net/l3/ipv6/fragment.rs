@@ -126,6 +126,7 @@ struct Hole {
 
 /// Reassembly buffer for a single IPv6 datagram.
 struct FragmentSegment {
+    _slots: crate::net::payload::RxSlotReservation,
     offset: u32,
     payload: PacketPayload,
 }
@@ -220,6 +221,7 @@ impl Ipv6FragmentBuffer {
     /// Returns `Ok(())` if the fragment was successfully incorporated.
     fn add_fragment(
         &mut self,
+        slots: crate::net::payload::RxSlotReservation,
         unfragmentable_packet: Option<PacketPayload>,
         frag: &Ipv6FragmentHeader,
         payload_packet: PacketPayload,
@@ -380,6 +382,7 @@ impl Ipv6FragmentBuffer {
                 return Err(Ipv6ReassemblyError::ResourceLimit);
             }
             self.segments.push(FragmentSegment {
+                _slots: slots,
                 offset,
                 payload: payload_packet,
             });
@@ -587,8 +590,12 @@ impl Ipv6FragmentReassembler {
     pub const MAX_HELD_FRAGMENTS: usize = 512;
 
     /// Create a new reassembler
-    pub(crate) fn new(max_buffers: usize, slots: &'static crate::net::payload::RxSlotBudget) -> Self {
+    pub(crate) fn new(
+        max_buffers: usize,
+        slots: &'static crate::net::payload::RxSlotBudget,
+    ) -> Self {
         Self {
+            slots,
             buffers: BTreeMap::new(),
             max_buffers,
             stats: Ipv6FragmentStats::default(),
@@ -613,11 +620,11 @@ impl Ipv6FragmentReassembler {
         self.stats.fragments_received = self.stats.fragments_received.saturating_add(1);
 
         let key = Ipv6FragmentKey::new(src, dst, frag.identification);
-        if self.held_fragments() >= Self::MAX_HELD_FRAGMENTS {
+        let Some(slots) = self.slots.reserve(&frag_payload) else {
             self.stats.dropped_limit = self.stats.dropped_limit.saturating_add(1);
             self.buffers.remove(&key);
             return Ok(None);
-        }
+        };
         if !self.buffers.contains_key(&key) {
             if self.buffers.len() >= self.max_buffers
                 || self
@@ -637,7 +644,7 @@ impl Ipv6FragmentReassembler {
         let Some(buffer) = self.buffers.get_mut(&key) else {
             return Ok(None);
         };
-        if let Err(error) = buffer.add_fragment(unfragmentable, frag, frag_payload) {
+        if let Err(error) = buffer.add_fragment(slots, unfragmentable, frag, frag_payload) {
             self.stats.dropped_invalid = self.stats.dropped_invalid.saturating_add(1);
             self.buffers.remove(&key);
             return Err(error);

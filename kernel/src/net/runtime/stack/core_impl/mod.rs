@@ -616,8 +616,14 @@ impl NetworkStack {
             }
             Some(_) => return,
             None => {
-                self.interfaces
-                    .insert(if_id, InterfaceStackState::new(config));
+                self.interfaces.insert(
+                    if_id,
+                    InterfaceStackState::new(
+                        config,
+                        &self.runtime.context().ipv4_fragments,
+                        &self.runtime.context().ipv6_fragments,
+                    ),
+                );
                 Ipv4Address::ANY
             }
         };

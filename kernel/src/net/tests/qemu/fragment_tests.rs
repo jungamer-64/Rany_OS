@@ -55,7 +55,12 @@ fn ipv4_fragment(
 /// A datagram may retain `FragmentBuffer::MAX_FRAGMENTS` fragments; one more
 /// discards it, releasing every retained packet.
 pub fn ipv4_fragment_count_limit_discards_datagram_smoke() -> bool {
-    let mut reassembler = FragmentReassembler::new(FragmentReassembler::DEFAULT_MAX_BUFFERS);
+    let mut reassembler = FragmentReassembler::new(
+        FragmentReassembler::DEFAULT_MAX_BUFFERS,
+        &crate::net::runtime::default_runtime()
+            .context()
+            .ipv4_fragments,
+    );
     let limit = u16::try_from(FragmentBuffer::MAX_FRAGMENTS).expect("limit fits offsets");
     for index in 0..limit {
         assert!(ipv4_fragment(&mut reassembler, [10, 0, 0, 2], 1, index, 0).is_none());
@@ -84,7 +89,12 @@ pub fn ipv4_fragment_count_limit_discards_datagram_smoke() -> bool {
 /// Fragments retained across datagrams are bounded; the datagram whose
 /// fragment would exceed the bound is discarded while the others survive.
 pub fn ipv4_held_fragment_budget_bounds_reassembler_smoke() -> bool {
-    let mut reassembler = FragmentReassembler::new(FragmentReassembler::DEFAULT_MAX_BUFFERS);
+    let mut reassembler = FragmentReassembler::new(
+        FragmentReassembler::DEFAULT_MAX_BUFFERS,
+        &crate::net::runtime::default_runtime()
+            .context()
+            .ipv4_fragments,
+    );
     let per_datagram = u16::try_from(FragmentBuffer::MAX_FRAGMENTS).expect("limit fits");
     let datagrams = FragmentReassembler::MAX_HELD_FRAGMENTS / FragmentBuffer::MAX_FRAGMENTS;
     for id in 0..u16::try_from(datagrams).expect("datagram count fits") {
@@ -94,10 +104,22 @@ pub fn ipv4_held_fragment_budget_bounds_reassembler_smoke() -> bool {
     }
     assert_eq!(reassembler.active_buffers(), datagrams);
 
+    let mut other = FragmentReassembler::new(
+        FragmentReassembler::DEFAULT_MAX_BUFFERS,
+        &crate::net::runtime::default_runtime()
+            .context()
+            .ipv4_fragments,
+    );
+    assert!(ipv4_fragment(&mut other, [10, 0, 0, 4], 1, 0, 0).is_none());
+    assert_eq!(other.stats().dropped_limit, 1);
+    assert_eq!(other.active_buffers(), 0);
     let overflow_id = u16::try_from(datagrams).expect("id fits");
     assert!(ipv4_fragment(&mut reassembler, [10, 0, 0, 3], overflow_id, 0, 0).is_none());
     assert_eq!(reassembler.active_buffers(), datagrams);
     assert_eq!(reassembler.stats().dropped_limit, 1);
+    drop(reassembler);
+    assert!(ipv4_fragment(&mut other, [10, 0, 0, 4], 1, 0, 0).is_none());
+    assert_eq!(other.active_buffers(), 1);
     true
 }
 
@@ -105,7 +127,12 @@ pub fn ipv4_held_fragment_budget_bounds_reassembler_smoke() -> bool {
 /// the first fragment's header plus 8 payload octets for each datagram whose
 /// first fragment arrived.
 pub fn ipv4_reassembly_timer_reclaims_and_quotes_smoke() -> bool {
-    let mut reassembler = FragmentReassembler::new(FragmentReassembler::DEFAULT_MAX_BUFFERS);
+    let mut reassembler = FragmentReassembler::new(
+        FragmentReassembler::DEFAULT_MAX_BUFFERS,
+        &crate::net::runtime::default_runtime()
+            .context()
+            .ipv4_fragments,
+    );
     let with_first = [10, 0, 0, 4];
     let without_first = [10, 0, 0, 5];
     assert!(ipv4_fragment(&mut reassembler, with_first, 7, 0, 0).is_none());
@@ -156,8 +183,12 @@ fn ipv6_fragment(
 /// A datagram exceeding `Ipv6FragmentBuffer::MAX_FRAGMENTS` is discarded with
 /// a resource-limit error rather than being misreported as an overlap.
 pub fn ipv6_fragment_count_limit_discards_datagram_smoke() -> bool {
-    let mut reassembler =
-        Ipv6FragmentReassembler::new(Ipv6FragmentReassembler::DEFAULT_MAX_BUFFERS);
+    let mut reassembler = Ipv6FragmentReassembler::new(
+        Ipv6FragmentReassembler::DEFAULT_MAX_BUFFERS,
+        &crate::net::runtime::default_runtime()
+            .context()
+            .ipv6_fragments,
+    );
     let src = ipv6_address(2);
     let limit = u16::try_from(Ipv6FragmentBuffer::MAX_FRAGMENTS).expect("limit fits offsets");
     for index in 0..limit {
@@ -196,8 +227,12 @@ pub fn ipv6_fragment_count_limit_discards_datagram_smoke() -> bool {
 /// The IPv6 timer reclaims datagrams and quotes the unfragmentable part
 /// followed by the 8-byte Fragment header of the first fragment.
 pub fn ipv6_reassembly_timer_reclaims_and_quotes_smoke() -> bool {
-    let mut reassembler =
-        Ipv6FragmentReassembler::new(Ipv6FragmentReassembler::DEFAULT_MAX_BUFFERS);
+    let mut reassembler = Ipv6FragmentReassembler::new(
+        Ipv6FragmentReassembler::DEFAULT_MAX_BUFFERS,
+        &crate::net::runtime::default_runtime()
+            .context()
+            .ipv6_fragments,
+    );
     let with_first = ipv6_address(3);
     assert!(matches!(
         ipv6_fragment(&mut reassembler, with_first, 9, 0, 0),

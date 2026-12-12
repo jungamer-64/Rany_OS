@@ -124,6 +124,8 @@ pub struct NetRuntimeContext {
     pub(crate) interface_topology_revision: AtomicU64,
     pub(crate) command_replies: CommandReplyRegistry,
     pub(crate) sockets: SocketRegistry,
+    pub(crate) ipv4_fragments: crate::net::payload::RxSlotBudget,
+    pub(crate) ipv6_fragments: crate::net::payload::RxSlotBudget,
     pub(crate) transport: TransportState,
     pub(crate) firewall: FirewallRuntimeState,
     pub(crate) icmp: IcmpRuntimeState,
@@ -171,6 +173,12 @@ impl NetRuntimeContext {
             interface_topology_revision: AtomicU64::new(0),
             command_replies: CommandReplyRegistry::new(),
             sockets: SocketRegistry::new(),
+            ipv4_fragments: crate::net::payload::RxSlotBudget::new(
+                crate::net::l3::ipv4::FragmentReassembler::MAX_HELD_FRAGMENTS,
+            ),
+            ipv6_fragments: crate::net::payload::RxSlotBudget::new(
+                crate::net::l3::ipv6::Ipv6FragmentReassembler::MAX_HELD_FRAGMENTS,
+            ),
             transport: TransportState::new(),
             firewall: FirewallRuntimeState::new(),
             icmp: IcmpRuntimeState::new(),

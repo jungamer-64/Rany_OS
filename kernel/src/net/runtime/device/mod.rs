@@ -50,7 +50,7 @@ const NET_DEVICE_EVENT_QUEUE_CAPACITY: usize = 256;
 pub(crate) const RX_POOL_SLOTS: usize =
     crate::net::l3::ipv4::FragmentReassembler::MAX_HELD_FRAGMENTS
         + crate::net::l3::ipv6::fragment::Ipv6FragmentReassembler::MAX_HELD_FRAGMENTS
-        + crate::net::l4::tcp::ooo_queue::GLOBAL_MAX_OOO_SEGMENTS
+        + crate::net::l4::tcp::ooo_queue::MAX_OOO_SLOTS
         + crate::net::l4::socket::RX_SOCKET_RETENTION_LIMIT
         + RX_POSTED_RESERVE;
 

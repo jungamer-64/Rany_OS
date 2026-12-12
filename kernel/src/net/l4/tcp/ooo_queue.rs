@@ -5,11 +5,11 @@
 //! bounds the aggregate packet backing retained by all connections.
 
 use crate::net::l4::types::{EndpointAddr, seq_before};
+use crate::net::payload::RxSlotBudget;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::manager::NetIfId;
 use crate::net::runtime::transport::{tcp_runtime_in, tcp_table_in};
 use arrayvec::ArrayVec;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel_api::resource::net::PacketPayload;
 
 const MAX_OOO_SEGMENTS: usize = 16;
@@ -47,7 +47,7 @@ impl ConnectionOooQueue {
         seq: u32,
         data: Option<PacketPayload>,
         fin: bool,
-        permit: Option<OooPermit>,
+        budget: &'static RxSlotBudget,
     ) {
         let Some(data) = data else {
             if fin {
@@ -55,7 +55,7 @@ impl ConnectionOooQueue {
             }
             return;
         };
-        let Some(permit) = permit else {
+        let Some(permit) = budget.reserve(&data) else {
             return;
         };
 
@@ -118,13 +118,14 @@ impl ConnectionOooQueue {
             let overlap = rcv_nxt.wrapping_sub(segment.seq) as usize;
             let OooSegment {
                 payload,
-                _permit: permit,
+                _permit: mut permit,
                 ..
             } = segment;
             let end = payload.total_len();
             let Ok(trimmed) = payload.try_into_range(overlap..end) else {
                 continue;
             };
+            permit.retain_suffix(&trimmed);
             let trimmed_end = rcv_nxt.wrapping_add(trimmed.total_len() as u32);
             if self.segments.iter().any(|queued| {
                 seq_before(rcv_nxt, queued.end_seq()) && seq_before(queued.seq, trimmed_end)
@@ -166,7 +167,7 @@ impl ConnectionOooQueue {
             };
             let OooSegment {
                 payload,
-                _permit: permit,
+                _permit: mut permit,
                 ..
             } = self.segments.remove(position);
             let payload_len = payload.total_len();
@@ -175,6 +176,7 @@ impl ConnectionOooQueue {
             rcv_nxt = rcv_nxt.wrapping_add(pushed as u32);
             if pushed < payload_len {
                 if let Some(remainder) = remainder {
+                    permit.retain_suffix(&remainder);
                     let position = self
                         .segments
                         .iter()
@@ -224,17 +226,9 @@ pub fn insert_ooo_segment(
     if data.is_none() && !fin {
         return;
     }
-    let state = tcp_runtime_in(runtime).ooo();
-    let permit = if data.is_some() {
-        let Some(permit) = try_reserve_ooo_slot(&state.total_count) else {
-            return;
-        };
-        Some(permit)
-    } else {
-        None
-    };
+    let budget = tcp_runtime_in(runtime).ooo();
     let _ = tcp_table_in(runtime).mutate_ooo_queue(if_id, local, remote, |queue| {
-        queue.insert(seq, data, fin, permit);
+        queue.insert(seq, data, fin, budget);
     });
 }
 
@@ -271,27 +265,29 @@ pub fn has_ooo_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::l4::test_support::packet_fixture_with_data;
     use alloc::boxed::Box;
-    use alloc::vec::Vec;
 
-    fn test_budget() -> &'static AtomicUsize {
-        Box::leak(Box::new(AtomicUsize::new(0)))
+    fn payload(count: usize) -> PacketPayload {
+        PacketPayload::try_from_segments(
+            (0..count).map(|_| packet_fixture_with_data(b"x")).collect(),
+        )
+        .unwrap()
     }
 
-    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
-    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
-    fn global_budget_is_reserved_before_admission_and_released_on_drop() {
-        let budget = test_budget();
-        let mut permits = Vec::new();
-        for _ in 0..GLOBAL_MAX_OOO_SEGMENTS {
-            permits.push(try_reserve_ooo_slot(budget).expect("budget slot"));
-        }
-        assert!(try_reserve_ooo_slot(budget).is_none());
-        assert_eq!(budget.load(Ordering::Acquire), GLOBAL_MAX_OOO_SEGMENTS);
-
-        permits.truncate(GLOBAL_MAX_OOO_SEGMENTS / 2);
-        assert_eq!(budget.load(Ordering::Acquire), GLOBAL_MAX_OOO_SEGMENTS / 2);
-        drop(permits);
-        assert_eq!(budget.load(Ordering::Acquire), 0);
+    #[test]
+    fn multi_packet_segments_charge_every_slot_and_release_trimmed_prefixes() {
+        let budget = Box::leak(Box::new(RxSlotBudget::new(3)));
+        let mut queue = ConnectionOooQueue::new();
+        queue.insert(10, Some(payload(2)), false, budget);
+        queue.insert(12, Some(payload(2)), false, budget);
+        queue.prune_outdated(11);
+        queue.insert(15, Some(payload(2)), false, budget);
+        assert!(budget.reserve(&payload(1)).is_none());
+        let (end, _) = queue.drain_contiguous_with(11, |_, data| (data.total_len(), None));
+        assert_eq!(end, 12);
+        assert!(budget.reserve(&payload(1)).is_some());
+        queue.clear();
+        assert!(budget.reserve(&payload(3)).is_some());
     }
 }

@@ -46,6 +46,7 @@ pub(crate) struct FragmentHole {
 
 /// Fragment reassembly buffer for a single datagram
 struct FragmentSegment {
+    _slots: crate::net::payload::RxSlotReservation,
     offset: u16,
     payload: PacketPayload,
 }
@@ -112,8 +113,9 @@ impl FragmentBuffer {
     /// Add a fragment to the buffer (RFC 815 hole-filling algorithm)
     ///
     /// Returns true if the fragment was accepted, false if invalid/overlapping
-    pub fn add_fragment(
+    fn add_fragment(
         &mut self,
+        slots: crate::net::payload::RxSlotReservation,
         header: &Ipv4Header,
         payload_packet: PacketPayload,
         current_time: u64,
@@ -239,6 +241,7 @@ impl FragmentBuffer {
                 return false;
             }
             self.segments.push(FragmentSegment {
+                _slots: slots,
                 offset: fragment_offset,
                 payload: payload_packet,
             });
@@ -425,8 +428,12 @@ impl FragmentReassembler {
     pub const MAX_HELD_FRAGMENTS: usize = 512;
 
     /// Create a new fragment reassembler
-    pub(crate) fn new(max_buffers: usize, slots: &'static crate::net::payload::RxSlotBudget) -> Self {
+    pub(crate) fn new(
+        max_buffers: usize,
+        slots: &'static crate::net::payload::RxSlotBudget,
+    ) -> Self {
         FragmentReassembler {
+            slots,
             buffers: BTreeMap::new(),
             max_buffers,
             stats: FragmentStats::default(),
@@ -454,11 +461,11 @@ impl FragmentReassembler {
         self.stats.fragments_received = self.stats.fragments_received.saturating_add(1);
 
         let key = FragmentKey::from_header(header);
-        if self.held_fragments() >= Self::MAX_HELD_FRAGMENTS {
+        let Some(slots) = self.slots.reserve(&payload_packet) else {
             self.stats.dropped_limit = self.stats.dropped_limit.saturating_add(1);
             self.buffers.remove(&key);
             return None;
-        }
+        };
         if !self.buffers.contains_key(&key) {
             if self.buffers.len() >= self.max_buffers
                 || self
@@ -477,7 +484,7 @@ impl FragmentReassembler {
         let accepted = {
             let buffer = self.buffers.get_mut(&key)?;
             buffer.store_first_header_if_needed(header_packet, header.fragment_offset());
-            buffer.add_fragment(header, payload_packet, current_time)
+            buffer.add_fragment(slots, header, payload_packet, current_time)
         };
 
         if !accepted {

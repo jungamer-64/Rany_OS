@@ -9,6 +9,63 @@ use kernel_api::resource::net::{
     PacketByteCount, PacketPayload, PacketPayloadError, PacketPayloadOwnershipError, PacketRef,
 };
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Bounds temporary retention across all workers of one runtime. Each
+/// packet window can pin one RX slot. Generated headers are not RX buffers.
+/// Delivery into another queue requires independent admission there.
+#[derive(Debug)]
+pub(crate) struct RxSlotBudget {
+    remaining: AtomicUsize,
+}
+
+impl RxSlotBudget {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(limit),
+        }
+    }
+
+    pub(crate) fn reserve(&'static self, payload: &PacketPayload) -> Option<RxSlotReservation> {
+        let slots = payload.segments().len();
+        self.remaining
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                free.checked_sub(slots)
+            })
+            .ok()?;
+        Some(RxSlotReservation {
+            budget: self,
+            slots,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RxSlotReservation {
+    budget: &'static RxSlotBudget,
+    slots: usize,
+}
+
+impl RxSlotReservation {
+    pub(crate) fn retain_suffix(&mut self, suffix: &PacketPayload) {
+        let remaining = suffix.segments().len();
+        if self.slots != remaining {
+            self.budget
+                .remaining
+                .fetch_add(self.slots - remaining, Ordering::Release);
+            self.slots = remaining;
+        }
+    }
+}
+
+impl Drop for RxSlotReservation {
+    fn drop(&mut self) {
+        self.budget
+            .remaining
+            .fetch_add(self.slots, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PayloadSpanRef<'a> {
     payload: &'a PacketPayload,

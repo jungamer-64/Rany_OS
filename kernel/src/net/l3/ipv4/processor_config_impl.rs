@@ -6,7 +6,10 @@ use super::*;
 
 impl Ipv4Processor {
     /// Create a new IPv4 processor
-    pub fn new(config: Ipv4Config) -> Self {
+    pub(crate) fn new(
+        config: Ipv4Config,
+        slots: &'static crate::net::payload::RxSlotBudget,
+    ) -> Self {
         // Use cryptographically secure random for initial ID and secret
         let random_bytes = match crate::net::security::tls::crypto::generate_random() {
             Ok(bytes) => bytes,
@@ -25,7 +28,7 @@ impl Ipv4Processor {
             stats: Ipv4Stats::default(),
             next_id: id_init,
             id_secret: secret,
-            reassembler: FragmentReassembler::new(FragmentReassembler::DEFAULT_MAX_BUFFERS),
+            reassembler: FragmentReassembler::new(FragmentReassembler::DEFAULT_MAX_BUFFERS, slots),
             pmtu_cache: PmtuCache::new(PmtuCache::DEFAULT_MAX_ENTRIES),
         }
     }

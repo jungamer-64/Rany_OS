@@ -54,11 +54,17 @@ fn generated_ipv6_header_payload(header: &[u8]) -> Option<PacketPayload> {
 
 impl Ipv6Processor {
     /// Create a new IPv6 processor
-    pub fn new(config: Ipv6Config) -> Self {
+    pub(crate) fn new(
+        config: Ipv6Config,
+        slots: &'static crate::net::payload::RxSlotBudget,
+    ) -> Self {
         Ipv6Processor {
             config,
             stats: Ipv6Stats::default(),
-            reassembler: Ipv6FragmentReassembler::new(Ipv6FragmentReassembler::DEFAULT_MAX_BUFFERS),
+            reassembler: Ipv6FragmentReassembler::new(
+                Ipv6FragmentReassembler::DEFAULT_MAX_BUFFERS,
+                slots,
+            ),
         }
     }
 
