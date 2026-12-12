@@ -360,11 +360,11 @@ pub async fn tcp_zero_window_send_and_resume_smoke() -> bool {
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
 
-    let fixture = Fixture::established(58_102);
+    let mut fixture = Fixture::established(58_102);
     fixture.peer_window_ack(LOCAL_ISN + 1, 0);
     let mut connection = TcpConnection::from_socket(fixture.socket);
-    let mut cx = Context::from_waker(Waker::noop());
     {
+        let mut cx = Context::from_waker(Waker::noop());
         let mut send = core::pin::pin!(connection.send_payload(data_payload(b"data")));
         assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
     }
@@ -373,6 +373,11 @@ pub async fn tcp_zero_window_send_and_resume_smoke() -> bool {
 
     let table = tcp_table_in(fixture.runtime);
     crate::task::sleep_ms(510).await.expect("persist timeout");
+    // The task can resume on another CPU. The periodic producer targets
+    // the current CPU's queue, even for an existing connection.
+    let current = crate::cpu::CurrentCpu::acquire().expect("persist CPU");
+    fixture.resources =
+        command_resources_for_cpu_in(fixture.runtime, current.id()).expect("persist queue");
     table.maintain(fixture.runtime, crate::time::get_uptime_ms());
     fixture.drive_data_ready();
     let probe = fixture.take_segments();
