@@ -5,7 +5,9 @@
 use crate::net::l3::ipv4::IpProtocol;
 #[cfg(feature = "qemu-test-export")]
 use alloc::vec::Vec;
-use kernel_api::resource::net::{PacketByteCount, PacketPayload, PacketRef};
+use kernel_api::resource::net::{
+    PacketByteCount, PacketPayload, PacketPayloadError, PacketPayloadOwnershipError, PacketRef,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PayloadSpanRef<'a> {
@@ -430,25 +432,31 @@ impl OwnedPayloadWindow {
         reason = "range rejection returns the original inline packet without allocating an error"
     )]
     pub(crate) fn try_into_subpayload(
-        mut self,
+        self,
         relative_offset: usize,
         len: usize,
-    ) -> Result<PacketPayload, kernel_api::resource::net::PacketPayloadOwnershipError<PacketPayload>>
-    {
+    ) -> Result<PacketPayload, PacketPayloadOwnershipError<PacketPayload>> {
         let window_len = self.range.total_len();
         if relative_offset > window_len || len > window_len - relative_offset {
-            return Err(kernel_api::resource::net::PacketPayloadOwnershipError::new(
-                kernel_api::resource::net::PacketPayloadError::OutOfBounds,
+            return Err(PacketPayloadOwnershipError::new(
+                PacketPayloadError::OutOfBounds,
                 self.payload,
             ));
         }
-        self.range = PayloadRange {
-            offset: PayloadByteOffset(self.range.offset() + relative_offset),
-            len: PayloadByteLen(len),
-        };
-        self.into_payload()
+        // The entire window fits the original payload, so both sums fit.
+        let start = self.range.offset() + relative_offset;
+        self.payload.try_into_range(start..start + len)
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "an empty window returns its packet inline for protocol error handling"
+    )]
+    pub fn into_payload(self) -> Result<PacketPayload, PacketPayloadOwnershipError<PacketPayload>> {
+        let start = self.range.offset();
+        self.payload
+            .try_into_range(start..start + self.range.total_len())
+    }
 }
 
 impl GeneratedPacketWriter {

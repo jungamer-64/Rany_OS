@@ -524,6 +524,27 @@ impl PacketRef {
         Ok(())
     }
 
+    /// Intersect a payload-relative selection (translated to this segment's
+    /// origin) with the visible bytes. An empty intersection leaves the packet
+    /// untouched for its caller to discard. A cut also surrenders capacity on
+    /// that side, just as if the discarded partition had a live owner.
+    pub(crate) fn keep_intersection(&mut self, range: core::ops::Range<usize>) -> bool {
+        let end = range.end.min(self.len());
+        if range.start >= end {
+            return false;
+        }
+        let origin = self.window.offset;
+        if end < self.len() {
+            self.window.upper = origin + end;
+        }
+        if range.start != 0 {
+            self.window.offset = origin + range.start;
+            self.window.lower = self.window.offset;
+        }
+        self.window.len = end - range.start;
+        true
+    }
+
     /// # Errors
     /// An out-of-bounds prefix or reference-count exhaustion returns the
     /// unchanged owner. Splitting neither copies bytes nor allocates memory.
@@ -823,6 +844,116 @@ mod tests {
         assert_eq!(returns.load(Ordering::SeqCst), 0);
         drop(remainder);
         assert_eq!(returns.load(Ordering::SeqCst), 1);
+    }
+
+    fn data_packet(bytes: &[u8]) -> (PacketRef, Arc<AtomicUsize>) {
+        let (mut packet, returns) = packet(bytes.len() + 8, 4);
+        packet.try_resize(bytes.len()).expect("fixture capacity");
+        packet.data_mut().copy_from_slice(bytes);
+        (packet, returns)
+    }
+
+    #[test]
+    fn selection_preserves_byte_addresses_and_only_uncut_capacity() {
+        let input = b"abcdefghij";
+        for width in [10, 5, 2] {
+            for start in 0..input.len() {
+                for end in start + 1..=input.len() {
+                    let packets = input
+                        .chunks(width)
+                        .map(|chunk| data_packet(chunk).0)
+                        .collect();
+                    let payload =
+                        PacketPayload::try_from_segments(packets).expect("nonempty chunks");
+                    let addresses: alloc::vec::Vec<_> = payload
+                        .segments()
+                        .iter()
+                        .flat_map(|segment| segment.data().iter().map(core::ptr::from_ref))
+                        .collect();
+                    let selected = payload.try_into_range(start..end).expect("valid subrange");
+                    assert_eq!(selected.total_len(), end - start);
+                    let mut offset = start;
+                    for packet in selected.into_segments() {
+                        let limit = end.min((offset / width + 1) * width);
+                        assert_eq!(packet.as_ptr(), addresses[offset]);
+                        assert_eq!(packet.data(), &input[offset..limit]);
+                        assert_eq!(packet.headroom(), if offset % width == 0 { 4 } else { 0 });
+                        assert_eq!(packet.tailroom(), if limit % width == 0 { 4 } else { 0 });
+                        offset = limit;
+                    }
+                    assert_eq!(offset, end);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_selection_preserves_the_entire_owner() {
+        let (first, first_returns) = data_packet(b"ab");
+        let (second, second_returns) = data_packet(b"cde");
+        let original = [first.as_ptr(), second.as_ptr()];
+        let mut payload = PacketPayload::try_pair(first, second).expect("nonempty pair");
+        let end = payload.total_len();
+        for (range, expected) in [
+            (end..end, PacketPayloadError::EmptyPayload),
+            (end..1, PacketPayloadError::OutOfBounds),
+            (1..usize::MAX, PacketPayloadError::OutOfBounds),
+        ] {
+            let error = payload
+                .try_into_range(range)
+                .expect_err("invalid byte range");
+            assert_eq!(error.cause(), expected);
+            payload = error.into_owner();
+            assert_eq!(payload.total_len(), end);
+            assert!(
+                payload
+                    .segments()
+                    .iter()
+                    .map(PacketRef::as_ptr)
+                    .eq(original)
+            );
+            assert_eq!(payload.segments()[0].data(), b"ab");
+            assert_eq!(payload.segments()[1].data(), b"cde");
+        }
+        drop(payload);
+        assert_eq!(first_returns.load(Ordering::Relaxed), 1);
+        assert_eq!(second_returns.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn selection_needs_no_spare_reference_and_releases_only_discarded_slots() {
+        static BUDGET: ReceiveRetentionBudget = ReceiveRetentionBudget::new(3);
+        let (first, first_returns) = data_packet(b"ab");
+        let (middle, middle_returns) = data_packet(b"cdef");
+        let (last, last_returns) = data_packet(b"gh");
+        let payload = PacketPayload::try_from_segments(alloc::vec![first, middle, last])
+            .expect("three slots");
+        assert!(BUDGET.try_charge(&payload));
+        payload.segments()[1]
+            .backing()
+            .references
+            .store(usize::MAX, Ordering::Relaxed);
+        let payload = payload
+            .try_into_range(3..5)
+            .expect("no reference needed for either cut");
+        let packet = &payload.segments()[0];
+        assert_eq!(
+            packet.backing().references.swap(1, Ordering::Relaxed),
+            usize::MAX
+        );
+        assert_eq!(packet.data(), b"de");
+        assert_eq!(first_returns.load(Ordering::Relaxed), 1);
+        assert_eq!(last_returns.load(Ordering::Relaxed), 1);
+        assert_eq!(BUDGET.used.load(Ordering::Acquire), 1);
+        let region = packet
+            .dma_region(0, payload.byte_len())
+            .expect("remaining bytes");
+        drop(payload);
+        assert_eq!(middle_returns.load(Ordering::Relaxed), 0);
+        assert_eq!(BUDGET.used.load(Ordering::Acquire), 1);
+        drop(region);
+        assert_eq!(middle_returns.load(Ordering::Relaxed), 1);
+        assert_eq!(BUDGET.used.load(Ordering::Acquire), 0);
     }
 
     #[test]

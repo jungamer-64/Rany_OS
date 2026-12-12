@@ -947,22 +947,12 @@ fn handle_data_received_with_delayed_ack(
         (fin_seq, None)
     } else {
         let payload = data.expect("nonempty receive window intersection has a payload");
-        let payload = if payload_len == segment_len {
-            payload
-        } else {
-            let Some(trimmed) = crate::net::payload::OwnedPayloadBounds::checked(
-                &payload,
-                slice.start,
-                payload_len,
-            )
-            .and_then(|bounds| bounds.take_from(payload))
-            .and_then(|window| window.into_payload().ok()) else {
-                send_ack_for_fast_path(runtime, &tcb, tcb.rcv_nxt);
-                return;
-            };
-            trimmed
+        let first_seq = seq.wrapping_add(slice.start as u32);
+        let Ok(payload) = payload.try_into_range(slice) else {
+            send_ack_for_fast_path(runtime, &tcb, tcb.rcv_nxt);
+            return;
         };
-        (seq.wrapping_add(slice.start as u32), Some(payload))
+        (first_seq, Some(payload))
     };
 
     if seq_num != tcb.rcv_nxt {

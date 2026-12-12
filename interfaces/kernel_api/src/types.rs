@@ -620,6 +620,68 @@ impl PacketPayload {
         Ok(Self { storage, total_len })
     }
 
+    /// Keep only a nonempty range of bytes relative to this payload's start.
+    /// Discarded segments are released and cut edges cannot grow back into
+    /// discarded bytes. No storage is allocated or backing reference acquired.
+    ///
+    /// # Errors
+    /// Reversed or out-of-bounds ranges return `OutOfBounds`; an empty range
+    /// within the payload returns `EmptyPayload`. Both return the original owner.
+    #[expect(
+        clippy::result_large_err,
+        reason = "range rejection must preserve both inline packet owners without heap allocation"
+    )]
+    pub fn try_into_range(
+        self,
+        range: core::ops::Range<usize>,
+    ) -> Result<Self, PacketPayloadOwnershipError<Self>> {
+        if range.start > range.end || range.end > self.total_len() {
+            return Err(PacketPayloadOwnershipError::new(
+                PacketPayloadError::OutOfBounds,
+                self,
+            ));
+        }
+        let Some(total_len) = PacketByteCount::new(range.len()) else {
+            return Err(PacketPayloadOwnershipError::new(
+                PacketPayloadError::EmptyPayload,
+                self,
+            ));
+        };
+        if total_len == self.total_len {
+            return Ok(self);
+        }
+
+        // Validation above guarantees an intersection with at least one
+        // segment. Advance by the original length, even for discarded segments.
+        let mut cursor = 0;
+        let mut keep = |packet: &mut PacketRef| {
+            let origin = cursor;
+            cursor += packet.len();
+            packet.keep_intersection(
+                range.start.saturating_sub(origin)..range.end.saturating_sub(origin),
+            )
+        };
+        let storage = match self.storage {
+            PacketSegmentStorage::One(mut packet) => {
+                packet.keep_intersection(range);
+                PacketSegmentStorage::One(packet)
+            }
+            PacketSegmentStorage::Pair([mut first, mut second]) => {
+                match (keep(&mut first), keep(&mut second)) {
+                    (true, true) => PacketSegmentStorage::Pair([first, second]),
+                    (true, false) => PacketSegmentStorage::One(first),
+                    (false, true) => PacketSegmentStorage::One(second),
+                    (false, false) => unreachable!("nonempty range intersects the validated pair"),
+                }
+            }
+            PacketSegmentStorage::Many(mut segments) => {
+                segments.retain_mut(keep);
+                return Ok(Self::from_validated_segments(segments, total_len));
+            }
+        };
+        Ok(Self { storage, total_len })
+    }
+
     /// Split this payload while preserving the original owner on failure.
     ///
     /// # Errors

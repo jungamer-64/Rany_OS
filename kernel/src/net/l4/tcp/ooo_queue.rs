@@ -146,23 +146,13 @@ impl ConnectionOooQueue {
                 continue;
             }
             let overlap = rcv_nxt.wrapping_sub(segment.seq) as usize;
-            let retained_len = segment_end.wrapping_sub(rcv_nxt) as usize;
-            let Some(bounds) = crate::net::payload::OwnedPayloadBounds::checked(
-                &segment.payload,
-                overlap,
-                retained_len,
-            ) else {
-                continue;
-            };
             let OooSegment {
                 payload,
                 _permit: permit,
                 ..
             } = segment;
-            let Some(trimmed) = bounds
-                .take_from(payload)
-                .and_then(|window| window.into_payload().ok())
-            else {
+            let end = payload.total_len();
+            let Ok(trimmed) = payload.try_into_range(overlap..end) else {
                 continue;
             };
             let trimmed_end = rcv_nxt.wrapping_add(trimmed.total_len() as u32);
