@@ -114,13 +114,14 @@ ExoRust のネットワークについて語彙・優先順位・性能モデル
 ### 4.2 TCP / UDP
 
 - TCP は connection semantics を持つが、core では packet-backed payload queue と endpoint-owned state を中心に扱う。
-- UDP は token-aware bind、packet-native receive / send、scope-aware endpoint を優先する。
+- UDP は token-aware bind、packet-native receive / send、scope-aware endpoint を優先する。空データグラムと受信待ち・ソケット終了を区別する。空データグラムは packet slot を保持しないため、受信キューは件数でも制限する。
+- UDP 送信の成功は近隣解決待ちを含む IP 層への受理を意味する。送信コマンドを投入した後に待機を取り消しても、既に受理された送信は取り消せない。
 - IPv6 のリンクローカル、SLAAC、DHCPv6 アドレスは、DAD プローブの送信完了から待機期間が満了して初めて通常の送受信に使用できる。送信を確認できなかったプローブは再試行する。
 - Router Advertisement の DNS サーバーは受信インターフェースに紐付ける。有効期限の満了、Lifetime 0 の通知、リンク停止で利用対象から外す。
 - DNS は parser / cache / record data まで packet-backed view を正規面とし、`String` / raw byte ownership への早期変換を baseline にしない。
 - DNS 応答の canonical ownership は `DnsResponseView { payload, records }` に置き、cache も response payload ownership + record metadata を保持する。
 - IPv4 は timeout / unknown-protocol / reassembled packet を含めて packet-backed quoted/original payload で扱う。
-- IPv4 / IPv6 の再構成では、各 fragment が受信 packet を保持する。そのため保持数を datagram あたり 64、reassembler 全体で 512 に制限し、上限を超える fragment はその datagram を破棄する。期限切れの回収は fragment の到着ではなく stack の周期処理で行い、先頭 fragment を受信済みの datagram ごとに Time Exceeded を返す。
+- IPv4 / IPv6 の再構成では、各 fragment が受信 packet を保持する。保持上限は datagram あたり 64 fragment、runtime あたり IPv4 と IPv6 でそれぞれ 512 packet slot とする。各 CPU とインターフェースはこの枠を共有し、上限を超える fragment はその datagram を破棄する。期限切れの回収は fragment の到着ではなく stack の周期処理で行い、先頭 fragment を受信済みの datagram ごとに Time Exceeded を返す。
 - 断片は IP ヘッダの情報で再構成への収容を判定する。ポート、TCP flags、ICMP type/code を含む受信ポリシーは再構成済みのデータグラムに適用し、RAW を含む endpoint への配送に先行する。
 - IPv6 は quoted packet、fragment reassembly、TX を含めて scatter-gather / packet-backed ownership で扱う。
 - TCP send の成功は send buffer admission の完了を意味する。admission 前の connection、budget、allocation、routing failure は payload owner を error で返し、receive の EOF は空 payload ではなく `EndOfStream` で表す。
@@ -129,7 +130,7 @@ ExoRust のネットワークについて語彙・優先順位・性能モデル
 - segment の生成や再送キューの予約が失敗した場合、送信バッファに元のデータを順序どおり保持し、sequence 空間を消費しない。TCB テーブルを保持したまま socket のロックを取得しない。
 - TCP、UDP、RAW の受信で保持できる packet slot は runtime あたり 512 個とする。受信キューへの収容時に slot を予約し、アプリケーションへ渡った後も、最後の window と device region が返却されるまで予約を保持する。port の RX pool はこの上限と IPv4 / IPv6 再構成、TCP out-of-order の各上限、device 投稿用の予備を合わせて確保する。
 - TCP の challenge ACK と stateless RST の送信予約は kernel 全体の時間窓で制限する。共有実行資源への負荷を抑えるため、system uptime を基準に期間更新と予約を直列化し、packet の構築・送信拒否後も予約を消費済みとして扱う。
-- 各 TCB の out-of-order queue は最大 16 segment とし、runtime 全体では 512 permit を admission 前に予約する。overlap、eviction、prune、connection close の全経路が permit を返す。
+- 各 TCB の out-of-order queue は最大 16 segment とし、runtime 全体で最大 512 packet slot を保持する。再構成済みの segment は保持する packet ごとに枠を予約し、先頭部分の除去や配送、破棄で保持を終えた分を返す。
 - 送信窓 (SND.WND) は RFC 5961 の ACK 検証を通過したセグメントだけが、SND.WL1 / SND.WL2 より古くない場合に更新する。TS.Recent と SACK scoreboard も同じ検証の後で更新し、fast path も slow path と同じ timestamp admission を通す。
 - 広告する受信窓は、合意した window scale でシフトしてから 16 bit に clamp する。SYN cookie から確立した接続は scale / SACK / timestamp を復元できないため、stateless な SYN-ACK ではこれらを提示しない。
 - passive open で確立した接続は listener の accept queue に公開する前に子 socket を登録し、TCB をその socket に結び付ける。accept queue は子 socket の所有権を保持し、accept でアプリケーションへ渡す。accept 前に TCB が終了した場合は、子 socket を queue と registry から回収する。受理できない場合は RST で中止し、所有者のいない ESTABLISHED TCB を残さない。
