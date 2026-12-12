@@ -411,7 +411,9 @@ impl RuntimeCommandHandler {
         let tcb_table = tcp_table_in(runtime);
         let isn = tcb_table.generate_isn(local_addr, remote);
         let tcb = TcpControlBlock::start_connect(fd, local_addr, remote, isn, nodelay, resolved_if);
-        let _ = tcb_table.insert(tcb);
+        if tcb_table.insert(tcb).is_err() {
+            return EventHandleResult::ProtocolError(EndpointError::ResourceExhausted);
+        }
 
         let syn_segment = TcpSegmentBuilder::new(local_port, remote.port())
             .seq(isn)

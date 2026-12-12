@@ -868,7 +868,7 @@ struct TcbStorage {
 impl TcbStorage {
     fn new() -> Self {
         Self {
-            entries: Vec::with_capacity(MAX_TCB_ENTRIES),
+            entries: Vec::new(),
             buckets: [None; TCB_BUCKET_COUNT],
         }
     }
@@ -910,7 +910,9 @@ impl TcbStorage {
             let old = core::mem::replace(&mut self.entries[index].entry, entry);
             return Ok(Some(old));
         }
-        if self.entries.len() >= MAX_TCB_ENTRIES {
+        // Each runtime owns a table. Grow only on admission of a new flow,
+        // before publishing its bucket link or changing connection counts.
+        if self.entries.len() >= MAX_TCB_ENTRIES || self.entries.try_reserve(1).is_err() {
             return Err(entry);
         }
         let bucket = Self::bucket_for(key);
@@ -1280,7 +1282,7 @@ impl TcbTable {
                     self.syn_recv_count.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            Err(_) => return Err("TCB shard full"),
+            Err(_) => return Err("TCP connection capacity exhausted"),
         }
         Ok(())
     }
@@ -2003,6 +2005,38 @@ pub mod tests {
         assert_eq!(snapshot.snd_nxt, 0);
         assert_eq!(snapshot.snd_una, 0);
         assert_eq!(snapshot.rcv_nxt, 0);
+    }
+
+    #[test]
+    fn table_growth_preserves_flows_and_reuses_a_vacated_slot_at_the_limit() {
+        let table = TcbTable::new();
+        let (local, remote) = test_endpoints();
+        let limit = u16::try_from(MAX_TCB_ENTRIES).unwrap();
+        let flow = |port: u16| {
+            TcpControlBlock::closed(
+                SocketId::from_raw(u32::from(port)),
+                TEST_IF,
+                local.with_port(port),
+                remote,
+            )
+        };
+        for port in 1..=limit {
+            table.insert(flow(port)).unwrap();
+        }
+        assert!(table.insert(flow(limit + 1)).is_err());
+        assert_eq!(
+            table
+                .remove(TEST_IF, local.with_port(1), remote)
+                .unwrap()
+                .socket_id,
+            SocketId::from_raw(1)
+        );
+        table.insert(flow(limit + 1)).unwrap();
+        for port in 2..=limit + 1 {
+            let address = local.with_port(port);
+            let socket = table.read(TEST_IF, address, remote, |entry| entry.socket_id);
+            assert_eq!(socket, Some(SocketId::from_raw(u32::from(port))));
+        }
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
