@@ -7,7 +7,7 @@
 
 use crate::sync::{PoisonLock, PoisonRwLock};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use super::congestion::{CongestionAction, TcpCongestionController};
 use super::flow_control::FlowController;
@@ -107,7 +107,7 @@ pub(in crate::net::l4::tcp) struct AckSegment {
 struct TcpHandshakeData {
     seq: TcpSequenceSpace,
     rcv_wnd: u16,
-    last_send_tick: u64,
+    timer: HandshakeTimer,
     window_scale: WindowScaleOption,
     mss: u32,
     sack_enabled: bool,
@@ -122,7 +122,6 @@ struct TcpConnectionData {
     seq: TcpSequenceSpace,
     peer_window: PeerWindow,
     retransmit_count: u8,
-    last_send_tick: u64,
     congestion: TcpCongestionController,
     window_scale: WindowScaleOption,
     flow_control: FlowController,
@@ -154,11 +153,11 @@ enum TcpTcbState {
     },
     Established(TcpConnectionData),
     FinWait1(TcpConnectionData),
-    FinWait2(TcpConnectionData),
+    FinWait2(TcpConnectionData, u64),
     CloseWait(TcpConnectionData),
     Closing(TcpConnectionData),
     LastAck(TcpConnectionData),
-    TimeWait(TcpConnectionData),
+    TimeWait(TcpConnectionData, u64),
 }
 
 impl TcpTcbState {
@@ -169,11 +168,11 @@ impl TcpTcbState {
             Self::SynReceived { .. } => TcpConnectionState::SynReceived,
             Self::Established(_) => TcpConnectionState::Established,
             Self::FinWait1(_) => TcpConnectionState::FinWait1,
-            Self::FinWait2(_) => TcpConnectionState::FinWait2,
+            Self::FinWait2(..) => TcpConnectionState::FinWait2,
             Self::CloseWait(_) => TcpConnectionState::CloseWait,
             Self::Closing(_) => TcpConnectionState::Closing,
             Self::LastAck(_) => TcpConnectionState::LastAck,
-            Self::TimeWait(_) => TcpConnectionState::TimeWait,
+            Self::TimeWait(..) => TcpConnectionState::TimeWait,
         }
     }
 
@@ -183,11 +182,11 @@ impl TcpTcbState {
             Self::SynSent(data) | Self::SynReceived { data, .. } => Some(data.seq),
             Self::Established(data)
             | Self::FinWait1(data)
-            | Self::FinWait2(data)
+            | Self::FinWait2(data, _)
             | Self::CloseWait(data)
             | Self::Closing(data)
             | Self::LastAck(data)
-            | Self::TimeWait(data) => Some(data.seq),
+            | Self::TimeWait(data, _) => Some(data.seq),
         }
     }
 
@@ -197,11 +196,11 @@ impl TcpTcbState {
             Self::SynSent(data) | Self::SynReceived { data, .. } => Some(&mut data.seq),
             Self::Established(data)
             | Self::FinWait1(data)
-            | Self::FinWait2(data)
+            | Self::FinWait2(data, _)
             | Self::CloseWait(data)
             | Self::Closing(data)
             | Self::LastAck(data)
-            | Self::TimeWait(data) => Some(&mut data.seq),
+            | Self::TimeWait(data, _) => Some(&mut data.seq),
         }
     }
 
@@ -209,11 +208,11 @@ impl TcpTcbState {
         match self {
             Self::Established(data)
             | Self::FinWait1(data)
-            | Self::FinWait2(data)
+            | Self::FinWait2(data, _)
             | Self::CloseWait(data)
             | Self::Closing(data)
             | Self::LastAck(data)
-            | Self::TimeWait(data) => Some(data),
+            | Self::TimeWait(data, _) => Some(data),
             _ => None,
         }
     }
@@ -222,11 +221,11 @@ impl TcpTcbState {
         match self {
             Self::Established(data)
             | Self::FinWait1(data)
-            | Self::FinWait2(data)
+            | Self::FinWait2(data, _)
             | Self::CloseWait(data)
             | Self::Closing(data)
             | Self::LastAck(data)
-            | Self::TimeWait(data) => Some(data),
+            | Self::TimeWait(data, _) => Some(data),
             _ => None,
         }
     }
@@ -313,7 +312,6 @@ impl TcpHandshakeData {
                 rcv_nxt: 0,
             },
             rcv_wnd: 65535,
-            last_send_tick: 0,
             window_scale: WindowScaleOption::default_enabled(),
             mss: 536,
             sack_enabled: false,
@@ -355,7 +353,6 @@ impl TcpHandshakeData {
             seq: self.seq,
             peer_window,
             retransmit_count: 0,
-            last_send_tick: self.last_send_tick,
             congestion,
             window_scale: self.window_scale,
             flow_control,
@@ -390,7 +387,6 @@ impl TcpConnectionData {
             },
             peer_window,
             retransmit_count: 0,
-            last_send_tick: 0,
             congestion,
             window_scale: WindowScaleOption::new(),
             flow_control,
@@ -657,16 +653,6 @@ impl TcpControlBlock {
         self.is_state(TcpConnectionState::SynReceived)
     }
 
-    fn last_send_tick(&self) -> u64 {
-        if let Some(data) = self.state.connection_data() {
-            data.last_send_tick
-        } else if let Some(data) = self.state.handshake_data() {
-            data.last_send_tick
-        } else {
-            0
-        }
-    }
-
     /// Establish from the ACK that returned a valid SYN cookie. The ACK
     /// acknowledges the cookie ISS, so `SEG.ACK` is ISS + 1 and `SEG.SEQ` is
     /// the peer's next sequence number.
@@ -824,7 +810,6 @@ const TCB_BUCKET_COUNT: usize = 1024;
 pub struct TcbTable {
     storage: PoisonLock<Option<TcbStorage>>,
     seq_counter: AtomicU32,
-    pub current_tick: AtomicU64,
     total_count: AtomicUsize,
     syn_recv_count: AtomicUsize,
     /// SYN Cookie 用のシークレットキー
@@ -955,7 +940,6 @@ impl TcbTable {
         Self {
             storage: PoisonLock::new(None),
             seq_counter: AtomicU32::new(0),
-            current_tick: AtomicU64::new(0),
             total_count: AtomicUsize::new(0),
             syn_recv_count: AtomicUsize::new(0),
             syncookie_secret: PoisonRwLock::new([0u8; 32]),
@@ -1096,25 +1080,6 @@ impl TcbTable {
         m.wrapping_add(hash_f).wrapping_add(counter)
     }
 
-    pub fn tick(&self, runtime: NetRuntimeHandle) {
-        use super::termination::{TcpTermination, finish_connection_in};
-
-        let tick = self.current_tick.fetch_add(1, Ordering::Relaxed);
-        if tick.is_multiple_of(100) {
-            super::retransmit::check_retransmit_timeouts(runtime);
-            self.schedule_pending_sends(runtime, tick);
-            for removed in self.scavenge_syn_received(tick) {
-                finish_connection_in(runtime, removed, TcpTermination::TimedOut);
-            }
-            for removed in self.scavenge_time_wait(tick) {
-                finish_connection_in(runtime, removed, TcpTermination::Completed);
-            }
-            for removed in self.scavenge_fin_wait_2(tick) {
-                finish_connection_in(runtime, removed, TcpTermination::Completed);
-            }
-        }
-    }
-
     /// Remove up to `limit` TCBs selected by `expired`, keeping the table
     /// counters consistent. The removed TCBs are returned so that the caller
     /// finishes them outside the table lock.
@@ -1221,33 +1186,6 @@ impl TcbTable {
             entry.is_state(TcpConnectionState::TimeWait)
                 && current_tick.saturating_sub(entry.last_send_tick()) > TIME_WAIT_TIMEOUT_TICKS
         })
-    }
-
-    fn scavenge_syn_received(&self, current_tick: u64) -> Vec<TcpControlBlock> {
-        // 通常のタイムアウト: 3秒
-        const SYN_RECV_TIMEOUT_TICKS: u64 = 3000;
-        // 圧迫時のタイムアウト: 500ms
-        const AGGRESSIVE_TIMEOUT_TICKS: u64 = 500;
-
-        let count = self.syn_recv_count.load(Ordering::Relaxed);
-        if count < MAX_SYN_RECEIVED_ENTRIES / 4 {
-            return Vec::new();
-        }
-
-        // 負荷に応じてタイムアウトを短縮し、1回のスキャンで消去する数を増やす
-        let (timeout, max_per_shard) = if count > (MAX_SYN_RECEIVED_ENTRIES * 3 / 4) {
-            (AGGRESSIVE_TIMEOUT_TICKS, 32) // 高負荷時
-        } else {
-            (SYN_RECV_TIMEOUT_TICKS, 8) // 低・中負荷時
-        };
-
-        self.remove_expired(max_per_shard, |entry| {
-            entry.is_syn_received() && current_tick.saturating_sub(entry.last_send_tick()) > timeout
-        })
-    }
-
-    pub fn get_current_tick(&self) -> u64 {
-        self.current_tick.load(Ordering::Relaxed)
     }
 
     /// 受信済みの SYN の数
@@ -1796,19 +1734,6 @@ impl TcbTable {
             }
             if let Some(seq) = entry.state.sequence_mut() {
                 seq.snd_nxt = seq.snd_nxt.wrapping_add(bytes);
-            }
-        })
-    }
-
-    pub(crate) fn mark_syn_sent(
-        &self,
-        if_id: NetIfId,
-        local: EndpointAddr,
-        remote: EndpointAddr,
-    ) -> bool {
-        self.mutate_entry(if_id, local, remote, |entry| {
-            if let Some(seq) = entry.state.sequence_mut() {
-                seq.snd_nxt = seq.snd_nxt.wrapping_add(1);
             }
         })
     }
