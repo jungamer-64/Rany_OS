@@ -13,43 +13,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel_api::resource::net::PacketPayload;
 
 const MAX_OOO_SEGMENTS: usize = 16;
-pub(crate) const GLOBAL_MAX_OOO_SEGMENTS: usize = 512;
-
-#[derive(Debug)]
-pub(in crate::net::l4::tcp) struct OooPermit {
-    total_count: &'static AtomicUsize,
-}
-
-impl Drop for OooPermit {
-    fn drop(&mut self) {
-        self.total_count.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-fn try_reserve_ooo_slot(total_count: &'static AtomicUsize) -> Option<OooPermit> {
-    let mut observed = total_count.load(Ordering::Acquire);
-    // LOOP_PROOF: mode=event; reason=The atomic admission returns one permit or global capacity exhaustion, refreshing the observed count only after concurrent changes.;
-    loop {
-        if observed >= GLOBAL_MAX_OOO_SEGMENTS {
-            return None;
-        }
-        match total_count.compare_exchange_weak(
-            observed,
-            observed + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return Some(OooPermit { total_count }),
-            Err(actual) => observed = actual,
-        }
-    }
-}
+pub(crate) const MAX_OOO_SLOTS: usize = 512;
 
 #[derive(Debug)]
 struct OooSegment {
     seq: u32,
     payload: PacketPayload,
-    _permit: OooPermit,
+    _permit: crate::net::payload::RxSlotReservation,
 }
 
 impl OooSegment {
@@ -239,18 +209,6 @@ impl ConnectionOooQueue {
     pub(in crate::net::l4::tcp) fn clear(&mut self) {
         self.segments.clear();
         self.fin_seq = None;
-    }
-}
-
-pub(crate) struct OooRuntimeState {
-    total_count: AtomicUsize,
-}
-
-impl OooRuntimeState {
-    pub(crate) const fn new() -> Self {
-        Self {
-            total_count: AtomicUsize::new(0),
-        }
     }
 }
 

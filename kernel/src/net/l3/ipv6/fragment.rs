@@ -554,6 +554,7 @@ pub struct ExpiredIpv6Datagram {
 pub struct Ipv6FragmentReassembler {
     buffers: BTreeMap<Ipv6FragmentKey, Ipv6FragmentBuffer>,
     max_buffers: usize,
+    slots: &'static crate::net::payload::RxSlotBudget,
     stats: Ipv6FragmentStats,
 }
 
@@ -586,7 +587,7 @@ impl Ipv6FragmentReassembler {
     pub const MAX_HELD_FRAGMENTS: usize = 512;
 
     /// Create a new reassembler
-    pub fn new(max_buffers: usize) -> Self {
+    pub(crate) fn new(max_buffers: usize, slots: &'static crate::net::payload::RxSlotBudget) -> Self {
         Self {
             buffers: BTreeMap::new(),
             max_buffers,
@@ -660,13 +661,6 @@ impl Ipv6FragmentReassembler {
             self.stats.dropped_invalid = self.stats.dropped_invalid.saturating_add(1);
         }
         Ok(reassembled)
-    }
-
-    fn held_fragments(&self) -> usize {
-        self.buffers
-            .values()
-            .map(|buffer| buffer.segments.len())
-            .sum()
     }
 
     /// Discard every datagram whose reassembly timer has run out.

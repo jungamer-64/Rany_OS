@@ -391,6 +391,7 @@ pub struct FragmentReassembler {
     buffers: BTreeMap<FragmentKey, FragmentBuffer>,
     /// Maximum number of concurrent reassembly buffers
     max_buffers: usize,
+    slots: &'static crate::net::payload::RxSlotBudget,
     /// Statistics
     stats: FragmentStats,
 }
@@ -424,7 +425,7 @@ impl FragmentReassembler {
     pub const MAX_HELD_FRAGMENTS: usize = 512;
 
     /// Create a new fragment reassembler
-    pub fn new(max_buffers: usize) -> Self {
+    pub(crate) fn new(max_buffers: usize, slots: &'static crate::net::payload::RxSlotBudget) -> Self {
         FragmentReassembler {
             buffers: BTreeMap::new(),
             max_buffers,
@@ -500,13 +501,6 @@ impl FragmentReassembler {
             self.stats.dropped_invalid = self.stats.dropped_invalid.saturating_add(1);
         }
         reassembled
-    }
-
-    fn held_fragments(&self) -> usize {
-        self.buffers
-            .values()
-            .map(|buffer| buffer.segments.len())
-            .sum()
     }
 
     /// Discard every datagram whose reassembly timer has run out.
