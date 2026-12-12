@@ -22,6 +22,7 @@ use kernel_api::service::netdev::{
 
 use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l4::EndpointAddr;
+use crate::net::l4::tcp::TcpConnection;
 use crate::net::l4::tcp::segment::{TcpSegmentBuilder, send_tcp_segment_payload_in};
 use crate::net::l4::udp::UdpEndpoint;
 use crate::net::runtime::NetRuntimeHandle;
@@ -502,25 +503,20 @@ fn verify_tcp_segment_vectors(runtime: NetRuntimeHandle) -> Result<(), &'static 
     Ok(())
 }
 
-fn build_udp_ipv4_frame(
+fn build_ipv4_frame(
     dst_mac: [u8; 6],
     src_mac: [u8; 6],
     src_ip: Ipv4Address,
     dst_ip: Ipv4Address,
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
+    protocol: u8,
+    transport_len: usize,
 ) -> Result<Vec<u8>, &'static str> {
-    let udp_len = UDP_HEADER_LEN
-        .checked_add(payload.len())
-        .ok_or("benchmark UDP length overflow")?;
     let ip_len = IPV4_HEADER_LEN
-        .checked_add(udp_len)
+        .checked_add(transport_len)
         .ok_or("benchmark IPv4 length overflow")?;
     let frame_len = ETHERNET_HEADER_LEN
         .checked_add(ip_len)
         .ok_or("benchmark Ethernet length overflow")?;
-    let udp_len = u16::try_from(udp_len).map_err(|_| "benchmark UDP datagram too large")?;
     let ip_len = u16::try_from(ip_len).map_err(|_| "benchmark IPv4 packet too large")?;
     let mut frame = alloc::vec![0u8; frame_len];
 
@@ -533,12 +529,29 @@ fn build_udp_ipv4_frame(
     ip[2..4].copy_from_slice(&ip_len.to_be_bytes());
     ip[4..6].copy_from_slice(&0xb001u16.to_be_bytes());
     ip[8] = 64;
-    ip[9] = 17;
+    ip[9] = protocol;
     ip[12..16].copy_from_slice(src_ip.as_bytes());
     ip[16..20].copy_from_slice(dst_ip.as_bytes());
     let checksum = internet_checksum(ip.iter().copied());
     ip[10..12].copy_from_slice(&checksum.to_be_bytes());
 
+    Ok(frame)
+}
+
+fn build_udp_ipv4_frame(
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    src_ip: Ipv4Address,
+    dst_ip: Ipv4Address,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    let udp_len = UDP_HEADER_LEN
+        .checked_add(payload.len())
+        .ok_or("benchmark UDP length overflow")?;
+    let mut frame = build_ipv4_frame(dst_mac, src_mac, src_ip, dst_ip, 17, udp_len)?;
+    let udp_len = u16::try_from(udp_len).map_err(|_| "benchmark UDP datagram too large")?;
     let udp_offset = ETHERNET_HEADER_LEN + IPV4_HEADER_LEN;
     let udp = &mut frame[udp_offset..];
     udp[0..2].copy_from_slice(&src_port.to_be_bytes());
@@ -636,40 +649,219 @@ fn payload_matches(payload: &PacketPayload, expected: &[u8]) -> bool {
     matches && offset == expected.len()
 }
 
-fn measure_rx_burst(
+fn measure_rx_burst<'a>(
     state: &BenchmarkPortState,
-    endpoint: &UdpEndpoint,
-    frame: &[u8],
-    payload: &[u8],
-    burst: usize,
+    frames: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
+    payload_offset: usize,
     drain: impl FnOnce() -> Result<(), &'static str>,
+    mut receive: impl FnMut() -> Option<PacketPayload>,
 ) -> Result<(u64, bool), &'static str> {
     let mut expected = ArrayVec::<_, NETWORK_PATH_MAX_BURST>::new();
     let mut received = ArrayVec::<_, NETWORK_PATH_MAX_BURST>::new();
-    let payload_offset = (ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN) as u64;
     let start = rdtsc();
-    for _ in 0..burst {
+    for frame in frames.clone() {
         expected.push(
             state
                 .submit_rx_frame(frame)?
-                .checked_add(payload_offset)
+                .checked_add(payload_offset as u64)
                 .ok_or("network benchmark RX address overflow")?,
         );
     }
     drain()?;
-    for _ in 0..burst {
-        if let Some((_, _, _, packet)) = endpoint.try_recv() {
+    for _ in 0..frames.len() {
+        if let Some(packet) = receive() {
             received.push(packet);
         }
     }
     let elapsed = rdtsc().saturating_sub(start);
     let verified = received.len() == expected.len()
-        && received.iter().zip(expected).all(|(packet, address)| {
-            packet.segments().len() == 1
-                && packet.segments()[0].phys_addr().as_u64() == address
-                && payload_matches(packet, payload)
-        });
+        && received
+            .iter()
+            .zip(expected)
+            .zip(frames)
+            .all(|((packet, address), frame)| {
+                packet.segments().len() == 1
+                    && packet.segments()[0].phys_addr().as_u64() == address
+                    && payload_matches(packet, &frame[payload_offset..])
+            });
     Ok((elapsed, verified))
+}
+
+// ACKs for this peer must never be counted as measured TX data.
+const TCP_RX_MAC: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 3];
+const TCP_RX_IP: [u8; 4] = [10, 176, 0, 3];
+const TCP_RX_LOCAL_PORT: u16 = 40_178;
+const TCP_RX_PEER_PORT: u16 = 42_178;
+const TCP_RX_LOCAL_ISN: u32 = 1000;
+const TCP_RX_HEADER: usize = ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + 20;
+
+struct TcpRxPeer {
+    local_mac: [u8; 6],
+    local_ip: Ipv4Address,
+    next_seq: u32,
+}
+
+enum PeerSegment {
+    SynAck,
+    Data(PacketByteCount),
+}
+
+impl TcpRxPeer {
+    fn frame(&mut self, segment: PeerSegment) -> Result<Vec<u8>, &'static str> {
+        let (flags, payload_len, seq_len) = match segment {
+            PeerSegment::SynAck => (0x12, 0, 1),
+            PeerSegment::Data(len) => (0x18, len.get(), len.get()),
+        };
+        let tcp_len = u16::try_from(payload_len)
+            .ok()
+            .and_then(|n| n.checked_add(20))
+            .ok_or("benchmark TCP segment too large")?;
+        let mut frame = build_ipv4_frame(
+            self.local_mac,
+            TCP_RX_MAC,
+            Ipv4Address::new(TCP_RX_IP),
+            self.local_ip,
+            6,
+            usize::from(tcp_len),
+        )?;
+        let tcp = &mut frame[ETHERNET_HEADER_LEN + IPV4_HEADER_LEN..];
+        tcp[..2].copy_from_slice(&TCP_RX_PEER_PORT.to_be_bytes());
+        tcp[2..4].copy_from_slice(&TCP_RX_LOCAL_PORT.to_be_bytes());
+        tcp[4..8].copy_from_slice(&self.next_seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&(TCP_RX_LOCAL_ISN + 1).to_be_bytes());
+        tcp[12] = 0x50;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
+        for (byte, tag) in tcp[20..]
+            .iter_mut()
+            .zip(self.next_seq.to_be_bytes().into_iter().cycle())
+        {
+            *byte = tag;
+        }
+        let checksum = internet_checksum(
+            TCP_RX_IP
+                .into_iter()
+                .chain(self.local_ip.octets())
+                .chain([0, 6])
+                .chain(tcp_len.to_be_bytes())
+                .chain(tcp.iter().copied()),
+        );
+        tcp[16..18].copy_from_slice(&checksum.to_be_bytes());
+        self.next_seq = self.next_seq.wrapping_add(seq_len as u32);
+        Ok(frame)
+    }
+
+    fn connect(
+        &mut self,
+        runtime: NetRuntimeHandle,
+        if_id: NetIfId,
+        state: &BenchmarkPortState,
+        drain: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<TcpConnection, &'static str> {
+        use crate::net::l4::socket::{Socket, TcpSocketState};
+        use crate::net::l4::tcp::tcb::{TcpConnectionState, TcpControlBlock};
+        use crate::net::runtime::transport::tcp_table_in;
+
+        let local = EndpointAddr::new(self.local_ip.octets(), TCP_RX_LOCAL_PORT);
+        let remote = EndpointAddr::new(TCP_RX_IP, TCP_RX_PEER_PORT);
+        let socket = Socket::new_registered_tcp_in(runtime, TcpSocketState::Connecting);
+        let connection = TcpConnection::from_socket(socket);
+        socket
+            .with_inner_mut(|inner| {
+                inner.local_addr = Some(local);
+                inner.remote_addr = Some(remote);
+                inner.scope = InterfaceScope::Pinned(if_id);
+            })
+            .ok_or("benchmark TCP socket registration failed")?;
+        let table = tcp_table_in(runtime);
+        table.insert(TcpControlBlock::start_connect(
+            socket.socket_id(),
+            local,
+            remote,
+            TCP_RX_LOCAL_ISN,
+            true,
+            if_id,
+        ))?;
+        if !table.mark_syn_sent(if_id, local, remote) {
+            return Err("benchmark TCP SYN state unavailable");
+        }
+        state.submit_rx_frame(&self.frame(PeerSegment::SynAck)?)?;
+        drain()?;
+        if table.read(if_id, local, remote, TcpControlBlock::state)
+            != Some(TcpConnectionState::Established)
+        {
+            return Err("benchmark TCP SYN-ACK did not establish a connection");
+        }
+        Ok(connection)
+    }
+}
+
+fn benchmark_tcp_rx(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+    state: &BenchmarkPortState,
+    mut peer: TcpRxPeer,
+    drain: impl Fn() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let connection = peer.connect(runtime, if_id, state, &drain)?;
+    let mut cx = core::task::Context::from_waker(Waker::noop());
+    let mut receive = || match connection.poll_recv_payload(&mut cx) {
+        Poll::Ready(Ok(Some(payload))) => Some(payload),
+        _ => None,
+    };
+    for payload_len in [32, 256] {
+        for burst in [1, NETWORK_PATH_MAX_BURST] {
+            let workload = NetworkWorkload { payload_len, burst };
+            for repetition in 0..=NETWORK_PATH_REPETITIONS {
+                let count = if repetition == 0 {
+                    burst
+                } else {
+                    NETWORK_PATH_ITERATIONS
+                };
+                let len = PacketByteCount::new(payload_len).ok_or("empty benchmark TCP body")?;
+                let frames = (0..count)
+                    .map(|_| peer.frame(PeerSegment::Data(len)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let before =
+                    NetworkPathCounters::snapshot(runtime, port_rx_pool_stats(runtime, if_id)?);
+                let mut cycles = ArrayVec::new();
+                let mut verified = true;
+                for batch in frames.chunks(burst) {
+                    let (elapsed, matches) = measure_rx_burst(
+                        state,
+                        batch.iter().map(Vec::as_slice),
+                        TCP_RX_HEADER,
+                        &drain,
+                        &mut receive,
+                    )?;
+                    cycles.push(elapsed);
+                    verified &= matches;
+                }
+                let after =
+                    NetworkPathCounters::snapshot(runtime, port_rx_pool_stats(runtime, if_id)?);
+                if repetition != 0 {
+                    workload.report(
+                        "rx_to_tcp_endpoint",
+                        repetition,
+                        cycles,
+                        before,
+                        after,
+                        verified,
+                    );
+                }
+                if !verified
+                    || after.drops != before.drops
+                    || after.pool.total_buffers != before.pool.total_buffers
+                    || after.pool.alloc_count.checked_sub(before.pool.alloc_count)
+                        != Some(count as u64)
+                {
+                    return Err("benchmark TCP RX changed delivery, backing or pool usage");
+                }
+            }
+        }
+    }
+    drop(connection);
+    drain()
 }
 
 async fn measure_interrupt_rx(
@@ -1014,15 +1206,21 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
             let mut stack_guard = stack_lock
                 .lock()
                 .map_err(|_| "network benchmark stack lock poisoned")?;
-            stack_guard
+            let stack = stack_guard
                 .as_mut()
-                .ok_or("network benchmark stack is not initialized")?
-                .arp_cache_insert_on(
-                    if_id,
-                    remote_ip,
-                    crate::net::l2::ethernet::MacAddress::new(remote_mac),
-                    1,
-                );
+                .ok_or("network benchmark stack is not initialized")?;
+            stack.arp_cache_insert_on(
+                if_id,
+                Ipv4Address::new(TCP_RX_IP),
+                crate::net::l2::ethernet::MacAddress::new(TCP_RX_MAC),
+                1,
+            );
+            stack.arp_cache_insert_on(
+                if_id,
+                remote_ip,
+                crate::net::l2::ethernet::MacAddress::new(remote_mac),
+                1,
+            );
         }
 
         let destination_port = 42_176;
@@ -1047,7 +1245,11 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
             let frame = frame_for(payload)?;
             for burst in [1, NETWORK_PATH_MAX_BURST] {
                 let workload = NetworkWorkload { payload_len, burst };
-                let rx_burst = || measure_rx_burst(&state, &endpoint, &frame, payload, burst, drain);
+                let rx_burst = || measure_rx_burst(
+                    &state, core::iter::repeat_n(frame.as_slice(), burst),
+                    ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN, drain,
+                    || endpoint.try_recv().map(|(_, _, _, packet)| packet),
+                );
                 let tx_burst = async |sequence| {
                     send_benchmark_tcp_burst(
                         runtime, if_id, &state, local, remote, workload, sequence, drain,
@@ -1106,6 +1308,9 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
                 }
             }
         }
+        benchmark_tcp_rx(
+            runtime, if_id, &state, TcpRxPeer { local_mac, local_ip, next_seq: 5000 }, drain,
+        )?;
         benchmark_interrupt_rx(runtime, if_id, &online, &state, &endpoint, frame_for).await
     }
     .await;

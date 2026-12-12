@@ -37,7 +37,7 @@ Accepted ADR を優先してください。
 
 - 実装:
   [../../kernel/src/test/runtime_dispatch.rs](../../kernel/src/test/runtime_dispatch.rs)
-- `cargo run -p qemu_runner -- network network.zero_copy_benchmark` は、fake port の RX buffer completion から UDP endpoint までと、pool-backed TCP segment の構築から TX lease の completion までを boot 後の独立 runtime 上で測定する。各 core の protocol command は計測 task が同期的に drain するため、command worker の scheduling / affinity は測定対象外である。RX の区間には device write を模した frame 注入を、TX の区間には実際の TX queue worker の scheduling と fake driver による wire 長・checksum・payload 検査を含み、TCP connection の admission / ACK / 再送は測定対象外である。
+- `cargo run -p qemu_runner -- network network.zero_copy_benchmark` は、fake port の RX buffer completion から UDP endpoint または確立済み TCP 接続での本文取得までと、pool-backed TCP segment の構築から TX lease の completion までを boot 後の独立 runtime 上で測定する。各 core の protocol command は計測 task が同期的に drain するため、command worker の scheduling / affinity は測定対象外である。RX の区間には device write を模した frame 注入を、TX の区間には実際の TX queue worker の scheduling と fake driver による wire 長・checksum・payload 検査を含み、TX の計測には TCP 接続への収容、ACK 受信、再送を含めない。TCP 受信では相手フレームの準備と接続確立を計測前に済ませ、受信に伴う ACK 生成を含める。ACK の送信完了は待たず、専用の相手アドレスで TX 計測と分離する。
 - `rx_event_to_udp_wake` は、通常のワーカーが稼働し、UDP 受信タスクが空キューで待機している状態で、テスト用ポートのイベント投入からデータグラム受信までを測定する。フレームの準備とサンプル間の待機は計測区間の外に置く。単独実行時は背景トラフィックを避けるため起動用 NIC を接続しない。
 - TCG 上の cycle throughput は変更間の比較値であり、実 NIC throughput の代用ではない。
 - QEMU VirtIO の RX/TX/recycle case は ownership と integration の gate であり、その測定値だけから実 NIC の `>= 10Gbps` 達成を主張しない。
