@@ -62,6 +62,88 @@ pub fn test_ntp_timestamp_rejects_unsupported_era_without_anchor() {
 #[cfg(test)]
 #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
 #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+fn test_ntp_one_deadline_covers_send_and_reply() {
+    use core::cell::Cell;
+    use core::future::poll_fn;
+    use core::task::{Context, Poll, Waker};
+
+    let mut cx = Context::from_waker(Waker::noop());
+    for admit in [false, true] {
+        let can_send = Cell::new(false);
+        let waiting_for_reply = Cell::new(false);
+        let expired = Cell::new(false);
+        let send = poll_fn(|_| {
+            assert!(!expired.get(), "send retried after expiry");
+            if can_send.get() {
+                Poll::Ready(Ok(NtpHeader::SIZE))
+            } else {
+                Poll::Pending
+            }
+        });
+        let receive = poll_fn(|_| {
+            waiting_for_reply.set(true);
+            Poll::Pending::<Result<(), NetworkError>>
+        });
+        let deadline = poll_fn(|_| {
+            if expired.get() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        });
+        let mut exchange = core::pin::pin!(exchange_with_deadline(send, receive, deadline));
+        assert!(exchange.as_mut().poll(&mut cx).is_pending());
+        assert!(!waiting_for_reply.get());
+        can_send.set(admit);
+        assert!(exchange.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(waiting_for_reply.get(), admit);
+        expired.set(true);
+        assert_eq!(
+            exchange.as_mut().poll(&mut cx),
+            Poll::Ready(Err(EndpointError::Timeout))
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+#[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+fn test_ntp_timer_failure_and_exchange_results_are_distinct() {
+    use core::future::{pending, ready};
+    use core::task::{Context, Poll, Waker};
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let failed = exchange_with_deadline(
+        ready(Ok(NtpHeader::SIZE)),
+        ready(Ok(7u8)),
+        ready(Err(TimerError::MemoryExhausted)),
+    );
+    assert_eq!(
+        core::pin::pin!(failed).poll(&mut cx),
+        Poll::Ready(Err(EndpointError::Timer(TimerError::MemoryExhausted)))
+    );
+    let mut run = |send, reply| {
+        let exchange = exchange_with_deadline(ready(send), ready(reply), pending());
+        core::pin::pin!(exchange).poll(&mut cx)
+    };
+    assert_eq!(run(Ok(48), Ok(7u8)), Poll::Ready(Ok(7)));
+    assert_eq!(
+        run(Err(NetworkError::ConnectionClosed), Ok(7)),
+        Poll::Ready(Err(EndpointError::Internal))
+    );
+    assert_eq!(
+        run(Ok(48), Err(NetworkError::ConnectionClosed)),
+        Poll::Ready(Err(EndpointError::NotConnected))
+    );
+    assert_eq!(
+        run(Ok(48), Err(NetworkError::ResourceExhausted)),
+        Poll::Ready(Err(EndpointError::ResourceExhausted))
+    );
+}
+
+#[cfg(test)]
+#[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+#[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
 fn test_ntp_time_selection_requires_a_synchronized_server_stratum() {
     let select = |flags, stratum| {
         let mut bytes = [0u8; NtpHeader::SIZE];

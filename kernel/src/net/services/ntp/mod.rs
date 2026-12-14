@@ -8,7 +8,10 @@ use crate::net::l4::EndpointError;
 use crate::net::l4::udp::UdpAddr;
 use crate::net::payload::GeneratedPacketWriter;
 use crate::net::runtime::NetRuntimeHandle;
+use crate::net::types::NetworkError;
+use core::future::Future;
 use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};
+use kernel_api::service::time::TimerError;
 
 #[cfg(any(test, feature = "qemu-test-export"))]
 pub mod tests;
@@ -174,12 +177,59 @@ pub(crate) fn apply_synced_unix_time(unix_time: u64) {
     crate::drivers::time::set_unix_timestamp(unix_time);
 }
 
+/// The send and reply share a single deadline. Dropping an admitted UDP
+/// send abandons its completion, not the datagram already queued.
+async fn exchange_with_deadline<T>(
+    send: impl Future<Output = Result<usize, NetworkError>>,
+    receive: impl Future<Output = Result<T, NetworkError>>,
+    deadline: impl Future<Output = Result<(), TimerError>>,
+) -> Result<T, EndpointError> {
+    use core::future::poll_fn;
+    use core::task::Poll;
+
+    let mut deadline = core::pin::pin!(deadline);
+    let deadline_error = |result| match result {
+        Ok(()) => {
+            log::warn!("[NTP] Exchange timed out");
+            EndpointError::Timeout
+        }
+        Err(cause) => EndpointError::Timer(cause),
+    };
+
+    // Check expiry before polling an unadmitted send, including on wake.
+    let mut send = core::pin::pin!(send);
+    poll_fn(|cx| {
+        if let Poll::Ready(result) = deadline.as_mut().poll(cx) {
+            return Poll::Ready(Err(deadline_error(result)));
+        }
+        send.as_mut().poll(cx).map_err(|_| EndpointError::Internal)
+    })
+    .await?;
+
+    // Preserve with_timeout's preference for an already delivered reply.
+    let mut receive = core::pin::pin!(receive);
+    poll_fn(|cx| {
+        if let Poll::Ready(result) = receive.as_mut().poll(cx) {
+            return Poll::Ready(result.map_err(|error| match error {
+                NetworkError::ResourceExhausted => EndpointError::ResourceExhausted,
+                NetworkError::ConnectionClosed => EndpointError::NotConnected,
+                _ => EndpointError::Internal,
+            }));
+        }
+        deadline
+            .as_mut()
+            .poll(cx)
+            .map(|result| Err(deadline_error(result)))
+    })
+    .await
+}
+
 /// Performs one SNTP exchange with `server` and applies the server time.
 ///
 /// # Errors
 ///
-/// Returns [`EndpointError::Timeout`] when no response arrives within the
-/// exchange deadline, [`EndpointError::Timer`] when the deadline timer cannot
+/// Returns [`EndpointError::Timeout`] when sending and receiving exceed their
+/// shared five-second deadline, [`EndpointError::Timer`] when the timer cannot
 /// be admitted, and [`EndpointError::Internal`] when the socket cannot be used
 /// or the response fails source, origin, mode, version, leap, stratum, or era
 /// validation.
@@ -211,55 +261,37 @@ pub async fn sync_time_in(
     let payload = req
         .request_payload_in(runtime)
         .ok_or(EndpointError::Internal)?;
-    socket
-        .send(crate::net::l4::udp::UdpPayload::Data(payload), remote)
-        .await
-        .map_err(|_| EndpointError::Internal)?;
-
-    use crate::task::{TimeoutResult, with_timeout};
     const NTP_TIMEOUT_MS: u64 = 5_000;
+    let (_if_id, src, _ttl, packet) = exchange_with_deadline(
+        socket.send(crate::net::l4::udp::UdpPayload::Data(payload), remote),
+        socket.recv(),
+        crate::task::sleep_ms(NTP_TIMEOUT_MS),
+    )
+    .await?;
 
-    match with_timeout(socket.recv(), NTP_TIMEOUT_MS).await {
-        TimeoutResult::Completed(Ok((_if_id, src, _ttl, packet))) => {
-            let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
-                return Err(EndpointError::Internal);
-            };
-            if src.ip_v4() != Some(server) || src.port() != NTP_PORT {
-                return Err(EndpointError::Internal);
-            }
-            let header = crate::net::payload::PacketPayloadView::new(&packet)
-                .read_array::<{ NtpHeader::SIZE }>(0)
-                .ok_or(EndpointError::Internal)?;
-            let resp = NtpHeader::decode(&header).ok_or(EndpointError::Internal)?;
-
-            // RFC 4330 Section 5: The client SHOULD verify that the originate timestamp
-            // in the response matches the transmit timestamp in the request.
-            if !resp.origin_timestamp.is_equal(&sent_ts) {
-                log::warn!(
-                    "[NTP] Security: Originate timestamp mismatch! Dropping spoofed response."
-                );
-                return Err(EndpointError::Internal);
-            }
-
-            let unix_time = resp
-                .synchronized_server_seconds(req.version())
-                .ok_or(EndpointError::Internal)?;
-
-            log::info!("[NTP] Synced time: {} (UNIX)", unix_time);
-            apply_synced_unix_time(unix_time);
-            Ok(unix_time)
-        }
-        TimeoutResult::Completed(Err(crate::net::types::NetworkError::ResourceExhausted)) => {
-            Err(EndpointError::ResourceExhausted)
-        }
-        TimeoutResult::Completed(Err(crate::net::types::NetworkError::ConnectionClosed)) => {
-            Err(EndpointError::NotConnected)
-        }
-        TimeoutResult::Completed(Err(_)) => Err(EndpointError::Internal),
-        TimeoutResult::TimerFailed(cause) => Err(EndpointError::Timer(cause)),
-        TimeoutResult::TimedOut => {
-            log::warn!("[NTP] Response timed out ({}ms)", NTP_TIMEOUT_MS);
-            Err(EndpointError::Timeout)
-        }
+    let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
+        return Err(EndpointError::Internal);
+    };
+    if src.ip_v4() != Some(server) || src.port() != NTP_PORT {
+        return Err(EndpointError::Internal);
     }
+    let header = crate::net::payload::PacketPayloadView::new(&packet)
+        .read_array::<{ NtpHeader::SIZE }>(0)
+        .ok_or(EndpointError::Internal)?;
+    let resp = NtpHeader::decode(&header).ok_or(EndpointError::Internal)?;
+
+    // RFC 4330 Section 5: The client SHOULD verify that the originate timestamp
+    // in the response matches the transmit timestamp in the request.
+    if !resp.origin_timestamp.is_equal(&sent_ts) {
+        log::warn!("[NTP] Security: Originate timestamp mismatch! Dropping spoofed response.");
+        return Err(EndpointError::Internal);
+    }
+
+    let unix_time = resp
+        .synchronized_server_seconds(req.version())
+        .ok_or(EndpointError::Internal)?;
+
+    log::info!("[NTP] Synced time: {} (UNIX)", unix_time);
+    apply_synced_unix_time(unix_time);
+    Ok(unix_time)
 }
