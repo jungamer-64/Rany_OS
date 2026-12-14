@@ -388,6 +388,23 @@ impl Building {
     }
 }
 
+// Only host metadata reservation identifies allocation failure here. The
+// original build error still owns the exact RAM stages needed by retirement.
+fn ring_build_status(cause: &QueueBuildError) -> KapiError {
+    match cause {
+        QueueBuildError::MetadataAllocation { .. } => KapiError::OutOfMemory,
+        QueueBuildError::DescriptorLimit { .. } | QueueBuildError::Memory(_) => KapiError::IoError,
+    }
+}
+
+fn command_build_status(cause: &NetCommandBuildError) -> KapiError {
+    match cause {
+        NetCommandBuildError::MetadataAllocation { .. } => KapiError::OutOfMemory,
+        NetCommandBuildError::Ring { cause, .. } => ring_build_status(cause),
+        NetCommandBuildError::Protocol { .. } => KapiError::IoError,
+    }
+}
+
 fn advance_rx(
     slot: &mut RxSlot,
     runtime: &Runtime,
@@ -403,7 +420,10 @@ fn advance_rx(
         RxStage::Allocated(memory) => {
             match PreparedSplitVirtQueue::prepare(slot.identity, slot.layout, interrupt, memory) {
                 Ok(queue) => (RxStage::Prepared(queue), Ok(false)),
-                Err(cause) => (RxStage::BuildFailed(cause), Err(KapiError::IoError)),
+                Err(cause) => {
+                    let status = ring_build_status(&cause);
+                    (RxStage::BuildFailed(cause), Err(status))
+                }
             }
         }
         RxStage::Prepared(queue) => {
@@ -442,7 +462,10 @@ fn advance_command<T, Q>(
                     protocol,
                 ) {
                     Ok(queue) => (CommandStage::Prepared(queue), Ok(false)),
-                    Err(cause) => (CommandStage::BuildFailed(cause), Err(KapiError::IoError)),
+                    Err(cause) => {
+                        let status = command_build_status(&cause);
+                        (CommandStage::BuildFailed(cause), Err(status))
+                    }
                 },
             }
         }
