@@ -69,20 +69,20 @@ impl PmtuCache {
 
     /// Update PMTU for a destination (called when receiving ICMP Fragmentation Needed)
     pub fn update(&mut self, dst: Ipv4Address, new_mtu: u16, current_time: u64) {
-        let clamped_mtu = new_mtu.clamp(PmtuEntry::MIN_MTU, PmtuEntry::MAX_MTU);
+        let learned = PmtuEntry::new(new_mtu, current_time);
 
         if let Some(entry) = self.entries.get_mut(&dst) {
-            if clamped_mtu < entry.pmtu {
-                entry.pmtu = clamped_mtu;
-                entry.updated_at = current_time;
+            // A live estimate can only decrease. An expired entry is a
+            // cache miss even when no lookup preceded the new report.
+            if entry.is_expired(current_time) || learned.pmtu < entry.pmtu {
+                *entry = learned;
             }
         } else {
             // Evict oldest entry if at capacity
             if self.entries.len() >= self.max_entries {
                 self.evict_oldest();
             }
-            self.entries
-                .insert(dst, PmtuEntry::new(clamped_mtu, current_time));
+            self.entries.insert(dst, learned);
         }
     }
 
@@ -97,4 +97,35 @@ impl PmtuCache {
             self.entries.remove(&key);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ipv4_pmtu_relearns_an_expired_path_without_extending_live_estimates() {
+    let path = Ipv4Address::new([192, 0, 2, 1]);
+    let other = Ipv4Address::new([192, 0, 2, 2]);
+    let third = Ipv4Address::new([192, 0, 2, 3]);
+    let mut cache = PmtuCache::new(2);
+    let boundary = 10 + PmtuEntry::TIMEOUT_MS;
+    cache.update(path, 1200, 10);
+    cache.update(other, 1300, boundary - 1);
+    cache.update(path, 1200, boundary - 1);
+    cache.update(path, 1400, boundary);
+    assert_eq!(cache.get(path, boundary), 1200);
+    let expired = boundary + 1;
+    assert_eq!(cache.get(path, expired), PmtuEntry::DEFAULT_MTU);
+
+    cache.update(path, 1200, expired);
+    assert_eq!(cache.get(path, expired), 1200);
+    assert_eq!(cache.get(other, expired), 1300);
+    cache.update(third, 1350, expired + 1);
+    assert_eq!(cache.get(other, expired + 1), PmtuEntry::DEFAULT_MTU);
+    assert_eq!(cache.get(path, expired + 1), 1200);
+
+    // A later report can arrive directly, without a preceding get.
+    let later = expired + PmtuEntry::TIMEOUT_MS + 1;
+    cache.update(path, 1400, later);
+    assert_eq!(cache.get(path, later), 1400);
+    cache.update(path, 1100, later + 1);
+    assert_eq!(cache.get(path, later + 1), 1100);
 }

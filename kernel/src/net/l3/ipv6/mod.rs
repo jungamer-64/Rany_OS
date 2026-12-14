@@ -789,12 +789,12 @@ impl Ipv6PmtuEntry {
         Self {
             pmtu: pmtu.clamp(Self::MIN_MTU, Self::MAX_MTU),
             updated_at: timestamp,
-            next_probe: timestamp + Self::TIMEOUT_MS,
+            next_probe: timestamp.saturating_add(Self::TIMEOUT_MS),
         }
     }
 
     fn is_expired(&self, current_time: u64) -> bool {
-        current_time.saturating_sub(self.updated_at) > Self::TIMEOUT_MS
+        current_time > self.next_probe
     }
 }
 
@@ -826,14 +826,14 @@ impl Ipv6PmtuCache {
     }
 
     pub fn update(&mut self, dst: Ipv6Address, new_mtu: u32, current_time: u64) {
-        let clamped_mtu = new_mtu.clamp(Ipv6PmtuEntry::MIN_MTU, Ipv6PmtuEntry::MAX_MTU);
+        let learned = Ipv6PmtuEntry::new(new_mtu, current_time);
 
         if let Some(entry) = self.entries.get_mut(&dst) {
-            if clamped_mtu < entry.pmtu {
+            // Only live estimates constrain a new report. Replace the age
+            // key as well, so eviction cannot retire the relearned path.
+            if entry.is_expired(current_time) || learned.pmtu < entry.pmtu {
                 self.lru.remove(&(entry.updated_at, dst));
-                entry.pmtu = clamped_mtu;
-                entry.updated_at = current_time;
-                entry.next_probe = current_time + Ipv6PmtuEntry::TIMEOUT_MS;
+                *entry = learned;
                 self.lru.insert((current_time, dst));
             }
             return;
@@ -842,8 +842,7 @@ impl Ipv6PmtuCache {
         if self.entries.len() >= self.max_entries {
             self.evict_oldest();
         }
-        self.entries
-            .insert(dst, Ipv6PmtuEntry::new(clamped_mtu, current_time));
+        self.entries.insert(dst, learned);
         self.lru.insert((current_time, dst));
     }
 
@@ -852,4 +851,45 @@ impl Ipv6PmtuCache {
             self.entries.remove(&oldest_key);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ipv6_pmtu_relearns_an_expired_path_and_replaces_its_eviction_key() {
+    let path = Ipv6Address::parse_text("2001:db8::1").unwrap();
+    let other = Ipv6Address::parse_text("2001:db8::2").unwrap();
+    let third = Ipv6Address::parse_text("2001:db8::3").unwrap();
+    let mut cache = Ipv6PmtuCache::new(2);
+    let boundary = 10 + Ipv6PmtuEntry::TIMEOUT_MS;
+    cache.update(path, 1300, 10);
+    cache.update(other, 1350, boundary - 1);
+    cache.update(path, 1300, boundary - 1);
+    cache.update(path, 1400, boundary);
+    assert_eq!(cache.get(&path, boundary), 1300);
+    let expired = boundary + 1;
+    assert_eq!(cache.get(&path, expired), Ipv6PmtuEntry::DEFAULT_MTU);
+
+    cache.update(path, 1300, expired);
+    assert_eq!(cache.get(&path, expired), 1300);
+    assert_eq!(cache.get(&other, expired), 1350);
+    assert_eq!(cache.lru.len(), 2);
+    assert_eq!(
+        cache.entries[&path].next_probe,
+        expired + Ipv6PmtuEntry::TIMEOUT_MS
+    );
+    cache.update(third, 1380, expired + 1);
+    assert_eq!(cache.get(&other, expired + 1), Ipv6PmtuEntry::DEFAULT_MTU);
+    assert_eq!(cache.get(&path, expired + 1), 1300);
+
+    let later = expired + Ipv6PmtuEntry::TIMEOUT_MS + 1;
+    cache.update(path, 1400, later);
+    assert_eq!(cache.get(&path, later), 1400);
+    cache.update(path, 1280, later + 1);
+    assert_eq!(cache.get(&path, later + 1), 1280);
+    cache.update(path, 1380, u64::MAX);
+    assert_eq!(cache.get(&path, u64::MAX), 1380);
+    assert_eq!(cache.entries[&path].next_probe, u64::MAX);
+    cache.update(path, 1300, u64::MAX);
+    assert_eq!(cache.get(&path, u64::MAX), 1300);
+    assert_eq!(cache.entries[&path].next_probe, u64::MAX);
 }
