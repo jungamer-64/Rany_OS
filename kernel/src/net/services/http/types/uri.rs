@@ -133,6 +133,27 @@ impl HttpRequestTarget {
         is_valid_request_target(value).then_some(Self(value.to_string()))
     }
 
+    fn from_absolute_suffix(suffix: &str) -> Option<Self> {
+        if suffix.is_empty() {
+            return Some(Self::root());
+        }
+        if !suffix.starts_with('?') {
+            return Self::parse(suffix);
+        }
+        // Keep rejecting fragments on pathless URIs. An encoded %23 is query data.
+        if suffix.contains('#') {
+            return None;
+        }
+        // RFC 9112 §3.2.1: supply the missing path, preserving the entire query.
+        let mut target = String::new();
+        target
+            .try_reserve_exact(suffix.len().checked_add(1)?)
+            .ok()?;
+        target.push('/');
+        target.push_str(suffix);
+        is_valid_request_target(&target).then_some(Self(target))
+    }
+
     pub fn root() -> Self {
         Self(String::from("/"))
     }
@@ -183,16 +204,11 @@ impl HttpRequestUri {
     }
 
     fn parse_absolute(scheme: HttpScheme, rest: &str) -> Option<Self> {
-        let slash_idx = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..slash_idx];
-        let target = if slash_idx == rest.len() {
-            HttpRequestTarget::root()
-        } else {
-            HttpRequestTarget::parse(&rest[slash_idx..])?
-        };
-
+        let boundary = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, suffix) = rest.split_at(boundary);
         let default_port = HttpPort::new(scheme.default_port())?;
         let (host, port) = parse_host_and_port(authority, default_port)?;
+        let target = HttpRequestTarget::from_absolute_suffix(suffix)?;
 
         Some(Self::Absolute {
             scheme,
@@ -214,5 +230,26 @@ impl fmt::Display for HttpRequestUri {
                 target,
             } => write!(f, "{}://{}:{}{}", scheme, host, port.as_u16(), target),
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+mod tests {
+    use super::HttpRequestUri;
+
+    #[test]
+    fn absolute_uri_supplies_only_the_missing_path_before_a_query() {
+        for (url, expected) in [
+            ("http://app.test", "/"),
+            ("http://app.test?", "/?"),
+            ("http://app.test?q=one", "/?q=one"),
+            ("http://[::1]:8080?a=/b?c=%23", "/?a=/b?c=%23"),
+            ("https://app.test/x?q=/a?b", "/x?q=/a?b"),
+        ] {
+            let uri = HttpRequestUri::parse(url).unwrap();
+            assert_eq!(uri.as_request_target().as_str(), expected);
+        }
+        assert!(HttpRequestUri::parse("http://app.test?q=x#section").is_none());
+        assert!(HttpRequestUri::origin_form("?q=one").is_none());
     }
 }

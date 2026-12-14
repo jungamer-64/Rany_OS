@@ -377,6 +377,18 @@ mod tests {
     }
 
     #[test]
+    fn pathless_query_stays_out_of_the_peer_and_host_header() {
+        let request = HttpRequest::get("https://app.test:8443?next=/docs?x=%23").unwrap();
+        let (request, peer, port, tls) = HttpClient::prepare_request(request).unwrap();
+        assert_eq!((peer.as_str(), port, tls), ("app.test", 8443, true));
+        assert_single_host(&request, "app.test:8443");
+        assert_eq!(
+            request.uri.as_request_target().as_str(),
+            "/?next=/docs?x=%23"
+        );
+    }
+
+    #[test]
     fn explicit_host_is_not_replaced_or_duplicated() {
         let request = HttpRequest::post("https://app.test:8443/x")
             .unwrap()
