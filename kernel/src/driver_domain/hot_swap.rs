@@ -367,28 +367,27 @@ pub fn health_status(id: DriverDomainId) -> Result<CellHealthStatus, DriverDomai
 /// The service host reconciles switching, validation and retained reclamation.
 pub fn poll_validation_windows() {
     let manager = driver_domain_manager();
-    let snapshots = manager.list_snapshots();
-    for snap in snapshots {
-        if !matches!(
-            snap.hot_swap_state,
-            HotSwapState::Validating | HotSwapState::Switching | HotSwapState::Error
-        ) {
-            continue;
+    let ids = match manager.maintenance_ids(super::MaintenancePass::Validation) {
+        Ok(ids) => ids,
+        Err(cause) => {
+            log::error!("driver validation snapshot deferred: {cause}");
+            return;
         }
+    };
+    for id in ids {
         // A suspended lifecycle invocation retains this admission. Health
         // observation must not publish a verdict about its intermediate state.
-        let invocation =
-            match manager.reserve_call(snap.id, super::LifecycleOperation::ResolveUpdate) {
-                Ok(invocation) => invocation,
-                Err(
-                    DriverDomainError::LifecycleInProgress { .. } | DriverDomainError::NotFound(_),
-                ) => continue,
-                Err(cause) => {
-                    log::error!("[DriverDomain] Update observer admission failed: {cause}");
-                    continue;
-                }
-            };
-        match manager.with_cell(snap.id, |cell| cell.snapshot()) {
+        let invocation = match manager.reserve_call(id, super::LifecycleOperation::ResolveUpdate) {
+            Ok(invocation) => invocation,
+            Err(DriverDomainError::LifecycleInProgress { .. } | DriverDomainError::NotFound(_)) => {
+                continue;
+            }
+            Err(cause) => {
+                log::error!("[DriverDomain] Update observer admission failed: {cause}");
+                continue;
+            }
+        };
+        match manager.with_cell(id, |cell| cell.snapshot()) {
             Ok(current) => poll_one_validation(&current, &invocation),
             Err(cause) => log::error!("[DriverDomain] Update observer snapshot failed: {cause}"),
         }

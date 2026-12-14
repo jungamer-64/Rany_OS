@@ -153,6 +153,13 @@ pub enum RestartPhase {
     Starting,
 }
 
+#[derive(Clone, Copy)]
+enum MaintenancePass {
+    Startup,
+    Restart,
+    Validation,
+}
+
 /// Lifecycle work that exclusively owns a DriverDomain while callbacks run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleOperation {
@@ -561,6 +568,36 @@ impl DriverDomainManager {
         cells.remove(&id).ok_or(DriverDomainError::NotFound(id))
     }
 
+    // Snapshot each pass separately: an earlier pass can change which cells
+    // need work. Only IDs cross the lock boundary; callers recheck live state.
+    fn maintenance_ids(
+        &self,
+        pass: MaintenancePass,
+    ) -> Result<Vec<DriverDomainId>, DriverDomainError> {
+        let cells = self
+            .cells
+            .lock()
+            .map_err(|_| DriverDomainError::RegistryPoisoned)?;
+        let matching = cells.values().filter(|cell| match pass {
+            MaintenancePass::Startup => cell.state == DriverDomainState::Starting,
+            MaintenancePass::Restart => matches!(cell.state, DriverDomainState::Restarting(_)),
+            MaintenancePass::Validation => matches!(
+                cell.hot_swap_state,
+                HotSwapState::Validating | HotSwapState::Switching | HotSwapState::Error
+            ),
+        });
+        let count = matching.clone().count();
+        let mut ids = Vec::new();
+        if count != 0 {
+            ids.try_reserve_exact(count)
+                .map_err(|_| DriverDomainError::OutOfMemory)?;
+            for cell in matching {
+                ids.push(cell.id);
+            }
+        }
+        Ok(ids)
+    }
+
     /// 全DriverCellのスナップショットを取得
     pub fn list_snapshots(&self) -> Vec<DriverDomainSnapshot> {
         match self.cells.lock() {
@@ -862,6 +899,41 @@ mod tests {
 #[cfg(test)]
 mod lifecycle_call_tests {
     use super::*;
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn maintenance_ids_preserve_pass_membership_and_order() {
+        use DriverDomainState::{Restarting, Running, Starting, Updating};
+        use HotSwapState::{Error, Idle, Loading, Switching, Validating};
+
+        let manager = DriverDomainManager::new();
+        let id = DriverDomainId::new;
+        let ids = |pass| manager.maintenance_ids(pass).unwrap();
+        assert!(ids(MaintenancePass::Startup).is_empty());
+        for (number, state, swap) in [
+            (8, Starting, Idle),
+            (7, Running, Error),
+            (6, Restarting(RestartPhase::Removing), Idle),
+            (5, Updating, Loading),
+            (4, Updating, Switching),
+            (3, Running, Validating),
+            (2, Restarting(RestartPhase::Starting), Idle),
+            (1, Starting, Idle),
+        ] {
+            let mut cell = DriverDomain::new(id(number), String::from("owner"));
+            cell.state = state;
+            cell.hot_swap_state = swap;
+            manager.register(cell).unwrap();
+        }
+        let startups = ids(MaintenancePass::Startup);
+        assert_eq!(ids(MaintenancePass::Restart), [id(2), id(6)]);
+        assert_eq!(ids(MaintenancePass::Validation), [id(3), id(4), id(7)]);
+        manager
+            .with_cell_mut(id(1), |cell| cell.state = Running)
+            .unwrap();
+        assert_eq!(startups, [id(1), id(8)]);
+        assert_eq!(ids(MaintenancePass::Startup), [id(8)]);
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]

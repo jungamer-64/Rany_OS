@@ -650,20 +650,23 @@ pub fn unload_all() {
 /// work runs outside the DriverDomain registry; Busy preserves its owner.
 pub(crate) fn progress_startups() {
     let manager = driver_domain_manager();
-    for snapshot in manager.list_snapshots() {
-        if snapshot.state != DriverDomainState::Starting {
-            continue;
+    let ids = match manager.maintenance_ids(super::MaintenancePass::Startup) {
+        Ok(ids) => ids,
+        Err(cause) => {
+            log::error!("driver startup snapshot deferred: {cause}");
+            return;
         }
-        match start(snapshot.id) {
+    };
+    for id in ids {
+        match start(id) {
             Ok(_)
             | Err(
                 DriverDomainError::StartupPending { .. }
                 | DriverDomainError::LifecycleInProgress { .. },
             ) => {}
-            Err(cause) => log::error!(
-                "driver startup {} failed with its owner retained: {cause}",
-                snapshot.id
-            ),
+            Err(cause) => {
+                log::error!("driver startup {id} failed with its owner retained: {cause}")
+            }
         }
     }
 }

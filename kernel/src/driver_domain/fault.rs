@@ -578,15 +578,19 @@ pub(crate) fn progress_cell_panics() {
 
 pub(crate) fn progress_restarts() {
     let manager = driver_domain_manager();
-    for snapshot in manager.list_snapshots() {
-        if !matches!(snapshot.state, DriverDomainState::Restarting(_)) {
-            continue;
+    let ids = match manager.maintenance_ids(super::MaintenancePass::Restart) {
+        Ok(ids) => ids,
+        Err(cause) => {
+            log::error!("driver restart snapshot deferred: {cause}");
+            return;
         }
-        if let Err(cause) = attempt_restart(snapshot.id)
+    };
+    for id in ids {
+        if let Err(cause) = attempt_restart(id)
             && !restart_waiting(&cause)
         {
             super::stats::global_stats().on_restart_failed();
-            if let Err(observer) = manager.with_cell_mut(snapshot.id, |cell| {
+            if let Err(observer) = manager.with_cell_mut(id, |cell| {
                 if matches!(
                     cell.state,
                     DriverDomainState::Restarting(
@@ -600,10 +604,7 @@ pub(crate) fn progress_restarts() {
             }) {
                 log::error!("restart failure observer unavailable: {observer}");
             }
-            log::error!(
-                "driver restart {} failed with its owners retained: {cause}",
-                snapshot.id
-            );
+            log::error!("driver restart {id} failed with its owners retained: {cause}");
         }
     }
 }
