@@ -728,8 +728,9 @@ impl NetworkStack {
                 }
             }
             17 => {
-                let has_udp_port = crate::net::l4::socket::has_udp_port_in(runtime, src_port);
-                if !has_udp_port {
+                // A port bound only on another interface cannot account for
+                // the quoted datagram on this path.
+                if crate::net::l4::socket::find_udp_by_port_in(runtime, src_port, if_id).is_none() {
                     return;
                 }
             }
@@ -999,9 +1000,87 @@ impl NetworkStack {
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+fn udp_fragmentation_needed(local: Ipv4Address, remote: Ipv4Address, port: u16) -> PacketPayload {
+    use crate::net::l3::ipv4::data_checksum;
+    use crate::net::l4::test_support::packet_fixture_with_data;
+
+    // Fragmentation Needed quotes the first 28 bytes of a 1500-byte datagram.
+    let mut message = [0; 36];
+    message[0] = 3;
+    message[1] = DestUnreachCode::FragmentationNeeded as u8;
+    message[6..8].copy_from_slice(&1200u16.to_be_bytes());
+    let mut quote = Ipv4PacketMut::new(&mut message[8..]).unwrap();
+    quote
+        .init_header()
+        .set_source(local)
+        .set_destination(remote)
+        .set_protocol(IpProtocol::Udp)
+        .set_total_length(1500)
+        .update_checksum();
+    message[28..30].copy_from_slice(&port.to_be_bytes());
+    message[30..32].copy_from_slice(&30_001u16.to_be_bytes());
+    message[32..34].copy_from_slice(&1480u16.to_be_bytes());
+    let checksum = data_checksum(&message, 0);
+    message[2..4].copy_from_slice(&checksum.to_be_bytes());
+    PacketPayload::try_single(packet_fixture_with_data(&message)).unwrap()
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn ipv4_udp_pmtu_requires_a_binding_on_the_ingress_interface() {
+    use crate::net::l3::ipv4::PmtuEntry;
+    use crate::net::l4::udp::UdpEndpoint;
+    use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+    use crate::net::types::InterfaceScope;
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let interface = |name, address, mac| {
+        let id = manager::register_interface_in(runtime, name, PrimaryPreference::Auto).unwrap();
+        let mut config = NetworkConfig::default();
+        config.mac = MacAddress::new(mac);
+        config.ipv4.address = address;
+        manager::set_interface_config_in(runtime, id, config).unwrap();
+        manager::set_interface_link_state_in(runtime, id, LinkState::Up).unwrap();
+        id
+    };
+    let local = Ipv4Address::new([192, 0, 2, 2]);
+    let router = Ipv4Address::new([192, 0, 2, 1]);
+    let remote = Ipv4Address::new([203, 0, 113, 5]);
+    let ingress = interface("pmtu-a", local, [2, 0, 0, 0, 0, 1]);
+    let other = interface(
+        "pmtu-b",
+        Ipv4Address::new([198, 51, 100, 2]),
+        [2, 0, 0, 0, 0, 2],
+    );
+    manager::set_default_route_v4_in(runtime, ingress, router, 10).unwrap();
+    let port = 50_000;
+    // Rebind the same port, keeping the quote and arrival interface fixed.
+    for (scope, mtu) in [
+        (InterfaceScope::Pinned(ingress), 1200),
+        (
+            InterfaceScope::Pinned(other),
+            usize::from(PmtuEntry::DEFAULT_MTU),
+        ),
+        (InterfaceScope::Any, 1200),
+    ] {
+        let _endpoint = UdpEndpoint::bind_in(runtime, scope, port, None).unwrap();
+        let mut stack = NetworkStack::new_in(runtime);
+        stack.refresh_interface_topology();
+        let payload = udp_fragmentation_needed(local, remote, port);
+        stack.process_icmp_payload(runtime, ingress, payload, router, local, 64, 1);
+        assert_eq!(stack.effective_ipv4_pmtu(ingress, remote, 1), mtu);
+        assert_eq!(
+            stack.effective_ipv4_pmtu(other, remote, 1),
+            usize::from(PmtuEntry::DEFAULT_MTU)
+        );
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
 #[test]
 fn icmp_v4_distinguishes_host_routes_from_directed_broadcast() {
-    use crate::net::l3::ipv4::{PmtuEntry, data_checksum};
+    use crate::net::l3::ipv4::PmtuEntry;
     use crate::net::l4::test_support::packet_fixture_with_data;
     use crate::net::l4::udp::UdpEndpoint;
     use crate::net::payload::PacketPayloadView;
@@ -1064,26 +1143,7 @@ fn icmp_v4_distinguishes_host_routes_from_directed_broadcast() {
             unicast
         );
 
-        // A Fragmentation Needed message quotes the first 28 bytes of a
-        // 1500-byte datagram from the bound UDP port. Observe actual PMTU delivery.
-        let mut message = [0; 36];
-        message[0] = 3;
-        message[1] = DestUnreachCode::FragmentationNeeded as u8;
-        message[6..8].copy_from_slice(&1200u16.to_be_bytes());
-        let mut quote = Ipv4PacketMut::new(&mut message[8..]).unwrap();
-        quote
-            .init_header()
-            .set_source(local)
-            .set_destination(remote)
-            .set_protocol(IpProtocol::Udp)
-            .set_total_length(1500)
-            .update_checksum();
-        message[28..30].copy_from_slice(&port.to_be_bytes());
-        message[30..32].copy_from_slice(&30_001u16.to_be_bytes());
-        message[32..34].copy_from_slice(&1480u16.to_be_bytes());
-        let checksum = data_checksum(&message, 0);
-        message[2..4].copy_from_slice(&checksum.to_be_bytes());
-        let payload = PacketPayload::try_single(packet_fixture_with_data(&message)).unwrap();
+        let payload = udp_fragmentation_needed(local, remote, port);
         stack.process_icmp_payload(runtime, if_id, payload, peer, dst, 64, 1);
         let mtu = stack.effective_ipv4_pmtu(if_id, remote, 1);
         assert_eq!(
