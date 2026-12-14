@@ -345,13 +345,15 @@ impl AmdIommuDriver {
             .find(|unit| unit.segment == device.segment && unit.covers_devid(devid))
     }
 
-    pub fn ivmd_ranges_for_device(&self, device: DeviceId) -> Vec<AmdIvmdRange> {
+    fn matching_ivmd_ranges(&self, device: DeviceId) -> impl Iterator<Item = &AmdIvmdRange> {
         let devid = device.requester_id();
         self.ivmd_ranges
             .iter()
-            .copied()
-            .filter(|range| range.segment == device.segment && range.applies_to_devid(devid))
-            .collect()
+            .filter(move |range| range.segment == device.segment && range.applies_to_devid(devid))
+    }
+
+    pub fn ivmd_ranges_for_device(&self, device: DeviceId) -> Vec<AmdIvmdRange> {
+        self.matching_ivmd_ranges(device).copied().collect()
     }
 }
 
@@ -469,6 +471,10 @@ mod startup_tests {
             Some(2 * page)
         );
         assert_eq!(driver.ivmd_ranges_for_device(device).len(), 1);
+        assert_eq!(
+            driver.reject_excluded_ivmd_range(device, page, page),
+            Ok(())
+        );
         assert!(
             driver
                 .ivmd_ranges_for_device(DeviceId::new(0, 0, 2, 0))

@@ -268,8 +268,8 @@ fn add_requester_aliases(
     Ok(())
 }
 
-pub(super) fn reject_excluded_ranges(
-    ranges: &[AmdIvmdRange],
+pub(super) fn reject_excluded_ranges<'a>(
+    ranges: impl IntoIterator<Item = &'a AmdIvmdRange>,
     physical: u64,
     size: u64,
 ) -> Result<(), IommuError> {
@@ -279,7 +279,7 @@ pub(super) fn reject_excluded_ranges(
     let end = physical
         .checked_add(size)
         .ok_or(IommuError::InvalidAddress)?;
-    if ranges.iter().any(|range| {
+    if ranges.into_iter().any(|range| {
         range.exclusion
             && range.range_start < range.range_end
             && physical < range.range_end

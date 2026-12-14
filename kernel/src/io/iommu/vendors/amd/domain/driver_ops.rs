@@ -56,7 +56,7 @@ impl AmdIommuDriver {
         phys_addr: u64,
         size: u64,
     ) -> Result<(), IommuError> {
-        reject_excluded_ranges(&self.ivmd_ranges_for_device(device), phys_addr, size)
+        reject_excluded_ranges(self.matching_ivmd_ranges(device), phys_addr, size)
     }
 
     /// IVRS aliases identify the same requester. Bind devices sharing that
@@ -535,6 +535,44 @@ fn unregistered_driver_without_units() -> AmdIommuDriver {
         hashbrown::HashMap::new(),
     )
     .unwrap()
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn ivmd_exclusion_check_respects_requester_scope_and_page_boundaries() {
+    let mut driver = unregistered_driver_without_units();
+    let first = DeviceId::new(0, 0, 1, 0);
+    let last = DeviceId::new(0, 0, 1, 1);
+    let page = PAGE_SIZE_4K as u64;
+    driver.ivmd_ranges.push(AmdIvmdRange {
+        segment: first.segment,
+        devid_start: first.requester_id(),
+        devid_end: last.requester_id(),
+        range_start: 2 * page,
+        range_end: 3 * page,
+        unity_map: false,
+        read: true,
+        write: true,
+        exclusion: true,
+    });
+
+    for device in [first, last] {
+        assert_eq!(
+            driver.reject_excluded_ivmd_range(device, 2 * page, page),
+            Err(IommuError::InvalidAddress)
+        );
+    }
+    for device in [DeviceId::new(0, 0, 1, 2), DeviceId::new(1, 0, 1, 0)] {
+        assert_eq!(
+            driver.reject_excluded_ivmd_range(device, 2 * page, page),
+            Ok(())
+        );
+    }
+    assert_eq!(driver.reject_excluded_ivmd_range(first, page, page), Ok(()));
+    assert_eq!(
+        driver.reject_excluded_ivmd_range(first, 3 * page, page),
+        Ok(())
+    );
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
