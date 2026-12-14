@@ -339,13 +339,17 @@ enum RequestPhase {
 impl RequestPhase {
     /// The queued-to-cancelled move is indivisible with respect to dispatch.
     fn cancel(&mut self) -> bool {
+        self.reject_queued(IoError::Cancelled)
+    }
+
+    fn reject_queued(&mut self, cause: IoError) -> bool {
         if !matches!(self, Self::Queued(_)) {
             return false;
         }
         let Self::Queued(command) = core::mem::replace(self, Self::Dispatched) else {
             unreachable!("queued phase is exclusively borrowed")
         };
-        *self = Self::Finished(IoCompletion::rejected(command, IoError::Cancelled));
+        *self = Self::Finished(IoCompletion::rejected(command, cause));
         true
     }
 

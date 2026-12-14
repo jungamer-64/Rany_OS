@@ -126,7 +126,7 @@ impl IoScheduler {
         } else {
             RequestPhase::Finished(IoCompletion::rejected(command, IoError::NotSupported))
         };
-        let pending = matches!(phase, RequestPhase::Queued(_));
+        let mut pending = matches!(phase, RequestPhase::Queued(_));
         requests.insert(
             id,
             IoRequest {
@@ -142,19 +142,29 @@ impl IoScheduler {
         );
         self.stats.total_submitted.fetch_add(1, Ordering::Relaxed);
         if pending {
-            let depth = self
-                .stats
-                .current_queue_depth
-                .fetch_add(1, Ordering::Relaxed)
-                + 1;
-            self.stats
-                .max_queue_depth
-                .fetch_max(depth, Ordering::Relaxed);
-            self.queues[priority as usize]
+            let mut queue = self.queues[priority as usize]
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push_back(id);
-        } else {
+                .unwrap_or_else(|error| error.into_inner());
+            if queue.try_reserve(1).is_ok() {
+                let depth = self
+                    .stats
+                    .current_queue_depth
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                self.stats
+                    .max_queue_depth
+                    .fetch_max(depth, Ordering::Relaxed);
+                queue.push_back(id);
+            } else {
+                // No ID was published. The original command is still exclusively
+                // owned by this request, including any CPU transfer lease.
+                let request = requests.get_mut(&id).expect("new request remains locked");
+                let rejected = request.phase.reject_queued(IoError::NoResources);
+                assert!(rejected, "new request was queued under the same lock");
+                pending = false;
+            }
+        }
+        if !pending {
             self.stats.total_completed.fetch_add(1, Ordering::Relaxed);
             self.stats.total_errors.fetch_add(1, Ordering::Relaxed);
         }

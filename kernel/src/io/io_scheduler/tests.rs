@@ -150,6 +150,60 @@ fn abandoned_in_flight_request_remains_owned_until_completion() {
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 #[test]
+fn queue_rejection_preserves_the_original_cpu_transfer() {
+    use crate::resource_registry::dma::assert_abandoned_transfer_retirement;
+
+    let scheduler = registered_scheduler();
+    assert_abandoned_transfer_retirement(&scheduler, |buffer| {
+        let lease = buffer.lease_id();
+        let mut phase = RequestPhase::Queued(IoCommand::BlockRead {
+            lba: 0,
+            blocks: 1,
+            buffer,
+        });
+        assert!(phase.reject_queued(IoError::NoResources));
+        assert!(!phase.cancel());
+        assert_eq!(phase.state(), IoState::Failed);
+        let RequestPhase::Finished(completion) = phase else {
+            panic!("an unpublished transfer must be terminal");
+        };
+        assert!(matches!(
+            &completion,
+            IoCompletion::TransferReturned {
+                result: Err(IoError::NoResources),
+                buffer
+            } if buffer.lease_id() == lease
+        ));
+        scheduler.retain_abandoned(completion);
+    });
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn queue_admission_retains_priority_and_fifo_order() {
+    let scheduler = registered_scheduler();
+    let device = DeviceId::Custom(1);
+    let first = scheduler.submit_command(device, IoCommand::Flush, IoPriority::Normal);
+    let high = scheduler.submit_command(device, IoCommand::Flush, IoPriority::High);
+    let last = scheduler.submit_command(device, IoCommand::Flush, IoPriority::Normal);
+    for mut future in [high, first, last] {
+        assert_eq!(scheduler.next_request(), Some(future.request_id()));
+        assert!(future.cancel());
+        assert_eq!(
+            ready_result(&mut future),
+            IoResult::Error(IoError::Cancelled)
+        );
+    }
+    assert_eq!(scheduler.next_request(), None);
+    assert_eq!(scheduler.stats.max_queue_depth.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        scheduler.stats.current_queue_depth.load(Ordering::Relaxed),
+        0
+    );
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
 fn cancelled_and_dispatched_transfers_retire_the_returned_cpu_lease_once() {
     use crate::resource_registry::dma::assert_abandoned_transfer_retirement;
 
