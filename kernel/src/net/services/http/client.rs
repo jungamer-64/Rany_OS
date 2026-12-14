@@ -377,6 +377,28 @@ mod tests {
     }
 
     #[test]
+    fn only_http_scheme_matching_ignores_ascii_case() {
+        for (url, expected_port, tls) in [
+            ("HTTP://App.Test/Docs?Key=A", 80, false),
+            ("HtTpS://App.Test/Docs?Key=A", 443, true),
+        ] {
+            let (request, peer, port, https) =
+                HttpClient::prepare_request(HttpRequest::get(url).unwrap()).unwrap();
+            assert_eq!(
+                (peer.as_str(), port, https),
+                ("App.Test", expected_port, tls)
+            );
+            assert_single_host(&request, "App.Test");
+            assert_eq!(request.uri.as_request_target().as_str(), "/Docs?Key=A");
+        }
+        assert!(HttpRequest::get("FTP://App.Test/Docs").is_none());
+        let target = "/Docs?next=HTTPS://App.Test/X";
+        let origin = HttpRequest::get(target).unwrap();
+        assert_eq!(origin.uri.as_request_target().as_str(), target);
+        assert!(HttpClient::split_request_uri(origin.uri).is_none());
+    }
+
+    #[test]
     fn pathless_query_stays_out_of_the_peer_and_host_header() {
         let request = HttpRequest::get("https://app.test:8443?next=/docs?x=%23").unwrap();
         let (request, peer, port, tls) = HttpClient::prepare_request(request).unwrap();

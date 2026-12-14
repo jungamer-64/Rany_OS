@@ -193,13 +193,16 @@ pub enum HttpRequestUri {
 
 impl HttpRequestUri {
     pub fn parse(value: &str) -> Option<Self> {
-        if let Some(rest) = value.strip_prefix("https://") {
-            return Self::parse_absolute(HttpScheme::Https, rest);
+        // RFC 3986 §3.1: compare only the scheme, leaving the URI bytes intact.
+        match value.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => {
+                Self::parse_absolute(HttpScheme::Https, rest)
+            }
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => {
+                Self::parse_absolute(HttpScheme::Http, rest)
+            }
+            _ => Self::origin_form(value),
         }
-        if let Some(rest) = value.strip_prefix("http://") {
-            return Self::parse_absolute(HttpScheme::Http, rest);
-        }
-        Self::origin_form(value)
     }
 
     pub fn origin_form(value: &str) -> Option<Self> {
