@@ -500,9 +500,16 @@ impl AhciRuntime {
 
     fn poll(&self) -> Vec<DeviceCompletion> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        // At most one result per port. Reserve before consuming any hardware
-        // completion so publishing the result cannot require another allocation.
-        let mut completions = Vec::with_capacity(PORT_COUNT);
+        // The same guard covers submission, this count and the entire poll.
+        // IDENTIFY has its own polling path and no scheduler completion route.
+        let submitted = state
+            .ports
+            .iter()
+            .filter(|port| matches!(port, RuntimePortState::Submitted { .. }))
+            .count();
+        let Some(mut completions) = prepare_completion_batch(submitted) else {
+            return Vec::new();
+        };
         for index in 0..PORT_COUNT {
             if !matches!(state.ports[index], RuntimePortState::Submitted { .. }) {
                 continue;
@@ -539,6 +546,17 @@ impl AhciRuntime {
         }
         completions
     }
+}
+
+// Reserve one result per submitted port before observing any completion.
+// An idle or allocation-limited turn leaves every route with its port.
+fn prepare_completion_batch(submitted: usize) -> Option<Vec<DeviceCompletion>> {
+    if submitted == 0 {
+        return None;
+    }
+    let mut completions = Vec::new();
+    completions.try_reserve_exact(submitted).ok()?;
+    Some(completions)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -801,5 +819,20 @@ const fn map_port_fault(fault: PortFault) -> IoError {
         | PortFault::TaskFile(_)
         | PortFault::ByteCount { .. }
         | PortFault::Dma(_) => IoError::DeviceError,
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_batch_reserves_before_polling_submitted_ports() {
+        assert!(prepare_completion_batch(0).is_none());
+        for submitted in [1, 7, PORT_COUNT] {
+            let batch = prepare_completion_batch(submitted).expect("ordinary completion batch");
+            assert!(batch.is_empty());
+            assert!(batch.capacity() >= submitted);
+        }
     }
 }
