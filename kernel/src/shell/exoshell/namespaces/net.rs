@@ -1054,16 +1054,20 @@ impl NetNamespace {
     // ファイアウォール管理
     // ================================================================
 
-    /// ファイアウォール状態表示
-    pub async fn firewall_status() -> ExoValue<'static> {
-        match crate::net::api::firewall::try_firewall_status_in(
-            crate::net::runtime::default_runtime(),
-        )
-        .await
-        {
-            Ok(status) => ExoValue::String(Cow::Owned(status)),
+    fn firewall_text(result: Result<String, &'static str>) -> ExoValue<'static> {
+        match result {
+            Ok(text) => ExoValue::String(Cow::Owned(text)),
             Err(error) => ExoValue::Error(String::from(error)),
         }
+    }
+
+    /// ファイアウォール状態表示
+    pub async fn firewall_status() -> ExoValue<'static> {
+        let status = crate::net::api::firewall::try_firewall_status_in(
+            crate::net::runtime::default_runtime(),
+        )
+        .await;
+        Self::firewall_text(status)
     }
 
     /// ファイアウォール有効化 (管理権限必要)
@@ -1099,11 +1103,11 @@ impl NetNamespace {
         if let Err(e) = Self::require_net_admin("net.firewall_rules") {
             return e;
         }
-        let rules = crate::net::api::firewall::firewall_list_rules_in(
+        let rules = crate::net::api::firewall::try_firewall_list_rules_in(
             crate::net::runtime::default_runtime(),
         )
         .await;
-        ExoValue::String(Cow::Owned(rules))
+        Self::firewall_text(rules)
     }
 
     /// ファイアウォール統計情報
@@ -1111,10 +1115,11 @@ impl NetNamespace {
         if let Err(e) = Self::require_net_admin("net.firewall_stats") {
             return e;
         }
-        let stats =
-            crate::net::api::firewall::firewall_stats_in(crate::net::runtime::default_runtime())
-                .await;
-        ExoValue::String(Cow::Owned(stats))
+        let stats = crate::net::api::firewall::try_firewall_stats_in(
+            crate::net::runtime::default_runtime(),
+        )
+        .await;
+        Self::firewall_text(stats)
     }
 
     /// ファイアウォールルール追加 (管理権限必要)

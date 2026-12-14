@@ -19,7 +19,9 @@ use alloc::vec::Vec;
 
 use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::command::{CommandFuture, CommandReplyPayload};
+use crate::net::runtime::command::{
+    CommandFuture, CommandReplyPayload, CommandReplyTicket, ControlCommand,
+};
 use crate::net::security::firewall::{
     self, FirewallAction, FirewallDirection, FirewallProtocol, FirewallRule, IpMatch, PortMatch,
 };
@@ -101,43 +103,49 @@ pub async fn firewall_disable_in(runtime: NetRuntimeHandle) -> Result<(), &'stat
     admitted_reply(admission, command_future).await
 }
 
+async fn checked_firewall_text(
+    runtime: NetRuntimeHandle,
+    query: impl FnOnce(CommandReplyTicket<String>) -> ControlCommand,
+) -> Result<String, &'static str> {
+    let (reply, command_future) = crate::net::runtime::command::new_command_channel_in(runtime);
+    let event = crate::net::runtime::command::RuntimeCommand::Control(query(reply));
+    let admission = crate::net::runtime::command::send_command_in(runtime, event).await;
+    admitted_payload(admission, command_future).await
+}
+
+fn display_firewall_text(result: Result<String, &'static str>) -> String {
+    result.unwrap_or_else(|error| format!("Error: {error}"))
+}
+
 /// Display a status report or an explicit error, never a guessed firewall state.
 pub async fn firewall_status_in(runtime: NetRuntimeHandle) -> String {
-    try_firewall_status_in(runtime)
-        .await
-        .unwrap_or_else(|error| format!("Error: {error}"))
+    display_firewall_text(try_firewall_status_in(runtime).await)
 }
 
 pub(crate) async fn try_firewall_status_in(
     runtime: NetRuntimeHandle,
 ) -> Result<String, &'static str> {
-    let (reply, command_future) =
-        crate::net::runtime::command::new_command_channel_in::<String>(runtime);
-    let event = crate::net::runtime::command::RuntimeCommand::Control(
-        crate::net::runtime::command::ControlCommand::FirewallStatus { reply },
-    );
-    let admission = crate::net::runtime::command::send_command_in(runtime, event).await;
-    admitted_payload(admission, command_future).await
+    checked_firewall_text(runtime, |reply| ControlCommand::FirewallStatus { reply }).await
 }
 
 pub async fn firewall_list_rules_in(runtime: NetRuntimeHandle) -> String {
-    let (reply, command_future) =
-        crate::net::runtime::command::new_command_channel_in::<String>(runtime);
-    let event = crate::net::runtime::command::RuntimeCommand::Control(
-        crate::net::runtime::command::ControlCommand::FirewallListRules { reply },
-    );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    display_firewall_text(try_firewall_list_rules_in(runtime).await)
+}
+
+pub(crate) async fn try_firewall_list_rules_in(
+    runtime: NetRuntimeHandle,
+) -> Result<String, &'static str> {
+    checked_firewall_text(runtime, |reply| ControlCommand::FirewallListRules { reply }).await
 }
 
 pub async fn firewall_stats_in(runtime: NetRuntimeHandle) -> String {
-    let (reply, command_future) =
-        crate::net::runtime::command::new_command_channel_in::<String>(runtime);
-    let event = crate::net::runtime::command::RuntimeCommand::Control(
-        crate::net::runtime::command::ControlCommand::FirewallStats { reply },
-    );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    display_firewall_text(try_firewall_stats_in(runtime).await)
+}
+
+pub(crate) async fn try_firewall_stats_in(
+    runtime: NetRuntimeHandle,
+) -> Result<String, &'static str> {
+    checked_firewall_text(runtime, |reply| ControlCommand::FirewallStats { reply }).await
 }
 
 pub async fn firewall_add_rule_in(
@@ -446,6 +454,60 @@ fn firewall_status_reports_missing_cpu_and_waits_for_admitted_text() {
     let status = String::from("Firewall: ENABLED\nRules: 0\nStats: sample");
     complete_command(ticket, status.clone());
     assert_eq!(admitted.as_mut().poll(&mut cx), Poll::Ready(Ok(status)));
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn firewall_rules_and_stats_distinguish_dispatch_failure_from_worker_text() {
+    use crate::net::runtime::command::{complete_command, new_command_channel_in};
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    fn check_missing_cpu(
+        checked: impl Future<Output = Result<String, &'static str>>,
+        display: impl Future<Output = String>,
+    ) {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            pin!(checked).as_mut().poll(&mut cx),
+            Poll::Ready(Err("network event dispatch failed"))
+        );
+        assert_eq!(
+            pin!(display).as_mut().poll(&mut cx),
+            Poll::Ready(String::from("Error: network event dispatch failed"))
+        );
+    }
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    assert!(crate::cpu::try_runtime().is_none());
+    check_missing_cpu(
+        try_firewall_list_rules_in(runtime),
+        firewall_list_rules_in(runtime),
+    );
+    check_missing_cpu(try_firewall_stats_in(runtime), firewall_stats_in(runtime));
+    let cpu = runtime
+        .context()
+        .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
+        .unwrap();
+    assert!(cpu.command_queue.is_quiescent());
+
+    let mut cx = Context::from_waker(Waker::noop());
+    for text in [
+        "(no rules)",
+        "Error: firewall lock poisoned",
+        "evaluated=18 matched=5 allowed=16 denied=2 default=13",
+    ] {
+        let (ticket, reply) = new_command_channel_in::<String>(runtime);
+        let mut admitted = pin!(admitted_payload(Ok(()), reply));
+        assert!(admitted.as_mut().poll(&mut cx).is_pending());
+        complete_command(ticket, String::from(text));
+        let Poll::Ready(result) = admitted.as_mut().poll(&mut cx) else {
+            panic!("the worker supplied a reply");
+        };
+        assert_eq!(result.as_deref(), Ok(text));
+        assert_eq!(display_firewall_text(result), text);
+    }
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
