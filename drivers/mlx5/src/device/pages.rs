@@ -8,9 +8,21 @@ use crate::cmd::hca::{
 };
 use crate::defs::{CmdOpcode, MLX5_CMD_MBOX_SIZE, MLX5_PAGE_SIZE};
 use crate::device::Mlx5Device;
-use crate::error::{Mlx5Error, Mlx5Result};
+use crate::error::{CommandFailure, Mlx5Error, Mlx5Result};
 use crate::pages::{MAX_RETURNED_PAGES, ReturnedPages};
 use kernel_api::dma::{DmaAllocationRequest, DmaDirection};
+
+// Linux adc218676eef mlx5_ifc_query_pages_{in,out}_bits: both fit inline.
+// Only a successful reply can report a zero or negative page requirement.
+fn query_self_pages<'reply>(
+    op_mod: u16,
+    execute: impl FnOnce(CmdOpcode, &CmdMailbox, u32, u32) -> Result<&'reply CmdMailbox, CommandFailure>,
+) -> Mlx5Result<(u16, i32)> {
+    let mut input = CmdMailbox::zeroed();
+    build_query_pages_input(&mut input, op_mod);
+    let reply = execute(CmdOpcode::QueryPages, &input, 0x10, 0x10)?;
+    Ok(parse_query_pages_output(reply))
+}
 
 impl Mlx5Device {
     /// Every page source uses device-scoped registry allocation. The page arena
@@ -57,10 +69,11 @@ impl Mlx5Device {
     }
 
     pub(crate) fn query_required_pages(&mut self, op_mod: u16) -> Mlx5Result<(u16, i32)> {
-        let mut input = CmdMailbox::zeroed();
-        build_query_pages_input(&mut input, op_mod);
-        self.execute_command(CmdOpcode::QueryPages, &input, 16, 64)?;
-        Ok(parse_query_pages_output(&self.cmd_output))
+        query_self_pages(op_mod, move |opcode, input, in_len, out_len| {
+            let device = self;
+            device.execute_command(opcode, input, in_len, out_len)?;
+            Ok(device.cmd_output.as_ref())
+        })
     }
 
     /// A negative request returns pages. Every successful response advances by
@@ -151,5 +164,52 @@ impl Mlx5Device {
             pages.finish()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::CmdQueue;
+    use crate::cmd::hca::{QUERY_PAGES_OP_MOD_BOOT_PAGES, QUERY_PAGES_OP_MOD_INIT_PAGES};
+
+    #[test]
+    fn query_pages_uses_inline_self_mailboxes_and_signed_count() {
+        let mut reply = CmdMailbox::zeroed();
+        reply.data[10..12].copy_from_slice(&[0x12, 0x34]);
+        for (op_mod, mode, count) in [
+            (QUERY_PAGES_OP_MOD_BOOT_PAGES, 1, 17_i32),
+            (QUERY_PAGES_OP_MOD_INIT_PAGES, 2, -3),
+            (QUERY_PAGES_OP_MOD_INIT_PAGES, 2, 0),
+        ] {
+            reply.data[12..16].copy_from_slice(&count.to_be_bytes());
+            let result = query_self_pages(op_mod, |opcode, input, in_len, out_len| {
+                assert_eq!((opcode as u16, in_len, out_len), (0x107, 16, 16));
+                assert!(!CmdQueue::opcode_uses_uid(opcode));
+                let mut expected = [0; 16];
+                expected[7] = mode;
+                assert_eq!(&input.data[..16], &expected);
+                Ok(&reply)
+            });
+            assert_eq!(result, Ok((0x1234, count)));
+        }
+    }
+
+    #[test]
+    fn query_pages_failures_are_not_zero_demand() {
+        for (failure, expected) in [
+            (CommandFailure::Rejected(3), Mlx5Error::CommandFailed(3)),
+            (
+                CommandFailure::NotPublished(Mlx5Error::DeviceNotReady),
+                Mlx5Error::DeviceNotReady,
+            ),
+            (
+                CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout),
+                Mlx5Error::CommandTimeout,
+            ),
+        ] {
+            let result = query_self_pages(QUERY_PAGES_OP_MOD_BOOT_PAGES, |_, _, _, _| Err(failure));
+            assert_eq!(result, Err(expected));
+        }
     }
 }
