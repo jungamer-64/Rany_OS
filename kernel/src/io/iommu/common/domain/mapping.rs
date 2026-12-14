@@ -81,25 +81,6 @@ impl IommuDomain {
         Ok(prepared)
     }
 
-    /// 複数シャードのガードを取得する
-    pub(super) fn acquire_shard_guards<'a>(
-        &'a self,
-        start_shard: usize,
-        end_shard: usize,
-        first_guard: crate::sync::PoisonLockGuard<'a, DomainShard>,
-    ) -> Result<Vec<crate::sync::PoisonLockGuard<'a, DomainShard>>, IommuError> {
-        let mut guards = Vec::new();
-        guards
-            .try_reserve_exact(end_shard.saturating_sub(start_shard) + 1)
-            .map_err(|_| IommuError::MetadataAllocation)?;
-        guards.push(first_guard);
-        for idx in (start_shard + 1)..=end_shard {
-            let guard = self.shards[idx].lock().map_err(|_| IommuError::Poisoned)?;
-            guards.push(guard);
-        }
-        Ok(guards)
-    }
-
     /// Unmap a DMA region
     pub fn unmap(&self, iova: u64) -> Result<DmaMapping, IommuError> {
         let _paging_guard = self.paging_lock.lock();
@@ -146,7 +127,7 @@ impl IommuDomain {
             .ok_or(IommuError::NotMapped)?;
         let (_, end_shard) = self.shard_range(iova, mapping.size)?;
 
-        let mut guards = self.acquire_shard_guards(start_shard, end_shard, guard)?;
+        let mut guards = self.lock_shards(start_shard, end_shard, Some(guard))?;
 
         let mut registry = self
             .dma_registry

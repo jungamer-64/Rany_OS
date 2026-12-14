@@ -14,6 +14,30 @@ enum MappingKind {
     Firmware,
 }
 
+type ShardGuards<'a> = arrayvec::ArrayVec<PoisonLockGuard<'a, DomainShard>, DOMAIN_SHARD_COUNT>;
+
+/// A checked shard range visits each shard at most once. Unmap already holds
+/// its first shard for the lookup and must not lock that shard a second time.
+fn collect_shard_guards<T>(
+    start: usize,
+    end: usize,
+    mut first: Option<T>,
+    mut acquire: impl FnMut(usize) -> Result<T, IommuError>,
+) -> Result<arrayvec::ArrayVec<T, DOMAIN_SHARD_COUNT>, IommuError> {
+    let mut guards = arrayvec::ArrayVec::new();
+    // LOOP_PROOF: mode=bounded; reason=The inclusive checked shard span advances once per index and contains at most DOMAIN_SHARD_COUNT entries.;
+    for idx in start..=end {
+        let guard = match first.take() {
+            Some(guard) => guard,
+            None => acquire(idx)?,
+        };
+        guards
+            .try_push(guard)
+            .map_err(|_| IommuError::MetadataAllocation)?;
+    }
+    Ok(guards)
+}
+
 impl IommuDomain {
     /// Create a new domain
     ///
@@ -205,6 +229,21 @@ mod tests {
 
     #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
     #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+    fn domain_shard_guards_preserve_order_and_reuse_first() {
+        let last = DOMAIN_SHARD_COUNT - 1;
+        let fresh = collect_shard_guards(0, last, None, Ok);
+        assert!(fresh.is_ok_and(|guards| guards.into_iter().eq(0..DOMAIN_SHARD_COUNT)));
+
+        let reused = collect_shard_guards(0, last, Some(DOMAIN_SHARD_COUNT), |idx| {
+            assert_ne!(idx, 0);
+            Ok(idx)
+        });
+        let expected = core::iter::once(DOMAIN_SHARD_COUNT).chain(1..DOMAIN_SHARD_COUNT);
+        assert!(reused.is_ok_and(|guards| guards.into_iter().eq(expected)));
+    }
+
+    #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+    #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
     fn domain_admission_preserves_page_pool_placement_rejection() {
         let pool = crate::io::iommu::common::dma::page_table_pool::PageTablePool::new(1, 1);
         let result = IommuDomain::try_new(
@@ -228,15 +267,9 @@ impl IommuDomain {
         &self,
         iova: u64,
         size: u64,
-    ) -> Result<
-        (
-            DmaMapping,
-            Vec<crate::sync::PoisonLockGuard<'_, DomainShard>>,
-        ),
-        IommuError,
-    > {
+    ) -> Result<(DmaMapping, ShardGuards<'_>), IommuError> {
         let (start_shard, end_shard) = self.shard_range(iova, size)?;
-        let guards = self.lock_shards(start_shard, end_shard)?;
+        let guards = self.lock_shards(start_shard, end_shard, None)?;
         let mapping = guards[0]
             .mappings
             .lookup_dma(iova)
@@ -334,20 +367,15 @@ impl IommuDomain {
         Ok((start, end))
     }
 
-    pub(super) fn lock_shards(
-        &self,
+    pub(super) fn lock_shards<'a>(
+        &'a self,
         start: usize,
         end: usize,
-    ) -> Result<Vec<PoisonLockGuard<'_, DomainShard>>, IommuError> {
-        let mut guards = Vec::new();
-        guards
-            .try_reserve_exact(end.saturating_sub(start) + 1)
-            .map_err(|_| IommuError::MetadataAllocation)?;
-        for idx in start..=end {
-            let guard = self.shards[idx].lock().map_err(|_| IommuError::Poisoned)?;
-            guards.push(guard);
-        }
-        Ok(guards)
+        first: Option<PoisonLockGuard<'a, DomainShard>>,
+    ) -> Result<ShardGuards<'a>, IommuError> {
+        collect_shard_guards(start, end, first, |idx| {
+            self.shards[idx].lock().map_err(|_| IommuError::Poisoned)
+        })
     }
 
     /// Check if a new mapping overlaps with existing mappings.
@@ -466,7 +494,7 @@ impl IommuDomain {
         let (first, last) = self.shard_range(phys, size)?;
         let end = phys + size;
         let mut covered = Vec::new();
-        for (shard, guard) in (first..=last).zip(self.lock_shards(first, last)?) {
+        for (shard, guard) in (first..=last).zip(self.lock_shards(first, last, None)?) {
             for mapping in guard.mappings.iter() {
                 let mapping_end = mapping.iova + mapping.size;
                 // A range is present in every shard it crosses.
@@ -514,7 +542,7 @@ impl IommuDomain {
         kind: MappingKind,
     ) -> Result<(), IommuError> {
         let (start_shard, end_shard) = self.shard_range(iova, size)?;
-        let mut guards = self.lock_shards(start_shard, end_shard)?;
+        let mut guards = self.lock_shards(start_shard, end_shard, None)?;
 
         if !read && !write {
             return Err(IommuError::InvalidPermissions);
