@@ -383,12 +383,23 @@ impl IoScheduler {
             let RequestPhase::Finished(completion) = request.phase else {
                 unreachable!("retired request reached completion");
             };
-            self.retain_abandoned(completion);
+            // Only this call's queued cancellation produces a notification.
+            // A never-issued control has no buffer or device outcome to retire.
+            if Self::needs_abandoned_retention(&completion, notification.is_some()) {
+                self.retain_abandoned(completion);
+            }
         }
         drop(retired_waker);
         if let Some(notification) = notification {
             self.deliver_completion(notification, IoResult::Error(IoError::Cancelled));
         }
+    }
+
+    fn needs_abandoned_retention(completion: &IoCompletion, cancelled_while_queued: bool) -> bool {
+        !matches!(
+            completion,
+            IoCompletion::Control { result: Err(IoError::Cancelled) } if cancelled_while_queued
+        )
     }
 
     pub fn get_state(&self, id: IoRequestId) -> Option<IoState> {

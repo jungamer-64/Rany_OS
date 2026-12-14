@@ -173,6 +173,25 @@ fn abandoned_in_flight_request_remains_owned_until_completion() {
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 #[test]
+fn only_controls_cancelled_by_abandonment_skip_retention() {
+    for command in [IoCommand::Flush, IoCommand::Discard { lba: 0, blocks: 1 }] {
+        let cancelled = IoCompletion::rejected(command, IoError::Cancelled);
+        assert!(!IoScheduler::needs_abandoned_retention(&cancelled, true));
+        assert!(IoScheduler::needs_abandoned_retention(&cancelled, false));
+    }
+    for completion in [
+        IoCompletion::control(Ok(0)),
+        IoCompletion::control(Err(IoError::NotSupported)),
+        IoCompletion::outcome_unknown(IoOperationType::Flush, IoError::Timeout),
+        IoCompletion::authority_quarantined(IoOperationType::Read, IoError::DeviceError),
+    ] {
+        assert!(IoScheduler::needs_abandoned_retention(&completion, true));
+        assert!(IoScheduler::needs_abandoned_retention(&completion, false));
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
 fn queue_rejection_preserves_the_original_cpu_transfer() {
     use crate::resource_registry::dma::assert_abandoned_transfer_retirement;
 
