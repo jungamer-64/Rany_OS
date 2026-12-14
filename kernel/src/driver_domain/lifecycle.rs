@@ -11,10 +11,11 @@ use alloc::vec::Vec;
 
 use crate::domain::DomainId;
 use crate::domain::quota::DomainPriority;
-use crate::driver_registry::DriverHandle;
+use crate::driver_registry::{DriverError, DriverHandle, DriverOperation};
 use crate::loader::CellId;
 use crate::security::CapabilitySet;
 use kernel_api::abi::driver::DriverContext as AbiDriverContext;
+use kernel_api::driver::DriverState;
 
 use super::fault::RestartPolicy;
 use super::{
@@ -395,14 +396,53 @@ pub fn start(id: DriverDomainId) -> Result<Vec<DriverHandle>, DriverDomainError>
     Ok(result)
 }
 
+// Startup and restart both resume probe_and_start on the first retained handle.
+fn startup_owner(
+    phase: DriverDomainState,
+    handles: &[DriverHandle],
+) -> Option<(DriverDomainState, DriverHandle)> {
+    match phase {
+        DriverDomainState::Starting
+        | DriverDomainState::Restarting(super::RestartPhase::Starting) => {
+            Some((phase, *handles.first()?))
+        }
+        _ => None,
+    }
+}
+
+fn stop_preflight(
+    phase: DriverDomainState,
+    handles: &[DriverHandle],
+    observed: Option<(DriverDomainState, DriverHandle, DriverState)>,
+) -> Result<(), DriverDomainError> {
+    if let Some((owner_phase, handle, DriverState::Probing | DriverState::Starting)) = observed
+        && startup_owner(phase, handles) == Some((owner_phase, handle))
+    {
+        return Err(DriverDomainError::DriverOperation(DriverError::Busy {
+            operation: DriverOperation::Stop,
+        }));
+    }
+    Ok(())
+}
+
 /// DriverCellを停止
 ///
 /// 1. 全ドライバをstop
 /// 2. DomainをStopped状態に
 /// 3. DriverCellをStopped状態に
+///
+/// If the current startup owner still has a pending probe or start, Busy(Stop)
+/// leaves that owner able to collect its result. The caller must retry stop.
 pub fn stop(id: DriverDomainId) -> Result<(), DriverDomainError> {
     let manager = driver_domain_manager();
     let _invocation = manager.reserve_call(id, super::LifecycleOperation::Stop)?;
+    let registry = crate::driver_registry::driver_registry();
+
+    // Release the cell lock before consulting the driver registry. A fault can
+    // still change the cell phase while the stop invocation is reserved.
+    let observed = manager
+        .with_cell(id, |cell| startup_owner(cell.state, &cell.driver_handles))?
+        .and_then(|(phase, handle)| registry.state(handle).map(|state| (phase, handle, state)));
 
     // 状態チェック
     let (driver_handles, domain_id) = manager.with_cell_mut(id, |cell| {
@@ -412,6 +452,7 @@ pub fn stop(id: DriverDomainId) -> Result<(), DriverDomainError> {
                 to: DriverDomainState::Stopping,
             });
         }
+        stop_preflight(cell.state, &cell.driver_handles, observed)?;
         let handles = cell.driver_handles.clone();
         cell.transition_to(DriverDomainState::Stopping);
         Ok((handles, cell.domain_id))
@@ -427,7 +468,6 @@ pub fn stop(id: DriverDomainId) -> Result<(), DriverDomainError> {
             }
         }
     }
-    let registry = crate::driver_registry::driver_registry();
     for handle in &driver_handles {
         if !matches!(
             registry.state(*handle),
@@ -625,5 +665,38 @@ pub(crate) fn progress_startups() {
                 snapshot.id
             ),
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn stop_preflight_preserves_uncollected_startup_owners() {
+    let handle = DriverHandle::from_index(3);
+    let other = DriverHandle::from_index(4);
+    let starting = DriverDomainState::Starting;
+    let restarting = DriverDomainState::Restarting(super::RestartPhase::Starting);
+    assert_eq!(startup_owner(DriverDomainState::Faulted, &[handle]), None);
+    for (phase, changed) in [(starting, restarting), (restarting, starting)] {
+        assert_eq!(
+            startup_owner(phase, &[handle, other]),
+            Some((phase, handle))
+        );
+        assert_eq!(startup_owner(phase, &[]), None);
+        for state in [DriverState::Probing, DriverState::Starting] {
+            let observed = Some((phase, handle, state));
+            assert!(matches!(
+                stop_preflight(phase, &[handle], observed),
+                Err(DriverDomainError::DriverOperation(DriverError::Busy {
+                    operation: DriverOperation::Stop
+                }))
+            ));
+            assert!(stop_preflight(phase, &[other, handle], observed).is_ok());
+            assert!(stop_preflight(changed, &[handle], observed).is_ok());
+            assert!(stop_preflight(DriverDomainState::Faulted, &[handle], observed).is_ok());
+        }
+        for state in [DriverState::Running, DriverState::Error] {
+            assert!(stop_preflight(phase, &[handle], Some((phase, handle, state))).is_ok());
+        }
+        assert!(stop_preflight(phase, &[handle], None).is_ok());
     }
 }
