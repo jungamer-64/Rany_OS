@@ -310,23 +310,44 @@ pub fn load<'a>(
 /// 3. ドライバをstart
 /// 4. DomainをRunning状態に遷移
 ///
-/// A Busy result retains the admitted handle and the exclusive call owner.
+/// A pending startup retains its handle; each retry reserves a new invocation.
 pub fn start(id: DriverDomainId) -> Result<Vec<DriverHandle>, DriverDomainError> {
+    start_inner(id, StartOrigin::Explicit)
+}
+
+enum StartOrigin {
+    Explicit,
+    Maintenance,
+}
+
+impl StartOrigin {
+    fn admits(self, state: DriverDomainState) -> Result<bool, DriverDomainError> {
+        use DriverDomainState::{Loaded, Starting, Stopped};
+
+        match (self, state) {
+            (Self::Maintenance, live) => Ok(live == Starting),
+            (Self::Explicit, Loaded | Stopped | Starting) => Ok(true),
+            (Self::Explicit, from) => {
+                Err(DriverDomainError::InvalidStateTransition { from, to: Starting })
+            }
+        }
+    }
+}
+
+fn start_inner(
+    id: DriverDomainId,
+    origin: StartOrigin,
+) -> Result<Vec<DriverHandle>, DriverDomainError> {
     let manager = driver_domain_manager();
     let _invocation = manager.reserve_call(id, super::LifecycleOperation::Start)?;
     let mut result = Vec::new();
     result
         .try_reserve_exact(1)
         .map_err(|_| DriverDomainError::OutOfMemory)?;
-    let (cell_id, context, owner, retained) = manager.with_cell_mut(id, |cell| {
-        if !matches!(
-            cell.state,
-            DriverDomainState::Loaded | DriverDomainState::Stopped | DriverDomainState::Starting
-        ) {
-            return Err(DriverDomainError::InvalidStateTransition {
-                from: cell.state,
-                to: DriverDomainState::Starting,
-            });
+    let Some((cell_id, context, owner, retained)) = manager.with_cell_mut(id, |cell| {
+        // A maintenance snapshot grants no authority to begin a fresh startup.
+        if !origin.admits(cell.state)? {
+            return Ok(None);
         }
         let cell_id = cell
             .cell_id
@@ -344,8 +365,11 @@ pub fn start(id: DriverDomainId) -> Result<Vec<DriverHandle>, DriverDomainError>
         }
         crate::domain::resume_domain(owner).map_err(DriverDomainError::DomainLifecycle)?;
         cell.transition_to(DriverDomainState::Starting);
-        Ok((cell_id, cell.abi_driver_context, owner, retained))
-    })??;
+        Ok(Some((cell_id, cell.abi_driver_context, owner, retained)))
+    })??
+    else {
+        return Ok(result);
+    };
     let handle = match retained {
         Some(handle) => handle,
         None => {
@@ -688,7 +712,7 @@ pub(crate) fn progress_startups() {
         }
     };
     for id in ids {
-        match start(id) {
+        match start_inner(id, StartOrigin::Maintenance) {
             Ok(_)
             | Err(
                 DriverDomainError::StartupPending { .. }
@@ -698,6 +722,39 @@ pub(crate) fn progress_startups() {
                 log::error!("driver startup {id} failed with its owner retained: {cause}")
             }
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn startup_maintenance_only_resumes_a_live_starting_owner() {
+    use DriverDomainState as State;
+
+    for state in [State::Loaded, State::Stopped, State::Starting] {
+        assert!(StartOrigin::Explicit.admits(state).unwrap());
+        assert_eq!(
+            StartOrigin::Maintenance.admits(state).unwrap(),
+            state == State::Starting
+        );
+    }
+    for state in [
+        State::Created,
+        State::Loading,
+        State::Running,
+        State::Stopping,
+        State::Faulted,
+        State::Restarting(super::RestartPhase::Starting),
+        State::Updating,
+        State::Unloaded,
+    ] {
+        assert!(!StartOrigin::Maintenance.admits(state).unwrap());
+        assert!(matches!(
+            StartOrigin::Explicit.admits(state),
+            Err(DriverDomainError::InvalidStateTransition {
+                from,
+                to: State::Starting,
+            }) if from == state
+        ));
     }
 }
 
