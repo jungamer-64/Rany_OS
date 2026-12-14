@@ -116,7 +116,7 @@ impl ExoShell {
     net.ndp_resolve(if_id, ip6) - Resolve IPv6 neighbor via NDP
     net.ping("ip", count) - Send ICMP echo
     net.dhcp_state(if_id) - Show DHCPv4/DHCPv6 state
-    net.dhcp_discover()   - Send DHCPDISCOVER and return any offer
+    net.dhcp_discover()   - Request discovery if waiting; return current offer or nil (not send status)
     net.dhcp_renew()      - Renew DHCP lease
     net.dhcp_release()    - Send DHCPRELEASE and clear lease
     net.dhcp_inform()     - Send DHCPINFORM and refresh option set

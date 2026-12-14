@@ -229,6 +229,14 @@ pub enum DhcpState {
     Rebinding,
 }
 
+/// Retain the consumed key too: polling the shell for an offer must not
+/// cause another transmission on every drive.
+pub(super) struct DiscoveryRequest {
+    pub(super) xid: u32,
+    pub(super) link_epoch: u64,
+    pub(super) pending: bool,
+}
+
 pub struct DhcpClient {
     pub(crate) runtime: NetRuntimeHandle,
     pub(crate) if_id: crate::net::runtime::manager::NetIfId,
@@ -237,6 +245,7 @@ pub struct DhcpClient {
     pub(crate) xid: AtomicU32,
     pub(crate) lease: PoisonLock<Option<DhcpLease>>,
     pub(crate) offered_lease: PoisonLock<Option<DhcpLease>>,
+    pub(super) discovery_request: PoisonLock<Option<DiscoveryRequest>>,
     // Valid with a current offer. Read and replace under the state lock.
     pub(super) offered_link_epoch: AtomicU64,
     pub(crate) offered_probe_at: AtomicU64,

@@ -2,7 +2,7 @@
 // kernel/src/net/services/dhcp/runtime.rs - サービス / DHCP / ランタイム
 // ============================================================================
 
-use super::v4::{DHCP_CLIENT_PORT, DhcpClient, DhcpResponseResult};
+use super::v4::{DHCP_CLIENT_PORT, DhcpClient, DhcpLease, DhcpResponseResult};
 use super::v6::{DHCPV6_CLIENT_PORT, DhcpV6Client};
 use crate::net::l2::ethernet::MacAddress;
 use crate::net::runtime::NetRuntimeHandle;
@@ -274,6 +274,23 @@ pub(crate) fn primary_v4_client_in(runtime: NetRuntimeHandle) -> Option<Arc<Dhcp
     primary_interface_runtime_in(runtime).map(|runtime| Arc::clone(&runtime.v4))
 }
 
+pub(crate) fn request_primary_v4_discovery_in(runtime: NetRuntimeHandle) -> Option<DhcpLease> {
+    let owner = primary_interface_runtime_in(runtime)?;
+    let driving = owner.drive_started.load(Ordering::Acquire);
+    let receiving = runtime_state_for(runtime)
+        .v4_dispatcher_started
+        .load(Ordering::Acquire);
+    if !driving || !receiving {
+        log::warn!(
+            "[NET] DHCPv4 discovery not scheduled: if{} drive={} dispatcher={}",
+            owner.if_id.0,
+            driving,
+            receiving
+        );
+    }
+    owner.v4.request_discovery_or_offer(driving && receiving)
+}
+
 // A NIC registration can run in a driver domain. DHCP dispatchers run under
 // the kernel's authority to bind the reserved DHCP client ports.
 fn ensure_v4_dispatcher_task_in(runtime: NetRuntimeHandle) -> Result<(), DhcpRuntimeError> {
@@ -531,6 +548,140 @@ async fn dhcp_v6_dispatcher_task(runtime: NetRuntimeHandle) {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn discover_command_coalesces_on_the_periodic_owner_and_only_reports_current_offers() {
+    use super::v4::{
+        DHCP_MAGIC_COOKIE, DHCP_MAX_MESSAGE_SIZE, DhcpHeader, DhcpMessageType, DhcpOperation,
+        DhcpOption, DhcpState,
+    };
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::runtime::command::{ControlCommand, RuntimeCommand, new_command_channel_in};
+    use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
+    use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+    use core::task::{Context, Waker};
+    use kernel_api::resource::net::PacketPayload;
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let id = manager::register_interface_in(runtime, "discover", PrimaryPreference::Auto).unwrap();
+    let config = NetworkConfig::default();
+    manager::set_interface_config_in(runtime, id, config).unwrap();
+    manager::set_interface_link_state_in(runtime, id, LinkState::Up).unwrap();
+    let owner = Arc::new(DhcpInterfaceRuntime::new(runtime, id, config.mac));
+    let registry = runtime_state_for(runtime);
+    registry
+        .interface_runtimes
+        .lock()
+        .ok()
+        .expect("DHCP registry")
+        .insert(id, Arc::clone(&owner));
+    let client = &owner.v4;
+    let request = || {
+        let (reply, mut result) = new_command_channel_in(runtime);
+        let command = RuntimeCommand::Control(ControlCommand::DhcpDiscover { reply });
+        assert!(matches!(
+            RuntimeCommandHandler::new().dispatch(runtime, command, None),
+            EventHandleResult::Success
+        ));
+        let Poll::Ready(offer) =
+            core::pin::Pin::new(&mut result).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("snapshot must not wait for the drive or server");
+        };
+        offer
+    };
+    let due = || {
+        // The ordinary four-second retry cannot have fired at this time.
+        let mut tick = core::pin::pin!(client.check_timeout(1_200, 1_000));
+        tick.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    };
+    let response = |kind: DhcpMessageType| {
+        let mut bytes = [0; DhcpHeader::SIZE + 14];
+        bytes[..3].copy_from_slice(&[DhcpOperation::Reply as u8, 1, 6]);
+        bytes[4..8].copy_from_slice(&client.xid.load(Ordering::SeqCst).to_be_bytes());
+        bytes[16..20].copy_from_slice(&[10, 0, 0, 8]);
+        bytes[28..34].copy_from_slice(config.mac.as_bytes());
+        let opts = &mut bytes[DhcpHeader::SIZE..];
+        opts[..4].copy_from_slice(&DHCP_MAGIC_COOKIE);
+        opts[4..].copy_from_slice(&[
+            DhcpOption::MessageType as u8,
+            1,
+            kind as u8,
+            DhcpOption::ServerIdentifier as u8,
+            4,
+            10,
+            0,
+            0,
+            1,
+            DhcpOption::End as u8,
+        ]);
+        let payload = PacketPayload::try_single(packet_fixture_with_data(&bytes)).unwrap();
+        client.process_response_payload(payload, 1_200).unwrap()
+    };
+
+    // Model the owner between polls. Neither worker may be missing.
+    client.xid.store(11, Ordering::SeqCst);
+    *client.state.lock().unwrap() = DhcpState::Selecting;
+    let mut bytes = [0; DHCP_MAX_MESSAGE_SIZE];
+    client.build_discover(&mut bytes, 1_000).unwrap();
+    assert!(request().is_none());
+    assert_eq!(due(), Poll::Ready(false));
+    owner.drive_started.store(true, Ordering::Release);
+    assert!(request().is_none());
+    assert_eq!(due(), Poll::Ready(false));
+    registry
+        .v4_dispatcher_started
+        .store(true, Ordering::Release);
+    assert!(request().is_none());
+    assert!(request().is_none());
+    assert_eq!(due(), Poll::Ready(true));
+    client.build_discover(&mut bytes, 1_200).unwrap();
+    assert_eq!(&bytes[4..8], &11u32.to_be_bytes());
+    assert!(request().is_none());
+    assert_eq!(due(), Poll::Ready(false));
+
+    client.xid.store(22, Ordering::SeqCst);
+    assert!(request().is_none());
+    manager::set_interface_down_in(runtime, id).unwrap();
+    manager::set_interface_up_in(runtime, id).unwrap();
+    assert_eq!(due(), Poll::Ready(false));
+    assert!(request().is_none());
+    assert_eq!(due(), Poll::Ready(true));
+    // An offer arriving before serialization wins over the selected retry.
+    response(DhcpMessageType::Offer);
+    assert!(client.build_discover(&mut bytes, 1_201).is_err());
+    let snapshot = request().expect("current offer");
+    assert_eq!(snapshot.server_ip, [10, 0, 0, 1]);
+    assert_eq!(snapshot.offered_ip, [10, 0, 0, 8]);
+    manager::set_interface_down_in(runtime, id).unwrap();
+    manager::set_interface_up_in(runtime, id).unwrap();
+    assert!(request().is_none());
+    assert_eq!(due(), Poll::Ready(true));
+    assert_eq!(client.state(), DhcpState::Init);
+
+    *client.state.lock().unwrap() = DhcpState::Selecting;
+    response(DhcpMessageType::Offer);
+    *client.state.lock().unwrap() = DhcpState::Requesting;
+    assert!(request().is_some());
+    response(DhcpMessageType::Ack);
+    let lease = client.lease().unwrap();
+    assert_eq!(client.state(), DhcpState::Bound);
+    for phase in [
+        DhcpState::Bound,
+        DhcpState::Renewing,
+        DhcpState::Rebinding,
+        DhcpState::Informing,
+    ] {
+        *client.state.lock().unwrap() = phase;
+        assert!(request().is_none());
+        assert_eq!(client.state(), phase);
+        assert_eq!(client.lease(), Some(lease));
+    }
+    unregister_interface_runtime_in(runtime, id);
+    assert!(request().is_none());
 }
 
 #[cfg(test)]

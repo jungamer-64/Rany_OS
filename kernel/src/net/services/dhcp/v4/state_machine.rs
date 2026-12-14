@@ -139,6 +139,45 @@ impl DhcpClient {
         crate::net::runtime::manager::operational_link_epoch_in(self.runtime, self.if_id)
     }
 
+    /// The command worker only records intent. INIT is already due on the
+    /// next drive; an offer or active lease must not be restarted.
+    pub(in crate::net::services::dhcp) fn request_discovery_or_offer(
+        &self,
+        can_schedule: bool,
+    ) -> Option<DhcpLease> {
+        let state = self.state.lock().ok()?;
+        if !matches!(*state, DhcpState::Selecting | DhcpState::Requesting) {
+            return None;
+        }
+        let link_epoch = self.active_link_epoch()?;
+        if let Some(offer) = *self.offered_lease.lock().ok()? {
+            return (self.offered_link_epoch.load(Ordering::SeqCst) == link_epoch).then_some(offer);
+        }
+        if can_schedule && *state == DhcpState::Selecting {
+            let xid = self.xid.load(Ordering::SeqCst);
+            let mut slot = self.discovery_request.lock().ok()?;
+            if slot
+                .as_ref()
+                .is_none_or(|r| r.xid != xid || r.link_epoch != link_epoch)
+            {
+                *slot = Some(super::types::DiscoveryRequest {
+                    xid,
+                    link_epoch,
+                    pending: true,
+                });
+            }
+        }
+        None
+    }
+
+    // Called under the state lock. Preserve the serviced key until the
+    // transaction or link changes, even when the request was superseded.
+    fn consume_discovery_request(&self) -> Option<(u32, u64)> {
+        let mut slot = self.discovery_request.lock().ok()?;
+        let request = slot.as_mut()?;
+        core::mem::take(&mut request.pending).then_some((request.xid, request.link_epoch))
+    }
+
     /// Only the current discovery owns its offer and probe clock. Take the
     /// state lock before the offer lock. The periodic drive sends the probe.
     fn apply_offer(&self, xid: u32, lease: DhcpLease) -> Result<DhcpResponseResult, &'static str> {
@@ -157,6 +196,8 @@ impl DhcpClient {
             return Err("Offer server identifier does not match existing offer");
         }
         *offered = Some(lease);
+        drop(offered);
+        let _ = self.consume_discovery_request();
         self.offered_link_epoch.store(epoch, Ordering::SeqCst);
         self.offered_probe_at.store(0, Ordering::SeqCst);
         Ok(DhcpResponseResult::Offer(lease))
@@ -758,6 +799,7 @@ impl DhcpClient {
 
     // Called with state locked, before exposing INIT to a new discovery.
     fn clear_offer(&self) {
+        let _ = self.consume_discovery_request();
         match self.offered_lease.lock() {
             Ok(mut g) => *g = None,
             Err(_) => log::error!("[NET] DHCP Offer lock poisoned - cannot clear offer"),
@@ -906,6 +948,14 @@ impl DhcpClient {
                 return false;
             }
             let Some(probe) = self.offer_probe(&state) else {
+                if let Some((requested_xid, epoch)) = self.consume_discovery_request()
+                    && requested_xid == xid
+                    && self.active_link_epoch() == Some(epoch)
+                    && crate::net::runtime::manager::primary_interface_in(self.runtime)
+                        == Some(self.if_id)
+                {
+                    return true;
+                }
                 drop(state);
                 return self.check_retry_or_transition(
                     elapsed_secs,

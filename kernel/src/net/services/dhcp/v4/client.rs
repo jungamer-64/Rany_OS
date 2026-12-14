@@ -34,6 +34,7 @@ impl DhcpClient {
             xid: AtomicU32::new(0),
             lease: PoisonLock::new(None),
             offered_lease: PoisonLock::new(None),
+            discovery_request: PoisonLock::new(None),
             offered_link_epoch: AtomicU64::new(0),
             offered_probe_at: AtomicU64::new(0),
             last_declined: AtomicU32::new(0),
@@ -219,6 +220,17 @@ impl DhcpClient {
             }
         };
 
+        // An OFFER can arrive after the periodic drive selected a retry.
+        // Never serialize a discovery over a pending offer or a live lease.
+        if !matches!(*state_guard, DhcpState::Init | DhcpState::Selecting)
+            || self
+                .offered_lease
+                .lock()
+                .map_err(|_| "Offer lock poisoned")?
+                .is_some()
+        {
+            return Err("DHCP discovery no longer pending");
+        }
         if *state_guard == DhcpState::Init {
             // Use cryptographically secure random value for XID to prevent spoofing
             let random_bytes = crate::net::security::tls::crypto::generate_random()

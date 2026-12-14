@@ -93,23 +93,14 @@ impl RuntimeCommandHandler {
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::DhcpDiscover { reply },
             ) => {
-                use crate::net::services::dhcp;
-
-                let now = crate::time::get_uptime_ms();
-                let mut offer = None;
-
-                if let Some(client) = dhcp::primary_v4_client_in(runtime) {
-                    let _ = client.drive(now, 1000);
-                    if let Some(lease_offer) = client.offered_lease() {
-                        offer = Some(crate::net::api::dhcp::DhcpOfferInfo {
-                            server_ip: *lease_offer.server_ip.as_bytes(),
-                            offered_ip: *lease_offer.ip_address.as_bytes(),
-                        });
-                    }
-                }
-
-                complete_command(reply, offer);
-                EventHandleResult::Success
+                // Only the periodic client owns drive(). It may itself await
+                // an ARP reply from this command worker.
+                let offer = crate::net::services::dhcp::request_primary_v4_discovery_in(runtime)
+                    .map(|lease| crate::net::api::dhcp::DhcpOfferInfo {
+                        server_ip: lease.server_ip.octets(),
+                        offered_ip: lease.ip_address.octets(),
+                    });
+                finish_command(reply, offer)
             }
             RuntimeCommand::Control(crate::net::runtime::command::ControlCommand::DhcpInform {
                 reply,

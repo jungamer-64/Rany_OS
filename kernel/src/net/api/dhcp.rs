@@ -329,6 +329,12 @@ impl Future for DhcpDiscoverFuture {
     }
 }
 
+/// Request one early retransmit from the primary DHCPv4 worker while it is
+/// waiting for an offer. Repeated requests for the same transaction and link
+/// coalesce. A live lease is never restarted by this operation.
+///
+/// Returns the current uncommitted offer, not a send receipt. `None` can
+/// also mean there is no active worker. This does not wait for a new reply.
 pub fn dhcp_discover_in(runtime: NetRuntimeHandle) -> DhcpDiscoverFuture {
     DhcpDiscoverFuture::new(runtime)
 }
