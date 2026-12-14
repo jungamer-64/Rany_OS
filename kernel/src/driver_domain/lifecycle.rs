@@ -513,6 +513,18 @@ pub fn stop(id: DriverDomainId) -> Result<(), DriverDomainError> {
     Ok(())
 }
 
+// Keep the live owner intact until each individual unload is acknowledged.
+fn unload_snapshot(
+    cell: &DriverDomain,
+) -> Result<(Vec<DriverHandle>, Option<CellId>, Option<DomainId>), DriverDomainError> {
+    let mut handles = Vec::new();
+    handles
+        .try_reserve_exact(cell.driver_handles.len())
+        .map_err(|_| DriverDomainError::OutOfMemory)?;
+    handles.extend_from_slice(&cell.driver_handles);
+    Ok((handles, cell.cell_id, cell.domain_id))
+}
+
 /// DriverCellを完全にアンロード
 ///
 /// 1. ドライバをstop（必要なら）
@@ -545,14 +557,7 @@ pub fn unload(id: DriverDomainId) -> Result<(), DriverDomainError> {
         Ok(())
     })??;
 
-    let (driver_handles, cell_id, domain_id, name) = manager.with_cell(id, |cell| {
-        (
-            cell.driver_handles.clone(),
-            cell.cell_id,
-            cell.domain_id,
-            cell.name.clone(),
-        )
-    })?;
+    let (driver_handles, cell_id, domain_id) = manager.with_cell(id, unload_snapshot)??;
 
     // Remove each successfully retired handle from the owner before retry.
     for handle in &driver_handles {
@@ -575,7 +580,7 @@ pub fn unload(id: DriverDomainId) -> Result<(), DriverDomainError> {
         cell.domain_id = None;
         cell.transition_to(DriverDomainState::Unloaded);
     })?;
-    drop(invocation.remove_owner()?);
+    let name = invocation.remove_owner()?.name;
     super::stats::global_stats().on_unloaded();
 
     log::info!("[DriverDomain] Unloaded: {} (id={})\n", name, id);
@@ -705,6 +710,26 @@ fn load_names_preserve_utf8_and_prepend_domain_prefix() {
         assert_eq!(domain_name, expected);
         assert_eq!((name.len(), domain_name.len()), (bytes, bytes + 4));
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn unload_snapshot_preserves_owner_ids_name_and_handle_order() {
+    let mut owner = DriverDomain::new(DriverDomainId::new(17), String::from("仮想NIC"));
+    let (empty, cell, domain) = unload_snapshot(&owner).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!((cell, domain), (None, None));
+
+    let expected = [8, 2, 5].map(DriverHandle::from_index);
+    owner.cell_id = Some(CellId::from_u64(41));
+    owner.domain_id = Some(DomainId::new(53));
+    owner.driver_handles.extend_from_slice(&expected);
+    let (handles, cell, domain) = unload_snapshot(&owner).unwrap();
+    assert_eq!((cell, domain), (owner.cell_id, owner.domain_id));
+    assert_eq!(owner.name, "仮想NIC");
+    assert_eq!(owner.driver_handles, expected);
+    owner.driver_handles.remove(0);
+    assert_eq!(handles, expected);
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
