@@ -344,6 +344,64 @@ fn poll_callback_can_unregister_without_losing_completion() {
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 #[test]
+fn service_turn_retries_retirement_once_after_all_poll_notifications() {
+    use crate::resource_registry::dma::assert_single_retirement_turn;
+
+    struct OneCompletion {
+        polls: AtomicU32,
+        completion: PoisonLock<Option<DeviceCompletion>>,
+    }
+    impl PollHandler for OneCompletion {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        fn poll_completions(&self) -> Vec<DeviceCompletion> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            self.completion
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+                .into_iter()
+                .collect()
+        }
+    }
+
+    let scheduler = registered_scheduler();
+    let coordinator = HybridIoCoordinator::new(scheduler.clone());
+    let executor = coordinator.polling_executor();
+    let device = DeviceId::Custom(1);
+    let mut future = scheduler.submit_command(device, IoCommand::Flush, IoPriority::Normal);
+    let request = scheduler.next_request().unwrap();
+    assert_eq!(request, future.request_id());
+    let (route, _) = scheduler.take_submission(request).unwrap().0.into_parts();
+    let poller = Arc::new(OneCompletion {
+        polls: AtomicU32::new(0),
+        completion: PoisonLock::new(Some(route.finish(IoCompletion::control(Ok(0))))),
+    });
+    executor.register_handler(device, poller.clone());
+
+    coordinator.set_global_mode(IoMode::Interrupt);
+    assert_single_retirement_turn(&scheduler, || {
+        assert_eq!(executor.poll_once(), 0);
+        assert_eq!(executor.poll_batch(), 0);
+        coordinator.poll_by_global_mode();
+    });
+    assert_eq!(poller.polls.load(Ordering::Relaxed), 0);
+
+    coordinator.set_global_mode(IoMode::Polling);
+    assert_single_retirement_turn(&scheduler, || coordinator.poll_by_global_mode());
+    assert_eq!(poller.polls.load(Ordering::Relaxed), 2);
+    assert_eq!(ready_result(&mut future), IoResult::Success(0));
+
+    coordinator.set_global_mode(IoMode::Hybrid);
+    assert_single_retirement_turn(&scheduler, || coordinator.poll_by_global_mode());
+    assert_eq!(poller.polls.load(Ordering::Relaxed), 3);
+    assert_single_retirement_turn(&scheduler, || assert_eq!(executor.poll_once(), 0));
+    assert_single_retirement_turn(&scheduler, || assert_eq!(executor.poll_batch(), 0));
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
 fn cancelling_and_dispatching_on_different_threads_has_one_winner() {
     use std::sync::Barrier;
     for _ in 0..128 {

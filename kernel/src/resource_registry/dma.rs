@@ -1081,6 +1081,9 @@ pub(crate) fn cleanup_owner(owner: DomainId) -> DmaCleanupStats {
     stats
 }
 
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+pub(crate) use retirement_tests::assert_single_retirement_turn;
+
 #[cfg(test)]
 mod retirement_tests {
     use super::*;
@@ -1203,8 +1206,15 @@ mod retirement_tests {
     #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
     fn failed_retirement_keeps_owner_until_a_later_service_turn() {
         let scheduler = crate::io::io_scheduler::IoScheduler::new();
-        let owner = retained_lease(&scheduler);
-        scheduler.reap_abandoned();
+        assert_single_retirement_turn(&scheduler, || scheduler.reap_abandoned());
+    }
+
+    pub(crate) fn assert_single_retirement_turn(
+        scheduler: &crate::io::io_scheduler::IoScheduler,
+        turn: impl FnOnce(),
+    ) {
+        let owner = retained_lease(scheduler);
+        turn();
         assert_eq!(owner.attempts.load(Ordering::Relaxed), 1);
         assert!(!owner.released.load(Ordering::Acquire));
         assert_eq!(owner.abandoned.load(Ordering::Relaxed), 0);

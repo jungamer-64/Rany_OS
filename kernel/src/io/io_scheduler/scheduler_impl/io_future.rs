@@ -54,13 +54,17 @@ impl HybridIoCoordinator {
     pub(super) fn poll_by_global_mode(&self) {
         match self.global_mode() {
             IoMode::Polling => {
-                self.polling_executor.poll_batch();
+                self.polling_executor.poll_rounds(PollOrigin::ServiceTurn);
             }
             IoMode::Hybrid => {
-                self.polling_executor.poll_once();
+                self.polling_executor.poll_round(PollOrigin::ServiceTurn);
             }
             IoMode::Interrupt => {}
         }
+        // Take one snapshot of at most 64 retained close failures after all
+        // notifications, even when polling is stopped. A failed retry goes
+        // back to the queue, never into this turn's snapshot.
+        self.scheduler.reap_abandoned();
     }
 
     /// A service-host turn runs on a task stack after interrupt return. It
@@ -69,7 +73,6 @@ impl HybridIoCoordinator {
         self.scheduler.evaluate_modes(current_tick());
         self.dispatch_pending(current.id());
         self.poll_by_global_mode();
-        self.scheduler.reap_abandoned();
     }
 
     fn dispatch_pending(&self, cpu_id: crate::cpu::CpuId) {

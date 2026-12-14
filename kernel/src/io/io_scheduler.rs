@@ -840,6 +840,12 @@ pub enum PollAffinity {
     Unavailable,
 }
 
+#[derive(Clone, Copy)]
+enum PollOrigin {
+    Standalone,
+    ServiceTurn,
+}
+
 impl PollingExecutor {
     pub fn new(scheduler: Arc<IoScheduler>) -> Self {
         Self {
@@ -882,6 +888,10 @@ impl PollingExecutor {
     /// invoking driver code or completion hooks, so reentrant unregistration
     /// cannot deadlock and a concurrent removal cannot invalidate a callback.
     pub fn poll_once(&self) -> usize {
+        self.poll_round(PollOrigin::Standalone)
+    }
+
+    fn poll_round(&self, origin: PollOrigin) -> usize {
         if !self.active.load(Ordering::Acquire) {
             return 0;
         }
@@ -915,16 +925,22 @@ impl PollingExecutor {
                 }
             }
         }
-        self.scheduler.reap_abandoned();
+        if matches!(origin, PollOrigin::Standalone) {
+            self.scheduler.reap_abandoned();
+        }
         completed
     }
 
     /// バッチポーリング
     pub fn poll_batch(&self) -> usize {
+        self.poll_rounds(PollOrigin::Standalone)
+    }
+
+    fn poll_rounds(&self, origin: PollOrigin) -> usize {
         let mut total = 0;
 
         for _ in 0..self.max_poll_iterations {
-            let count = self.poll_once();
+            let count = self.poll_round(origin);
             if count == 0 {
                 break;
             }
