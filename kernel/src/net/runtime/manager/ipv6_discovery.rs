@@ -41,11 +41,14 @@ pub(super) struct Ipv6Discovery {
     now: u64,
 }
 
+#[derive(Debug)]
+struct NoFreeSlot;
+
 fn update_slot<T>(
     slots: &mut [Option<T>],
     matches: impl Fn(&T) -> bool,
     entry: Option<T>,
-) -> Result<(), NetworkError> {
+) -> Result<(), NoFreeSlot> {
     if let Some(index) = slots
         .iter()
         .position(|slot| slot.as_ref().is_some_and(&matches))
@@ -55,7 +58,7 @@ fn update_slot<T>(
         let slot = slots
             .iter_mut()
             .find(|slot| slot.is_none())
-            .ok_or(NetworkError::ResourceExhausted)?;
+            .ok_or(NoFreeSlot)?;
         *slot = entry;
     }
     Ok(())
@@ -126,7 +129,7 @@ impl Ipv6Discovery {
         address: Ipv6Address,
         origin: Ipv6AddressOrigin,
         mut lifetimes: AddressLifetimes,
-    ) -> Result<(), NetworkError> {
+    ) -> Result<(), NoFreeSlot> {
         let old = self
             .addresses
             .iter()
@@ -167,7 +170,7 @@ impl Ipv6Discovery {
         router_secs: u16,
         options: &[NdpOption],
         now: u64,
-    ) -> Result<(), NetworkError> {
+    ) {
         self.advance(now);
         let advertised = (router_secs != 0)
             .then(|| AdvertisedRouter {
@@ -175,11 +178,13 @@ impl Ipv6Discovery {
                 expires_at: expiration_at(now, u32::from(router_secs)),
             })
             .filter(|entry| entry.expires_at > self.now);
-        update_slot(
+        // Each learned table has its own capacity. Refusing a new entry must
+        // not discard refreshes or withdrawals from the same advertisement.
+        let _capacity = update_slot(
             &mut self.routers,
             |entry| entry.address == router,
             advertised,
-        )?;
+        );
 
         for option in options {
             if let NdpOption::RecursiveDnsServer { lifetime, servers } = option {
@@ -208,11 +213,11 @@ impl Ipv6Discovery {
                     len: prefix_len,
                     expires_at,
                 });
-                update_slot(
+                let _capacity = update_slot(
                     &mut self.prefixes,
                     |entry| entry.network == network && entry.len == prefix_len,
                     on_link,
-                )?;
+                );
             }
             if autonomous
                 && prefix_len == 64
@@ -220,10 +225,9 @@ impl Ipv6Discovery {
                     AddressLifetimes::new(now, preferred_lifetime, valid_lifetime)
             {
                 let address = Ipv6Address::from_prefix_eui64(&network, mac.as_bytes());
-                self.stage_address(address, Ipv6AddressOrigin::Slaac, lifetimes)?;
+                let _capacity = self.stage_address(address, Ipv6AddressOrigin::Slaac, lifetimes);
             }
         }
-        Ok(())
     }
 
     fn update_dns(&mut self, servers: &[Ipv6Address], now: u64, lifetime: u32) {
@@ -384,7 +388,7 @@ impl NetworkManager {
         now: u64,
     ) -> Result<TopologyChange, NetworkError> {
         let (config, mut state) = self.discovery_config(if_id)?;
-        state.apply_advertisement(config.mac, router, router_lifetime, options, now)?;
+        state.apply_advertisement(config.mac, router, router_lifetime, options, now);
         self.publish_discovery(if_id, config, state)
     }
 
@@ -524,7 +528,9 @@ pub(crate) fn stage_dhcp_ipv6_in(
         if lifetimes.valid_until <= state.now {
             return Err(NetworkError::Timeout);
         }
-        state.stage_address(address, Ipv6AddressOrigin::Dhcp, lifetimes)?;
+        state
+            .stage_address(address, Ipv6AddressOrigin::Dhcp, lifetimes)
+            .map_err(|NoFreeSlot| NetworkError::ResourceExhausted)?;
         Ok(((), manager.publish_discovery(if_id, config, state)?))
     })?;
     if super::primary_interface_in(runtime) == Some(if_id) {
@@ -665,6 +671,46 @@ mod tests {
     }
 
     #[test]
+    fn full_prefix_table_does_not_prevent_dns_withdrawal() {
+        let mac = MacAddress::new([6, 1, 2, 3, 4, 5]);
+        let router = Ipv6Address::from_eui64(&[4, 1, 2, 3, 4, 5]);
+        let server = Ipv6Address::from_eui64(&[2, 1, 2, 3, 4, 5]);
+        let dns = |lifetime| NdpOption::RecursiveDnsServer {
+            lifetime,
+            servers: alloc::vec![server],
+        };
+        let prefix = |index: usize| {
+            let mut bytes = [0; 16];
+            bytes[0] = 0x20;
+            bytes[1] = 1;
+            bytes[7] = u8::try_from(index).unwrap();
+            NdpOption::PrefixInfo {
+                prefix: Ipv6Address::new(bytes),
+                prefix_len: 64,
+                on_link: true,
+                autonomous: false,
+                valid_lifetime: 60,
+                preferred_lifetime: 60,
+            }
+        };
+        let mut full = Ipv6Discovery::with_link_local(mac);
+        for index in 0..MAX_ON_LINK_PREFIXES {
+            full.apply_advertisement(mac, router, 0, &[prefix(index)], 100);
+        }
+        full.apply_advertisement(mac, router, 0, &[dns(60)], 100);
+        assert_eq!(full.advertised_dns(200).next(), Some(server));
+        for options in [
+            [prefix(MAX_ON_LINK_PREFIXES), dns(0)],
+            [dns(0), prefix(MAX_ON_LINK_PREFIXES)],
+        ] {
+            let mut link = full.clone();
+            link.apply_advertisement(mac, router, 0, &options, 200);
+            assert_eq!(link.advertised_dns(200).next(), None);
+            assert_eq!(link.prefixes, full.prefixes);
+        }
+    }
+
+    #[test]
     fn rdnss_lifetime_and_withdrawal_are_link_local() {
         let server = Ipv6Address::from_eui64(&[2, 1, 2, 3, 4, 5]);
         let router = Ipv6Address::from_eui64(&[4, 1, 2, 3, 4, 5]);
@@ -675,20 +721,12 @@ mod tests {
             lifetime,
             servers: alloc::vec![server],
         };
-        first
-            .apply_advertisement(mac, router, 0, &[option(1)], 100)
-            .unwrap();
-        second
-            .apply_advertisement(mac, router, 0, &[option(10)], 100)
-            .unwrap();
+        first.apply_advertisement(mac, router, 0, &[option(1)], 100);
+        second.apply_advertisement(mac, router, 0, &[option(10)], 100);
         assert_eq!(first.advertised_dns(1099).next(), Some(server));
         assert_eq!(first.advertised_dns(1100).next(), None);
-        first
-            .apply_advertisement(mac, router, 0, &[option(10)], 1100)
-            .unwrap();
-        first
-            .apply_advertisement(mac, router, 0, &[option(0)], 1200)
-            .unwrap();
+        first.apply_advertisement(mac, router, 0, &[option(10)], 1100);
+        first.apply_advertisement(mac, router, 0, &[option(0)], 1200);
         assert_eq!(first.advertised_dns(1200).next(), None);
         assert_eq!(second.advertised_dns(1200).next(), Some(server));
         second.link_unavailable();
