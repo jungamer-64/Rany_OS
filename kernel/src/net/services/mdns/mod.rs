@@ -176,14 +176,38 @@ pub struct MdnsService {
     local_ip: Ipv4Address,
     follow_primary: bool,
     /// 送信待ちの one-shot query (RFC 6762 Section 5.1)
-    pending_queries: VecDeque<DnsNormalizedName>,
+    pending_queries: VecDeque<PendingQuery>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MdnsCommand {
+struct PendingQuery {
+    name: DnsNormalizedName,
+    primary: Option<PrimaryBinding>,
+    deadline_ms: u64,
+}
+
+impl PendingQuery {
+    fn new(primary: Option<PrimaryBinding>, name: &DnsNormalizedName, start_ms: u64) -> Self {
+        Self {
+            name: name.clone(),
+            primary,
+            deadline_ms: start_ms.saturating_add(MDNS_RESOLVE_TIMEOUT_MS),
+        }
+    }
+
+    fn active_on(&self, binding: ResponderBinding, now_ms: u64) -> bool {
+        now_ms < self.deadline_ms
+            && match binding {
+                ResponderBinding::Primary(link) => self.primary == Some(link),
+                // Explicit responders are not selected through the primary.
+                ResponderBinding::Explicit(_) => true,
+            }
+    }
+}
+
+enum MdnsCommand {
     #[cfg(any(test, feature = "qemu-test-export"))]
     SetLocalIp(Ipv4Address),
-    Query(DnsNormalizedName),
+    Query(PendingQuery),
 }
 
 // ============================================================================
@@ -284,19 +308,10 @@ impl MdnsService {
                 if self.binding() != Some(binding) {
                     return Ok(());
                 }
-                let Some(name) = self.pending_queries.pop_front() else {
+                let Some(query) = self.next_query_on(binding, crate::task::current_tick()) else {
                     break;
                 };
-                let Some(payload) = DnsNameOwned::parse_ascii(name.as_str())
-                    .ok()
-                    .and_then(|name| Self::build_query_payload(&name))
-                else {
-                    continue;
-                };
-                let dst = UdpAddr::new(MDNS_MULTICAST_GROUP, MDNS_PORT);
-                let _ = socket
-                    .send(crate::net::l4::udp::UdpPayload::Data(payload), dst)
-                    .await;
+                self.send_query(socket, binding, query).await;
             }
             // Queued packets belong to the link that owned the socket, even
             // after a down/up cycle with the same interface ID and address.
@@ -373,6 +388,54 @@ impl MdnsService {
         }
     }
 
+    fn next_query_on(&mut self, binding: ResponderBinding, now_ms: u64) -> Option<PendingQuery> {
+        // LOOP_PROOF: mode=condition; reason=Each iteration consumes one queued request or returns.;
+        while let Some(query) = self.pending_queries.pop_front() {
+            if query.active_on(binding, now_ms) {
+                return Some(query);
+            }
+        }
+        None
+    }
+
+    async fn send_query(
+        &mut self,
+        socket: &crate::net::l4::udp::UdpEndpoint,
+        binding: ResponderBinding,
+        query: PendingQuery,
+    ) {
+        use core::future::{Future, poll_fn};
+        use core::task::Poll;
+
+        let Some(payload) = DnsNameOwned::parse_ascii(query.name.as_str())
+            .ok()
+            .and_then(|name| Self::build_query_payload(&name))
+        else {
+            return;
+        };
+        let dst = UdpAddr::new(MDNS_MULTICAST_GROUP, MDNS_PORT);
+        let remaining = query
+            .deadline_ms
+            .saturating_sub(crate::task::current_tick());
+        if remaining == 0 {
+            return;
+        }
+        let mut send =
+            core::pin::pin!(socket.send(crate::net::l4::udp::UdpPayload::Data(payload), dst));
+        // with_timeout polls its inner future first. Recheck before every
+        // admission attempt, including when UDP wakes after queue backpressure.
+        // Dropping an already admitted send abandons only its reply.
+        let guarded = poll_fn(|cx| {
+            if self.binding() != Some(binding)
+                || !query.active_on(binding, crate::task::current_tick())
+            {
+                return Poll::Ready(());
+            }
+            send.as_mut().poll(cx).map(|_| ())
+        });
+        let _ = crate::task::with_timeout(guarded, remaining).await;
+    }
+
     /// ローカルIPを設定
     #[cfg(any(test, feature = "qemu-test-export"))]
     pub fn set_local_ip(&mut self, ip: Ipv4Address) {
@@ -384,9 +447,15 @@ impl MdnsService {
         match command {
             #[cfg(any(test, feature = "qemu-test-export"))]
             MdnsCommand::SetLocalIp(ip) => self.set_local_ip(ip),
-            MdnsCommand::Query(name) => {
-                if !self.pending_queries.contains(&name) {
-                    self.pending_queries.push_back(name);
+            MdnsCommand::Query(query) => {
+                if let Some(other) = self
+                    .pending_queries
+                    .iter_mut()
+                    .find(|other| other.name == query.name && other.primary == query.primary)
+                {
+                    other.deadline_ms = other.deadline_ms.max(query.deadline_ms);
+                } else {
+                    self.pending_queries.push_back(query);
                 }
             }
         }
@@ -400,6 +469,9 @@ impl MdnsService {
         for command in commands {
             self.apply_command(command);
         }
+        // A disconnected service still drains commands, but may never enter serve().
+        let now = crate::task::current_tick();
+        self.pending_queries.retain(|query| now < query.deadline_ms);
     }
 
     fn parse_a_record_view(
@@ -952,7 +1024,7 @@ pub(crate) fn take_service_for_task_in(runtime: NetRuntimeHandle) -> Option<Mdns
         .and_then(|mut guard| guard.take())
 }
 
-pub(crate) fn enqueue_command_in(runtime: NetRuntimeHandle, command: MdnsCommand) {
+fn enqueue_command_in(runtime: NetRuntimeHandle, command: MdnsCommand) {
     if let Ok(mut guard) = runtime_state_for(runtime).commands.lock() {
         guard.push(command);
     }
@@ -967,10 +1039,28 @@ pub(crate) fn set_local_ip_in(runtime: NetRuntimeHandle, ip: Ipv4Address) {
 const MDNS_RESOLVE_TIMEOUT_MS: u64 = 1_000;
 const MDNS_RESOLVE_POLL_MS: u64 = 100;
 
+#[cfg(test)]
 fn lookup_host_in(runtime: NetRuntimeHandle, name: &DnsNormalizedName) -> Option<Ipv4Address> {
-    let now = crate::task::current_tick() / 1000;
     // Check the manager even before the background task notices a failover.
-    let current = current_origin(runtime);
+    lookup_host_at(runtime, name, current_origin(runtime))
+}
+
+fn lookup_reply_in(
+    runtime: NetRuntimeHandle,
+    name: &DnsNormalizedName,
+    primary: Option<PrimaryBinding>,
+) -> Option<Ipv4Address> {
+    // An answer on a replacement primary belongs to a different lookup.
+    let current = current_origin(runtime).filter(|(link, _)| Some(*link) == primary);
+    lookup_host_at(runtime, name, current)
+}
+
+fn lookup_host_at(
+    runtime: NetRuntimeHandle,
+    name: &DnsNormalizedName,
+    current: Option<CacheOrigin>,
+) -> Option<Ipv4Address> {
+    let now = crate::task::current_tick() / 1000;
     let table = runtime_state_for(runtime).hosts.lock().ok()?;
     if !table.visible_on(current) {
         return None;
@@ -988,16 +1078,27 @@ pub async fn resolve_ipv4_in(
     runtime: NetRuntimeHandle,
     name: &DnsNormalizedName,
 ) -> Option<Ipv4Address> {
-    if let Some(ip) = lookup_host_in(runtime, name) {
+    let start = crate::task::current_tick();
+    let origin = current_origin(runtime);
+    if let Some(ip) = lookup_host_at(runtime, name, origin) {
         return Some(ip);
     }
-    enqueue_command_in(runtime, MdnsCommand::Query(name.clone()));
-    let mut waited = 0;
-    // LOOP_PROOF: mode=condition; reason=Each sleep advances waited by the fixed poll interval toward the resolve deadline.;
-    while waited < MDNS_RESOLVE_TIMEOUT_MS {
-        crate::task::sleep_ms(MDNS_RESOLVE_POLL_MS).await.ok()?;
-        waited += MDNS_RESOLVE_POLL_MS;
-        if let Some(ip) = lookup_host_in(runtime, name) {
+    let primary = origin.map(|(link, _)| link);
+    let query = PendingQuery::new(primary, name, start);
+    let deadline_ms = query.deadline_ms;
+    enqueue_command_in(runtime, MdnsCommand::Query(query));
+    for _ in 0..MDNS_RESOLVE_TIMEOUT_MS.div_ceil(MDNS_RESOLVE_POLL_MS) {
+        let remaining = deadline_ms.saturating_sub(crate::task::current_tick());
+        if remaining == 0 {
+            break;
+        }
+        crate::task::sleep_ms(remaining.min(MDNS_RESOLVE_POLL_MS))
+            .await
+            .ok()?;
+        if crate::task::current_tick() > deadline_ms {
+            break;
+        }
+        if let Some(ip) = lookup_reply_in(runtime, name, primary) {
             return Some(ip);
         }
     }
@@ -1120,6 +1221,72 @@ fn goodbye_retires_only_its_address_in_either_order() {
             Some(Ipv4Address::new(replacement))
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn one_shot_queries_expire_and_stay_on_the_requesting_link() {
+    use crate::net::runtime::{manager as m, stack::NetworkConfig};
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    m::init_network_manager_in(runtime);
+    init_primary_in(runtime, "fixture".into());
+    let mut service = take_service_for_task_in(runtime).unwrap();
+    let name = DnsNormalizedName::parse_ascii("x.local").unwrap();
+    let request = |at| MdnsCommand::Query(PendingQuery::new(primary_binding(runtime), &name, at));
+    let deadline = MDNS_RESOLVE_TIMEOUT_MS;
+    service.apply_command(request(0));
+
+    let id = m::register_interface_in(runtime, "first", m::PrimaryPreference::Auto).unwrap();
+    let mut config = NetworkConfig::default();
+    config.ipv4.address = Ipv4Address::new([192, 0, 2, 8]);
+    m::set_interface_config_in(runtime, id, config).unwrap();
+    m::set_interface_link_state_in(runtime, id, m::LinkState::Up).unwrap();
+    let first = service.binding().unwrap();
+    // A request issued offline cannot move to the first network found.
+    assert!(service.next_query_on(first, 1).is_none());
+    service.apply_command(request(0));
+    assert!(service.next_query_on(first, deadline).is_none());
+
+    service.apply_command(request(0));
+    service.apply_command(request(10));
+    config.ipv4.dns = Some(Ipv4Address::new([192, 0, 2, 53]));
+    m::set_interface_config_in(runtime, id, config).unwrap();
+    let same = service.binding().unwrap();
+    let query = service.next_query_on(same, deadline + 9).unwrap();
+    assert_eq!(query.name, name);
+    assert!(!query.active_on(first, deadline + 10));
+    assert!(service.next_query_on(first, deadline + 9).is_none());
+
+    let next = deadline * 2;
+    service.apply_command(request(next));
+    m::set_interface_link_state_in(runtime, id, m::LinkState::Down).unwrap();
+    m::set_interface_link_state_in(runtime, id, m::LinkState::Up).unwrap();
+    let fresh = service.binding().unwrap();
+    assert!(service.next_query_on(fresh, next + 1).is_none());
+    service.apply_command(request(next + 2));
+    let fresh_query = service.next_query_on(fresh, next + 3).unwrap();
+    assert_eq!(fresh_query.name, name);
+    let reply = aggregate_fixture(&[(b'x', 120, &[192, 0, 2, 1])], true);
+    let now = crate::task::current_tick() / 1000;
+    let _ = service.process_packet_on(reply, current_origin(runtime), now);
+    assert_eq!(lookup_reply_in(runtime, &name, query.primary), None);
+    assert_eq!(
+        lookup_reply_in(runtime, &name, fresh_query.primary),
+        Some(Ipv4Address::new([192, 0, 2, 1]))
+    );
+
+    // Manually configured responders do not require a manager-owned link.
+    m::set_interface_link_state_in(runtime, id, m::LinkState::Down).unwrap();
+    service.set_local_ip(config.ipv4.address);
+    let manual = service.binding().unwrap();
+    service.apply_command(request(next + 30));
+    assert!(service.next_query_on(manual, next + 31).is_some());
+    service.apply_command(request(next + 30));
+    assert!(
+        service
+            .next_query_on(manual, next + 30 + deadline)
+            .is_none()
+    );
 }
 
 #[cfg(test)]
