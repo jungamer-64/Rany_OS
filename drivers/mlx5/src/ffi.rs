@@ -1397,7 +1397,7 @@ fn netdev_registration(
         .ok_or(kernel_api::error::KapiError::InvalidSize)?;
     Ok(AbiNetPortRegistration::new(
         AbiNetPortInfo {
-            port_id: 0x0002_0000,
+            port_id: state.device.dma_device_id(),
             queue_pairs: cmp::max(state.device.num_rqs(), state.device.num_sqs()) as u16,
             max_tx_segments: 2,
             mtu: state.device.port(0).map(|port| port.mtu()).unwrap_or(1500),
