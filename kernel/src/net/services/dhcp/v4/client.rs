@@ -421,7 +421,15 @@ impl DhcpClient {
         buffer[offset] = DhcpOption::End as u8;
         offset += 1;
 
-        self.state_time.store(current_tick, Ordering::SeqCst);
+        // A lease renewal's retry interval starts on local queue admission,
+        // not while serializing a packet that can still be refused.
+        if current_state == DhcpState::Requesting {
+            let state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
+            if *state != current_state || self.xid.load(Ordering::SeqCst) != xid {
+                return Err("DHCP transaction changed during REQUEST");
+            }
+            self.state_time.store(current_tick, Ordering::SeqCst);
+        }
         Ok(offset)
     }
 

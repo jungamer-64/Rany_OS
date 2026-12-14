@@ -638,6 +638,7 @@ pub async fn test_parse_t1_t2_and_timeout_transitions() {
 #[cfg(test)]
 #[test]
 fn rebinding_keeps_the_address_and_accepts_a_new_server_only_from_t2() {
+    use super::state_machine::LeaseRequest;
     use crate::net::l4::test_support::packet_fixture_with_data;
     use crate::net::runtime::{context::tests::runtime_fixture, manager::NetIfId};
     use core::task::{Context, Poll, Waker};
@@ -700,6 +701,19 @@ fn rebinding_keeps_the_address_and_accepts_a_new_server_only_from_t2() {
             assert_eq!(client.state(), phase);
             assert_eq!(client.lease(), Some(lease));
             client.build_request(&mut request, now).unwrap();
+            assert_eq!(&request[4..8], &1234u32.to_be_bytes());
+            let attempt = LeaseRequest::capture(&client, phase).unwrap();
+            if offset == 0 {
+                attempt.finish(&client, now, false);
+                assert_eq!(timeout(now + 1), Poll::Ready(true));
+                client.build_request(&mut request, now + 1).unwrap();
+                assert_eq!(&request[4..8], &1234u32.to_be_bytes());
+                LeaseRequest::capture(&client, phase)
+                    .unwrap()
+                    .finish(&client, now + 1, true);
+            } else {
+                attempt.finish(&client, now, true);
+            }
         }
         if phase == DhcpState::Renewing {
             assert!(
@@ -714,17 +728,23 @@ fn rebinding_keeps_the_address_and_accepts_a_new_server_only_from_t2() {
             .process_response_payload(reply(Ipv4Address::new([192, 168, 10, 11])), 7681)
             .is_err()
     );
+    let pending = LeaseRequest::capture(&client, DhcpState::Rebinding).unwrap();
     let result = client
         .process_response_payload(reply(lease.ip_address), 7682)
         .unwrap();
     assert!(matches!(result, DhcpResponseResult::Ack(ack) if ack.lease.server_ip == alternate));
     assert_eq!(client.state(), DhcpState::Bound);
+    pending.finish(&client, 7682, false);
     assert_eq!(client.lease().unwrap().server_ip, alternate);
+    assert_eq!(timeout(7683), Poll::Ready(false));
 
     // A manual renewal before T1 sends once without waiting for the retry timer.
     client.force_renew_or_restart(7683);
     assert_eq!(timeout(7683), Poll::Ready(true));
     client.build_request(&mut request, 7683).unwrap();
+    LeaseRequest::capture(&client, DhcpState::Renewing)
+        .unwrap()
+        .finish(&client, 7683, true);
     assert_eq!(timeout(7684), Poll::Ready(false));
 }
 

@@ -44,6 +44,52 @@ pub(super) fn dhcpv4_generated_payload(bytes: &[u8]) -> Result<PacketPayload, &'
     writer.finish().ok_or("Incomplete DHCPv4 payload")
 }
 
+pub(super) struct LeaseRequest {
+    phase: DhcpState,
+    xid: u32,
+    lease: DhcpLease,
+}
+
+impl LeaseRequest {
+    pub(super) fn capture(client: &DhcpClient, phase: DhcpState) -> Option<Self> {
+        let active = client.lease.lock().ok()?;
+        let state = client.state.lock().ok()?;
+        if *state != phase || !matches!(phase, DhcpState::Renewing | DhcpState::Rebinding) {
+            return None;
+        }
+        Some(Self {
+            phase,
+            xid: client.xid.load(Ordering::SeqCst),
+            lease: (*active)?,
+        })
+    }
+
+    fn matches(&self, client: &DhcpClient, active: Option<DhcpLease>, phase: DhcpState) -> bool {
+        phase == self.phase
+            && active == Some(self.lease)
+            && client.xid.load(Ordering::SeqCst) == self.xid
+    }
+
+    pub(super) fn finish(self, client: &DhcpClient, now: u64, admitted: bool) {
+        let Ok(active) = client.lease.lock() else {
+            return;
+        };
+        let Ok(state) = client.state.lock() else {
+            return;
+        };
+        // An ACK, release or phase change can win while the queue wakes its
+        // consumer. Never overwrite the new transaction's clock or retry flag.
+        if self.matches(client, *active, *state) {
+            if admitted {
+                client.state_time.store(now, Ordering::SeqCst);
+            } else {
+                // Retry once on the next periodic drive, not in this call.
+                client.renew_requested.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
 impl DhcpClient {
     /// OFFER 受信時の副作用を適用する
     pub(super) fn apply_offer(&self, lease: DhcpLease, current_tick: u64) -> DhcpResponseResult {
@@ -390,44 +436,57 @@ impl DhcpClient {
         ))
     }
 
-    /// Resolve DHCPREQUEST destination address from current state.
-    fn request_destination_for_state(&self, state: DhcpState) -> Ipv4Address {
-        match state {
-            DhcpState::Renewing => match self.lease.lock() {
-                Ok(lease) => lease
-                    .as_ref()
-                    .map(|l| l.server_ip)
-                    .unwrap_or(Ipv4Address::new([255, 255, 255, 255])),
-                Err(_) => Ipv4Address::new([255, 255, 255, 255]),
-            },
-            DhcpState::Requesting | DhcpState::Rebinding => Ipv4Address::new([255, 255, 255, 255]),
-            _ => Ipv4Address::new([255, 255, 255, 255]),
+    fn send_request_packet_on(
+        &self,
+        phase: DhcpState,
+        current_tick: u64,
+    ) -> Result<bool, &'static str> {
+        let request = match phase {
+            DhcpState::Requesting => None,
+            DhcpState::Renewing | DhcpState::Rebinding => {
+                let Some(request) = LeaseRequest::capture(self, phase) else {
+                    return Ok(false);
+                };
+                Some(request)
+            }
+            _ => return Ok(false),
+        };
+        let result = self.queue_request(request.as_ref(), current_tick);
+        if let Some(request) = request {
+            request.finish(self, current_tick, matches!(result, Ok(true)));
         }
+        result
     }
 
-    async fn send_request_packet_on(&self, current_tick: u64) -> Result<bool, &'static str> {
+    fn queue_request(
+        &self,
+        request: Option<&LeaseRequest>,
+        current_tick: u64,
+    ) -> Result<bool, &'static str> {
         let mut buf = [0u8; DHCP_MAX_MESSAGE_SIZE];
         let len = self.build_request(&mut buf, current_tick)?;
-        let state = self.state();
-        let dst = self.request_destination_for_state(state);
-        let src_ip = if state == DhcpState::Renewing {
-            // Renewing: ユニキャストで取得済みIPを使用
-            match self.lease.lock() {
-                Ok(lease) => lease
-                    .as_ref()
-                    .map(|l| l.ip_address)
-                    .unwrap_or(Ipv4Address::new([0, 0, 0, 0])),
-                Err(_) => Ipv4Address::new([0, 0, 0, 0]),
+        let payload = dhcpv4_generated_payload(&buf[..len])?;
+        let (src, dst) = if let Some(request) = request {
+            let active = self.lease.lock().map_err(|_| "DHCP lease lock poisoned")?;
+            let state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
+            if !request.matches(self, *active, *state) {
+                return Ok(false);
+            }
+            if request.phase == DhcpState::Renewing {
+                (request.lease.ip_address, request.lease.server_ip)
+            } else {
+                (Ipv4Address::ANY, Ipv4Address::BROADCAST)
             }
         } else {
-            // Requesting/Rebinding: src_ip = 0.0.0.0
-            Ipv4Address::new([0, 0, 0, 0])
+            if self.lock_dhcp_state()? != DhcpState::Requesting {
+                return Ok(false);
+            }
+            (Ipv4Address::ANY, Ipv4Address::BROADCAST)
         };
-        let payload = dhcpv4_generated_payload(&buf[..len])?;
         Ok(send_dhcpv4_packet_on(
             self.runtime,
             self.if_id,
-            src_ip,
+            src,
             DHCP_CLIENT_PORT,
             dst,
             DHCP_SERVER_PORT,
@@ -514,7 +573,7 @@ impl DhcpClient {
                 "[NET] DHCP drive: Selecting->Requesting, sending REQUEST (tick={})",
                 current_tick
             );
-            match self.send_request_packet_on(current_tick).await {
+            match self.send_request_packet_on(state_after, current_tick) {
                 Ok(sent) => log::info!("[NET] DHCP REQUEST queued (sent={})", sent),
                 Err(e) => {
                     log::error!("[NET] DHCP REQUEST failed: {}", e);
@@ -537,7 +596,7 @@ impl DhcpClient {
                 }
                 // Requesting, Renewing, Rebinding retransmits.
                 DhcpState::Requesting | DhcpState::Renewing | DhcpState::Rebinding => {
-                    let _ = self.send_request_packet_on(current_tick).await?;
+                    let _ = self.send_request_packet_on(state_after, current_tick)?;
                 }
                 // Informing retransmit
                 DhcpState::Informing => {
@@ -832,7 +891,7 @@ impl DhcpClient {
             self.clear_offer();
             return true;
         }
-        // A manual renew requests one send, not a new retransmission epoch.
+        // A manual renew or refused request requests a single new attempt.
         // Consume it under the state lock; expiry and T2 still take priority.
         let forced = self.renew_requested.swap(false, Ordering::SeqCst);
         let next = match expected {
@@ -842,7 +901,7 @@ impl DhcpClient {
                 DhcpState::Rebinding
             }
             DhcpState::Bound if lease.needs_renewal(current_tick, tick_rate) => DhcpState::Renewing,
-            DhcpState::Renewing if forced => return true,
+            DhcpState::Renewing | DhcpState::Rebinding if forced => return true,
             DhcpState::Renewing | DhcpState::Rebinding => {
                 // RFC 2131 §4.4.5: wait half the time remaining at the last
                 // request (minimum 60 s). Only T2 and expiry change phase.
