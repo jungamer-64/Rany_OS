@@ -354,17 +354,11 @@ impl NvmeNamespaceRegistry {
     }
 
     fn cleanup_owner(&self, owner: DomainId) -> usize {
-        let handles: Vec<u64> = self
-            .entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter_map(|(handle, entry)| (entry.owner == owner).then_some(*handle))
-            .collect();
-        for &handle in &handles {
-            let _ = self.unregister(owner, handle);
-        }
-        handles.len()
+        // Namespace entries are metadata only: retiring one invokes no driver callback.
+        let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let before = entries.len();
+        entries.retain(|_, entry| entry.owner != owner);
+        before - entries.len()
     }
 }
 
@@ -1877,7 +1871,15 @@ mod tests {
             .register(owner_b, &other)
             .expect("distinct namespace");
         assert_eq!(next, handle + 1);
-        assert_eq!(registry.cleanup_owner(owner_a), 1);
+        let another = AbiNvmeNamespaceRegistration::new(AbiNvmeNamespaceInfo {
+            namespace_id: 9,
+            ..registration.info
+        });
+        registry
+            .register(owner_a, &another)
+            .expect("second namespace for the first owner");
+        assert_eq!(registry.cleanup_owner(owner_a), 2);
+        assert_eq!(registry.cleanup_owner(owner_a), 0);
         assert_eq!(registry.unregister(owner_b, next), Ok(()));
         assert!(
             registry
