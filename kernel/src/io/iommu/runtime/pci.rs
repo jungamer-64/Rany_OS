@@ -336,7 +336,7 @@ pub fn setup_iommu_for_all_pci_devices(
 
     if failed_count > 0 {
         log::error!(
-            "[IOMMU][SECURITY] Completed with errors: {} protected, {} DISABLED due to protection failure",
+            "[IOMMU][SECURITY] Completed with errors: {} protected, {} domain assignment failures (bus mastering disable requested)",
             protected_count,
             failed_count
         );
