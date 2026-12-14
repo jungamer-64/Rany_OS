@@ -72,7 +72,7 @@ pub fn lease_remaining_secs(total: u32, obtained_at: u64, now: u64, tick_rate: u
 }
 
 fn snapshot_for_interface_in(runtime: NetRuntimeHandle, if_id: NetIfId) -> DhcpRuntimeState {
-    let now = crate::time::get_uptime_ms();
+    let now = crate::task::current_tick();
     let tick_rate = 1000u64;
     let mut out = unconfigured_snapshot();
 
