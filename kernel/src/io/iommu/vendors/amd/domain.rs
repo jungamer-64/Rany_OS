@@ -66,7 +66,10 @@ pub(super) fn align_up(value: u64, align: usize) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Collect aligned exclusion ranges from IVMD entries.
-fn collect_exclusion_ranges(ranges: &[AmdIvmdRange], page_size: usize) -> Vec<(u64, u64)> {
+fn collect_exclusion_ranges(
+    ranges: &[AmdIvmdRange],
+    page_size: usize,
+) -> Result<Vec<(u64, u64)>, IommuError> {
     let mut exclusions = Vec::new();
     for range in ranges {
         if !range.exclusion {
@@ -77,9 +80,12 @@ fn collect_exclusion_ranges(ranges: &[AmdIvmdRange], page_size: usize) -> Vec<(u
         if end <= start {
             continue;
         }
+        exclusions
+            .try_reserve(1)
+            .map_err(|_| IommuError::MetadataAllocation)?;
         exclusions.push((start, end));
     }
-    exclusions
+    Ok(exclusions)
 }
 
 /// Remove exclusion ranges from segments, splitting as needed.
@@ -132,7 +138,7 @@ pub(crate) fn map_ivmd_ranges(
     ranges: &[AmdIvmdRange],
 ) -> Result<(), IommuError> {
     let page_size = PAGE_SIZE_4K;
-    let exclusions = collect_exclusion_ranges(ranges, page_size);
+    let exclusions = collect_exclusion_ranges(ranges, page_size)?;
 
     for range in ranges {
         if !range.unity_map || range.exclusion {
@@ -150,6 +156,36 @@ pub(crate) fn map_ivmd_ranges(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn ivmd_exclusions_preserve_firmware_order_and_empty_input() {
+    let first = AmdIvmdRange {
+        segment: 0,
+        devid_start: 0,
+        devid_end: u16::MAX,
+        range_start: 0x5000,
+        range_end: 0x7000,
+        unity_map: false,
+        read: true,
+        write: true,
+        exclusion: true,
+    };
+    let second = AmdIvmdRange {
+        range_start: 0x2000,
+        range_end: 0x3000,
+        ..first
+    };
+    assert_eq!(
+        collect_exclusion_ranges(&[first, second], PAGE_SIZE_4K).unwrap(),
+        [(0x5000, 0x7000), (0x2000, 0x3000)]
+    );
+    assert!(
+        collect_exclusion_ranges(&[], PAGE_SIZE_4K)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 // ---------------------------------------------------------------------------
