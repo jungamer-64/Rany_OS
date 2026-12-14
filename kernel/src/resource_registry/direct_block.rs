@@ -74,18 +74,18 @@ impl<'a> NvmeDirectRegistry<'a> {
         }
         opens.remove(&id).ok_or(NvmeOpenError::InvalidHandle)
     }
-    fn cleanup_owner(&self, owner: u64) -> usize {
+    fn cleanup_owner(&self, owner: u64) -> kernel_api::KapiResult<usize> {
         let entries = {
             let mut opens = self.opens.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: alloc::vec::Vec<u64> = opens
-                .iter()
-                .filter_map(|(id, entry)| (entry.owner == owner).then_some(*id))
-                .collect();
-            let mut removed = alloc::vec::Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Some(entry) = opens.remove(&id) {
-                    removed.push(entry);
-                }
+            // Reserve space for every matching open before removing any of them.
+            // The same guard fixes the count through the ordered extraction.
+            let count = opens.values().filter(|entry| entry.owner == owner).count();
+            let mut removed = alloc::vec::Vec::new();
+            removed
+                .try_reserve_exact(count)
+                .map_err(|_| kernel_api::KapiError::OutOfMemory)?;
+            for (_, entry) in opens.extract_if(.., |_, entry| entry.owner == owner) {
+                removed.push(entry);
             }
             removed
         };
@@ -93,7 +93,7 @@ impl<'a> NvmeDirectRegistry<'a> {
         let count = entries.len();
         // Grant destructors run after the registration lock is released.
         drop(entries);
-        count
+        Ok(count)
     }
 }
 
@@ -116,7 +116,7 @@ pub(crate) fn unregister_if_owner_or_admin(
     NVME_DIRECT_REGISTRY.unregister(id, caller, has_admin)
 }
 
-pub(crate) fn cleanup_owner(owner: u64) -> usize {
+pub(crate) fn cleanup_owner(owner: u64) -> kernel_api::KapiResult<usize> {
     NVME_DIRECT_REGISTRY.cleanup_owner(owner)
 }
 
@@ -200,14 +200,22 @@ mod tests {
         let first = grant(&manager, 101);
         let second = grant(&manager, 102);
         let registry = NvmeDirectRegistry::new();
-        registry.register(entry(&manager, 101, first));
+        let first_id = registry.register(entry(&manager, 101, first));
         let second_id = registry.register(entry(&manager, 102, second));
-        assert_eq!(registry.cleanup_owner(101), 1);
-        assert_eq!(registry.cleanup_owner(101), 0);
+        let third_id = registry.register(entry(&manager, 101, first));
+        assert_eq!(manager.in_flight_count(first), 2);
+        assert_eq!(registry.cleanup_owner(101), Ok(2));
+        assert_eq!(registry.cleanup_owner(101), Ok(0));
+        for id in [first_id, third_id] {
+            assert!(matches!(
+                registry.lookup_owned(id, 101),
+                Err(NvmeOpenError::InvalidHandle)
+            ));
+        }
         assert_eq!(manager.in_flight_count(first), 0);
         assert_eq!(manager.in_flight_count(second), 1);
         assert!(registry.lookup_owned(second_id, 102).is_ok());
-        assert_eq!(registry.cleanup_owner(102), 1);
+        assert_eq!(registry.cleanup_owner(102), Ok(1));
         assert_eq!(manager.in_flight_count(second), 0);
     }
 }

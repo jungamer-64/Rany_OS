@@ -1522,23 +1522,22 @@ pub(crate) fn cleanup_owner_domain(
         );
     }
     let channels = ipc::cleanup_owner(owner.as_u64());
-    ipc::exchange::cleanup(owner).map_err(|cause| {
-        crate::domain::DomainLifecycleError::ResourceCleanupIncomplete {
-            completed_net_ports: net_ports,
-            retained_net_ports: 0,
-            completed_block_devices: block_devices,
-            retained_block_devices: 0,
-            completed_dma_leases: dma.released_handles,
-            retained_dma_leases: 0,
-            retained_balloon_pages: 0,
-            cause,
-        }
-    })?;
+    let cleanup_error = |cause| crate::domain::DomainLifecycleError::ResourceCleanupIncomplete {
+        completed_net_ports: net_ports,
+        retained_net_ports: 0,
+        completed_block_devices: block_devices,
+        retained_block_devices: 0,
+        completed_dma_leases: dma.released_handles,
+        retained_dma_leases: 0,
+        retained_balloon_pages: 0,
+        cause,
+    };
+    ipc::exchange::cleanup(owner).map_err(cleanup_error)?;
     Ok(OwnerCleanupStats {
         files: fs::cleanup_owner(owner.as_u64()),
         channels,
         dma,
-        direct_blocks: direct_block::cleanup_owner(owner.as_u64()),
+        direct_blocks: direct_block::cleanup_owner(owner.as_u64()).map_err(cleanup_error)?,
         block_devices,
         nvme_namespaces: nvme::cleanup_owner(owner),
         net_ports,
