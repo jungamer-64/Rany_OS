@@ -223,82 +223,37 @@ fn compute_and_set_flow_hash(packet: &mut crate::net::datapath::mempool::PacketR
             ^ u32::from_be_bytes([data[28], data[29], data[30], data[31]])
             ^ u32::from_be_bytes([data[32], data[33], data[34], data[35]])
             ^ u32::from_be_bytes([data[36], data[37], data[38], data[39]]);
-        let mut next_header = data[6];
-        let mut offset = 40usize; // past IPv6 base header
-
-        // Walk extension headers to find Fragment Header or L4 header
-        // Extension headers: Hop-by-Hop(0), Routing(43), Destination(60)
-        // Fragment Header: 44
-        // LOOP_PROOF: mode=bounded; bound=6; reason=IPv6 extension header chain is limited (Hop-by-Hop, Routing, Fragment, Destination, AH, ESP);
-        for _ in 0..6 {
-            match next_header {
-                0 | 43 | 60 => {
-                    // Extension header: next_header at offset, length at offset+1 (in 8-byte units excl. first 8)
-                    if offset + 2 > data.len() {
-                        break;
-                    }
-                    next_header = data[offset];
-                    let ext_len = (data[offset + 1] as usize + 1) * 8;
-                    offset += ext_len;
+        use crate::net::l3::ipv4::IpProtocol;
+        use crate::net::l3::ipv6::{Ipv6HeaderChain, Ipv6PacketBytes};
+        // Use the same bounded header walk as ingress. Atomic fragments
+        // have a complete transport header; only true fragments need an ID.
+        let (first, second, protocol) =
+            match Ipv6HeaderChain::parse(Ipv6PacketBytes::Contiguous(data)) {
+                Ipv6HeaderChain::Fragment { header, .. } => {
+                    let hi = (header.identification >> 16) as u16;
+                    let lo = header.identification as u16;
+                    // RFC 8200 §4.5 uses the initial fragment's Next Header.
+                    // Fragment identity itself is just source, destination and ID.
+                    (hi ^ lo, lo, 44)
                 }
-                44 => {
-                    // Fragment Header (8 bytes): next_header, reserved, frag_off+M, identification
-                    if offset + 8 > data.len() {
-                        return {
-                            packet.meta_mut().flow_hash =
-                                crate::net::datapath::optimization::FlowAffinity::hash_5tuple(
-                                    src_folded,
-                                    dst_folded,
-                                    0,
-                                    0,
-                                    next_header,
-                                );
-                        };
-                    }
-                    let frag_proto = data[offset]; // next header after fragment
-                    let frag_id = u32::from_be_bytes([
-                        data[offset + 4],
-                        data[offset + 5],
-                        data[offset + 6],
-                        data[offset + 7],
-                    ]);
-                    // Use (src, dst, frag_id_hi16, frag_id_lo16, proto) for fragment affinity
-                    let frag_id_hi = (frag_id >> 16) as u16;
-                    let frag_id_lo = (frag_id & 0xFFFF) as u16;
-                    packet.meta_mut().flow_hash =
-                        crate::net::datapath::optimization::FlowAffinity::hash_5tuple(
-                            src_folded,
-                            dst_folded,
-                            frag_id_hi ^ frag_id_lo,
-                            frag_id_lo,
-                            frag_proto,
-                        );
-                    return;
+                Ipv6HeaderChain::UpperLayer {
+                    protocol,
+                    offset,
+                    len,
+                    ..
+                } if matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) && len >= 4 => {
+                    let src = u16::from_be_bytes([data[offset], data[offset + 1]]);
+                    let dst = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
+                    (src, dst, u8::from(protocol))
                 }
-                _ => break, // L4 or unknown — stop walking
-            }
-        }
-
-        // No Fragment Header found; hash by L4 ports if TCP/UDP
-        if (next_header == 6 || next_header == 17) && offset + 4 <= data.len() {
-            let src_port = u16::from_be_bytes([data[offset], data[offset + 1]]);
-            let dst_port = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
-            crate::net::datapath::optimization::FlowAffinity::hash_5tuple(
-                src_folded,
-                dst_folded,
-                src_port,
-                dst_port,
-                next_header,
-            )
-        } else {
-            crate::net::datapath::optimization::FlowAffinity::hash_5tuple(
-                src_folded,
-                dst_folded,
-                0,
-                0,
-                next_header,
-            )
-        }
+                Ipv6HeaderChain::UpperLayer { protocol, .. } => (0, 0, u8::from(protocol)),
+                Ipv6HeaderChain::ParameterProblem { .. } | Ipv6HeaderChain::Discard => {
+                    (0, 0, data[6])
+                }
+            };
+        crate::net::datapath::optimization::FlowAffinity::hash_5tuple(
+            src_folded, dst_folded, first, second, protocol,
+        )
     } else {
         0
     };
@@ -396,23 +351,56 @@ mod tests {
 
     #[test]
     fn vlan_ipv6_extensions_and_fragments_keep_flow_affinity() {
-        let mut ip = [0u8; 72];
+        // [2001:db8::10]:40000 -> [2001:db8::20]:443, a complete TCP SYN.
+        let syn = [
+            0x9c, 0x40, 0x01, 0xbb, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 2, 0x20, 0, 0x96, 0x44, 0, 0,
+        ];
+        let mut ip = [0; 76];
         ip[0] = 0x60;
-        ip[4..6].copy_from_slice(&32u16.to_be_bytes());
-        ip[23] = 1;
-        ip[39] = 2;
-        ip[40] = 6; // Hop-by-Hop header followed by TCP.
-        ip[48..52].copy_from_slice(&[0x12, 0x34, 0, 80]);
-        check_affinity(0x86dd, &ip, FlowAffinity::hash_5tuple(1, 2, 0x1234, 80, 6));
-        ip[40] = 44; // Hop-by-Hop followed by Fragment.
-        ip[48..56].copy_from_slice(&[6, 0, 0, 1, 0x12, 0x34, 0x56, 0x78]);
-        for field in [1u16, 16] {
-            ip[50..52].copy_from_slice(&field.to_be_bytes());
-            check_affinity(
-                0x86dd,
-                &ip,
-                FlowAffinity::hash_5tuple(1, 2, 0x1234 ^ 0x5678, 0x5678, 6),
-            );
+        ip[5..8].copy_from_slice(&[28, 0, 64]); // Hop-by-Hop + TCP
+        ip[8..12].copy_from_slice(&[0x20, 1, 0x0d, 0xb8]);
+        ip[24..28].copy_from_slice(&[0x20, 1, 0x0d, 0xb8]);
+        ip[23] = 0x10;
+        ip[39] = 0x20;
+        let expected =
+            |a, b, protocol| FlowAffinity::hash_5tuple(0x2001_0da8, 0x2001_0d98, a, b, protocol);
+        ip[40] = 6;
+        ip[48..68].copy_from_slice(&syn);
+        check_affinity(0x86dd, &ip[..68], expected(40000, 443, 6));
+
+        // Inserting an atomic Fragment header does not change the flow.
+        ip[5] = 36;
+        ip[40] = 44;
+        ip[48..52].copy_from_slice(&[6, 0, 0, 0]);
+        ip[56..].copy_from_slice(&syn);
+        for id in [0x1234_5678u32, 0x1234_5679] {
+            ip[52..56].copy_from_slice(&id.to_be_bytes());
+            check_affinity(0x86dd, &ip, expected(40000, 443, 6));
         }
+
+        // A header-only UDP datagram has the same port behavior, but a
+        // distinct protocol key. Ethernet padding is outside Payload Length.
+        let udp = [0x9c, 0x40, 0x01, 0xbb, 0, 8, 0x06, 0x41];
+        ip[5] = 24;
+        ip[48] = 17;
+        ip[56..64].copy_from_slice(&udp);
+        check_affinity(0x86dd, &ip[..64], expected(40000, 443, 17));
+        ip[5] = 16;
+        ip[40] = 17;
+        ip[48..56].copy_from_slice(&udp);
+        check_affinity(0x86dd, &ip[..56], expected(40000, 443, 17));
+
+        // Two 16-byte pieces of a UDP datagram. RFC 8200 §4.5 allows
+        // the second piece to carry a different Next Header value.
+        ip[5] = 32;
+        ip[40] = 44;
+        ip[48..56].copy_from_slice(&[17, 0, 0, 1, 0x12, 0x34, 0x56, 0x78]);
+        ip[56..].fill(0);
+        ip[56..64].copy_from_slice(&[0x9c, 0x40, 0x01, 0xbb, 0, 32, 0x06, 0x11]);
+        let fragment = expected(0x1234 ^ 0x5678, 0x5678, 44);
+        check_affinity(0x86dd, &ip[..72], fragment);
+        ip[48..52].copy_from_slice(&[6, 0, 0, 16]);
+        ip[56..64].fill(0);
+        check_affinity(0x86dd, &ip[..72], fragment);
     }
 }
