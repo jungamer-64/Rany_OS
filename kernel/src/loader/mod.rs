@@ -606,6 +606,22 @@ fn prepare_import_names(imports: Vec<Cow<'_, str>>) -> Result<Vec<String>, LoadE
     Ok(names)
 }
 
+fn prepare_initial_driver_handles(
+    exports: &[(Cow<'_, str>, u64)],
+) -> Result<Vec<DriverHandle>, LoadError> {
+    let mut handles = Vec::new();
+    // These symbols are alternatives for one initial registration. Prepare its
+    // record before mapping, without choosing or validating an entry point.
+    if exports.iter().any(|(name, _)| {
+        str_eq(name.as_ref(), DRIVER_EXPORTS_SYMBOL) || str_eq(name.as_ref(), DRIVER_ENTRY_SYMBOL)
+    }) {
+        handles
+            .try_reserve_exact(1)
+            .map_err(|_| LoadError::OutOfMemory)?;
+    }
+    Ok(handles)
+}
+
 fn load_cell_with_flags<'a>(
     name: &str,
     elf_data: impl Into<ArtifactBytes<'a>>,
@@ -633,6 +649,7 @@ fn load_cell_with_flags<'a>(
     // acquiring image resources or publishing anything in the registry.
     let imports = prepare_import_names(cell_info.imports)?;
     let name = copy_loader_name(name)?;
+    let registered_drivers = prepare_initial_driver_handles(&cell_info.exports)?;
     let cell_info = CellInfo {
         imports: Vec::new(),
         ..cell_info
@@ -666,7 +683,7 @@ fn load_cell_with_flags<'a>(
             is_safe: !contains_unsafe,
             signature_verified,
             required_caps,
-            registered_drivers: Vec::new(),
+            registered_drivers,
             pkey: loaded.pkey,
             stats: ModuleStats {
                 memory_usage: loaded.size,
@@ -894,6 +911,35 @@ mod tests {
 
         assert_eq!(name, "update-仮想NIC");
         assert_eq!(copy_loader_name("").expect("empty name"), "");
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn initial_driver_handles_reserve_only_for_exact_entry_names() {
+        let unrelated = [
+            (Cow::Borrowed("DRIVER_EXPORTS_EXTRA"), 1),
+            (Cow::Borrowed("_exorust_driver_entry_extra"), 2),
+        ];
+        for symbols in [&unrelated[..0], &unrelated[..]] {
+            let handles = prepare_initial_driver_handles(symbols).expect("non-driver cell");
+            assert_eq!(handles.capacity(), 0);
+        }
+
+        let exports = [
+            (Cow::Borrowed(DRIVER_ENTRY_SYMBOL), 1),
+            (Cow::Owned(String::from(DRIVER_EXPORTS_SYMBOL)), 2),
+            (Cow::Borrowed(DRIVER_ENTRY_SYMBOL), 3),
+        ];
+        for symbols in [&exports[..1], &exports[1..2], &exports[..]] {
+            let mut handles = prepare_initial_driver_handles(symbols).expect("driver cell");
+            assert!(handles.is_empty());
+            let capacity = handles.capacity();
+            assert!(capacity >= 1);
+            let storage = handles.as_ptr();
+            handles.push(DriverHandle::from_index(7));
+            assert_eq!(handles.capacity(), capacity);
+            assert_eq!(handles.as_ptr(), storage);
+        }
     }
 
     fn registry_snapshot() -> (usize, usize) {
