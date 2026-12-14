@@ -314,14 +314,15 @@ impl DhcpClient {
                 self.last_declined
                     .store(declined_ip.to_u32(), Ordering::SeqCst);
 
-                let dst = server_ip.unwrap_or(Ipv4Address::new([255, 255, 255, 255]));
+                // RFC 2131 §4.4.4: the server identifier belongs in option 54.
+                // The client cannot use the declined address to reach that server.
                 dhcpv4_generated_payload(&buf[..len]).is_ok_and(|payload| {
                     send_dhcpv4_packet_on(
                         self.runtime,
                         self.if_id,
-                        Ipv4Address::new([0, 0, 0, 0]),
+                        Ipv4Address::ANY,
                         DHCP_CLIENT_PORT,
-                        dst,
+                        Ipv4Address::BROADCAST,
                         DHCP_SERVER_PORT,
                         payload,
                         64,

@@ -476,11 +476,74 @@ pub(crate) fn verify_dhcp_probe_admission(client: &crate::net::services::dhcp::D
     }
     assert!(!timeout(started + 999));
     assert_eq!(client.state(), DhcpState::Selecting);
+    let xid = client.xid.load(Ordering::SeqCst);
     assert!(timeout(started + 1_000));
     assert!(client.offered_lease().is_none());
     assert_eq!(client.last_declined_ip(), Some(target));
+    verify_dhcp_decline_broadcast(runtime, if_id, xid);
     resources.command_queue.begin_drain();
     assert!(worker.as_mut().poll(&mut cx).is_ready());
+}
+
+fn verify_dhcp_decline_broadcast(runtime: NetRuntimeHandle, if_id: NetIfId, xid: u32) {
+    use crate::net::runtime::command::{
+        RawIpv4Transport, RawSendCommand, RuntimeCommand, TransportCommand,
+    };
+    use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
+    use crate::net::services::dhcp::DhcpHeader;
+    use crate::net::types::InterfaceScope;
+    use core::sync::atomic::Ordering;
+
+    // This fixture alone drains the isolated queues. Its inline worker is
+    // parked. RawSend follows the caller CPU, unlike the bootstrap ARP probe.
+    let cpus = runtime.context().cpu_resources_snapshot().unwrap();
+    let mut sends = cpus
+        .iter()
+        .flat_map(|cpu| core::iter::from_fn(move || cpu.command_queue.recv()))
+        .filter(|cmd| matches!(cmd, RuntimeCommand::Transport(TransportCommand::RawSend(_))));
+    let command = sends.next().expect("missing DHCPDECLINE");
+    assert!(sends.next().is_none());
+    let RuntimeCommand::Transport(TransportCommand::RawSend(RawSendCommand::Ipv4 {
+        scope,
+        dst,
+        transport:
+            RawIpv4Transport::Udp {
+                src,
+                ports,
+                payload,
+                ..
+            },
+    })) = &command
+    else {
+        panic!("expected an IPv4 UDP DHCPDECLINE");
+    };
+    assert_eq!(*scope, InterfaceScope::Pinned(if_id));
+    assert_eq!(*src, [0; 4]);
+    assert_eq!(*dst, [255; 4]);
+    assert_eq!((ports.source(), ports.destination()), (68, 67));
+    let view = PacketPayloadView::new(payload);
+    assert_eq!(view.read_array::<4>(4), Some(xid.to_be_bytes()));
+    // Cookie, DHCPDECLINE, rejected address, and the original server ID.
+    assert_eq!(
+        view.read_array::<19>(DhcpHeader::SIZE),
+        Some([
+            99, 130, 83, 99, 53, 1, 4, 50, 4, 10, 0, 0, 9, 54, 4, 10, 0, 0, 1
+        ])
+    );
+
+    // A fresh stack has no cached route or neighbor for the offering server.
+    let mut stack = NetworkStack::new_in(runtime);
+    stack.transmit_fn = complete_probe;
+    let result = RuntimeCommandHandler::new().dispatch(runtime, command, Some(&mut stack));
+    assert!(matches!(result, EventHandleResult::Success));
+    assert_eq!(
+        stack
+            .interface_stats(if_id)
+            .unwrap()
+            .tx_packets
+            .load(Ordering::Relaxed),
+        1
+    );
 }
 
 fn send_header_only_datagram(
