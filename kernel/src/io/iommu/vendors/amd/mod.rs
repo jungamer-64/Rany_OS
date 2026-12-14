@@ -356,7 +356,10 @@ impl AmdIommuDriver {
             .find(|unit| unit.segment == device.segment && unit.covers_devid(devid))
     }
 
-    fn matching_ivmd_ranges(&self, device: DeviceId) -> impl Iterator<Item = &AmdIvmdRange> {
+    fn matching_ivmd_ranges(
+        &self,
+        device: DeviceId,
+    ) -> impl Iterator<Item = &AmdIvmdRange> + Clone {
         let devid = device.requester_id();
         self.ivmd_ranges
             .iter()

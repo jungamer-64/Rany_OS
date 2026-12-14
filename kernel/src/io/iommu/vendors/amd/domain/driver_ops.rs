@@ -227,7 +227,7 @@ impl AmdIommuDriver {
             if let Some(irta) = attachment.interrupts.as_ref() {
                 entry.set_interrupt_table(irta);
             }
-            map_ivmd_ranges(&domain, &self.ivmd_ranges_for_device(device))?;
+            map_ivmd_selection(&domain, self.matching_ivmd_ranges(device))?;
             if !binding.requesters.contains(&requester) {
                 binding
                     .requesters
@@ -238,7 +238,7 @@ impl AmdIommuDriver {
                 binding.requesters.push(requester);
             }
         } else {
-            map_ivmd_ranges(&domain, &self.ivmd_ranges_for_device(device))?;
+            map_ivmd_selection(&domain, self.matching_ivmd_ranges(device))?;
             let mut requesters = Vec::new();
             requesters
                 .try_reserve_exact(2)
@@ -536,6 +536,48 @@ fn unregistered_driver_without_units() -> AmdIommuDriver {
         AmdIommuDriver::prepare_page_table_pool().unwrap(),
     )
     .unwrap()
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn ivmd_passes_borrow_the_same_requester_records_in_firmware_order() {
+    let mut driver = unregistered_driver_without_units();
+    let device = DeviceId::new(0, 0, 1, 0);
+    let unity = AmdIvmdRange {
+        segment: device.segment,
+        devid_start: device.requester_id(),
+        devid_end: device.requester_id(),
+        range_start: 0x1000,
+        range_end: 0x5000,
+        unity_map: true,
+        read: true,
+        write: true,
+        exclusion: false,
+    };
+    let exclusion = AmdIvmdRange {
+        range_start: 0x2000,
+        range_end: 0x3000,
+        unity_map: false,
+        exclusion: true,
+        ..unity
+    };
+    driver.ivmd_ranges.extend([
+        AmdIvmdRange {
+            segment: 1,
+            ..exclusion
+        },
+        unity,
+        exclusion,
+    ]);
+    let mut ranges = driver.matching_ivmd_ranges(device);
+    assert_eq!(
+        collect_exclusion_ranges(ranges.clone(), PAGE_SIZE_4K).unwrap(),
+        [(0x2000, 0x3000)]
+    );
+    for expected in &driver.ivmd_ranges[1..] {
+        assert!(core::ptr::eq(ranges.next().unwrap(), expected));
+    }
+    assert!(ranges.next().is_none());
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]

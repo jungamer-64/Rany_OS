@@ -66,8 +66,8 @@ pub(super) fn align_up(value: u64, align: usize) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Collect aligned exclusion ranges from IVMD entries.
-fn collect_exclusion_ranges(
-    ranges: &[AmdIvmdRange],
+fn collect_exclusion_ranges<'a>(
+    ranges: impl IntoIterator<Item = &'a AmdIvmdRange>,
     page_size: usize,
 ) -> Result<Vec<(u64, u64)>, IommuError> {
     let mut exclusions = Vec::new();
@@ -133,12 +133,22 @@ fn map_unity_segments(
     Ok(())
 }
 
+#[cfg(all(test, feature = "qemu-test-export"))]
 pub(crate) fn map_ivmd_ranges(
     domain: &DomainState,
     ranges: &[AmdIvmdRange],
 ) -> Result<(), IommuError> {
+    map_ivmd_selection(domain, ranges.iter())
+}
+
+fn map_ivmd_selection<'a>(
+    domain: &DomainState,
+    ranges: impl Iterator<Item = &'a AmdIvmdRange> + Clone,
+) -> Result<(), IommuError> {
     let page_size = PAGE_SIZE_4K;
-    let exclusions = collect_exclusion_ranges(ranges, page_size)?;
+    // Both passes borrow the same immutable firmware records. Only the
+    // iterator cursor and its requester filter are copied.
+    let exclusions = collect_exclusion_ranges(ranges.clone(), page_size)?;
 
     for range in ranges {
         if !range.unity_map || range.exclusion {
