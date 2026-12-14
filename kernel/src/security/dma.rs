@@ -10,7 +10,6 @@
 
 use crate::sync::RwLock;
 use alloc::collections::BTreeMap;
-use core::mem;
 
 const PAGE_SIZE: u64 = 4096;
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
@@ -22,6 +21,7 @@ struct ProtectionSpan {
 }
 
 /// A sorted set of non-overlapping, page-aligned spans.
+/// After each successful update, touching spans have different positive counts.
 ///
 /// `registrations` preserves independently owned protection claims: releasing
 /// one allocation cannot expose a page that is still protected by another
@@ -69,7 +69,8 @@ impl ProtectionRegistry {
             cursor = next_start;
         }
 
-        self.coalesce();
+        self.coalesce_at(start);
+        self.coalesce_at(end);
     }
 
     fn unregister(&mut self, start: u64, end: u64) {
@@ -91,7 +92,8 @@ impl ProtectionRegistry {
             }
         }
 
-        self.coalesce();
+        self.coalesce_at(start);
+        self.coalesce_at(end);
     }
 
     fn contains(&self, phys: u64) -> bool {
@@ -129,17 +131,22 @@ impl ProtectionRegistry {
         );
     }
 
-    fn coalesce(&mut self) {
-        let old_spans = mem::take(&mut self.spans);
-        for (start, span) in old_spans {
-            if let Some(previous) = self.spans.last_entry()
-                && previous.get().end == start
-                && previous.get().registrations == span.registrations
-            {
-                previous.into_mut().end = span.end;
-            } else {
-                self.spans.insert(start, span);
-            }
+    /// Inside the update, adjacent counts change by the same amount. Filled
+    /// gaps have count one next to incremented counts of at least two, and
+    /// removing a span leaves a gap. Only the two boundaries can now join.
+    fn coalesce_at(&mut self, point: u64) {
+        let Some(right) = self.spans.get(&point).copied() else {
+            return;
+        };
+        let Some((_, left)) = self.spans.range_mut(..point).next_back() else {
+            return;
+        };
+        if left.end == point
+            && right.registrations != 0
+            && left.registrations == right.registrations
+        {
+            left.end = right.end;
+            self.spans.remove(&point);
         }
     }
 }
@@ -241,6 +248,40 @@ mod tests {
         assert!(!registry.contains(0x1000));
         assert!(registry.contains(0x2000));
         assert!(!registry.contains(0x3000));
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn registration_joins_both_neighbors_only_across_the_filled_gap() {
+        let mut registry = registry();
+        registry.register(0x1000, 0x2000);
+        registry.register(0x3000, 0x4000);
+        registry.register(0x2000, 0x3000);
+        registry.register(0x5000, 0x6000);
+
+        assert_eq!(registry.spans.len(), 2);
+        assert_eq!(registry.spans[&0x1000].end, 0x4000);
+        assert_eq!(registry.spans[&0x1000].registrations, 1);
+        assert!(!registry.overlaps(0x4000, 0x5000));
+        assert_eq!(registry.spans[&0x5000].end, 0x6000);
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn releasing_inner_claim_rejoins_equal_neighbors() {
+        let mut registry = registry();
+        registry.register(0x1000, 0x4000);
+        registry.register(0x2000, 0x3000);
+
+        assert_eq!(registry.spans.len(), 3);
+        assert_eq!(registry.spans[&0x1000].registrations, 1);
+        assert_eq!(registry.spans[&0x2000].registrations, 2);
+        assert_eq!(registry.spans[&0x3000].registrations, 1);
+
+        registry.unregister(0x2000, 0x3000);
+        assert_eq!(registry.spans.len(), 1);
+        assert_eq!(registry.spans[&0x1000].end, 0x4000);
+        assert_eq!(registry.spans[&0x1000].registrations, 1);
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
