@@ -289,6 +289,16 @@ impl PciDeviceInfo {
 // PCI Bus Scanner
 // ============================================================================
 
+// Only these slots belong to BARs; bridge headers repurpose the following registers.
+const fn bar_slot_count(header_type: u8) -> usize {
+    match header_type & 0x7F {
+        0x00 => 6, // Endpoint
+        0x01 => 2, // PCI-to-PCI bridge
+        0x02 => 1, // CardBus bridge
+        _ => 0,
+    }
+}
+
 /// PCIバススキャナ
 ///
 /// ConfigSpaceAccessorトレイトを使用してPCIバスをスキャンし、
@@ -335,7 +345,7 @@ impl<'a> PciBusScanner<'a> {
         let interrupt_pin = self.accessor.read8(bdf, config_regs::INTERRUPT_PIN);
 
         // BARs読み取り
-        let bars = self.read_bars(bdf);
+        let bars = self.read_bars(bdf, header_type);
 
         // ケーパビリティ読み取り
         let (capabilities, msi_cap_offset, msix_cap_offset, pcie_cap_offset) =
@@ -368,12 +378,13 @@ impl<'a> PciBusScanner<'a> {
     }
 
     /// BARを読み取り
-    fn read_bars(&self, bdf: BdfAddress) -> [Option<Bar>; 6] {
+    fn read_bars(&self, bdf: BdfAddress, header_type: u8) -> [Option<Bar>; 6] {
         let mut bars: [Option<Bar>; 6] = [None; 6];
+        let slot_count = bar_slot_count(header_type);
         let mut i = 0;
 
-        // LOOP_PROOF: mode=bounded; reason=The cursor advances across the six BAR slots and a 64-bit BAR consumes two slots.;
-        while i < 6 {
+        // LOOP_PROOF: mode=bounded; reason=The cursor advances across at most six header-defined BAR slots and a 64-bit BAR consumes two slots.;
+        while i < slot_count {
             let bar_offset = config_regs::BAR0 + (i as u16 * 4);
             let bar_value = self.accessor.read32(bdf, bar_offset);
 
@@ -415,7 +426,7 @@ impl<'a> PciBusScanner<'a> {
                             prefetchable,
                         });
                     }
-                    0b10 if i + 1 < 6 => {
+                    0b10 if i + 1 < slot_count => {
                         // 64-bit Memory
                         let next_bar_offset = config_regs::BAR0 + ((i + 1) as u16 * 4);
                         let high = self.accessor.read32(bdf, next_bar_offset) as u64;
@@ -657,5 +668,14 @@ impl ClassCode {
             (0x0C, 0x09) => "CANbus Controller",
             _ => "Unknown Subclass",
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bar_slot_count_follows_the_header_layout_not_the_multifunction_bit() {
+    for (header_type, slots) in [(0x00, 6), (0x01, 2), (0x02, 1), (0x7F, 0)] {
+        assert_eq!(bar_slot_count(header_type), slots);
+        assert_eq!(bar_slot_count(header_type | 0x80), slots);
     }
 }
