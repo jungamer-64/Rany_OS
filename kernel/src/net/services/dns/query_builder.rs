@@ -5,6 +5,10 @@
 use super::*;
 
 impl DnsClient {
+    pub(crate) fn query_name(&self, text: &str) -> Result<DnsNameOwned, DnsNameError> {
+        DnsNameOwned::parse_ascii_in(self.runtime, text)
+    }
+
     pub(super) fn next_query_id(&self) -> Result<u16, &'static str> {
         let random_bytes = crate::net::security::tls::crypto::generate_random()
             .map_err(|_| "Secure DNS query ID entropy unavailable")?;
@@ -65,8 +69,9 @@ impl DnsClient {
             .and_then(|len| len.checked_add(4))
             .and_then(|len| len.checked_add(11))
             .ok_or("DNS query too large")?;
-        let mut writer = GeneratedPacketWriter::new(packet_len, DEFAULT_PACKET_HEADROOM)
-            .ok_or("Failed to allocate DNS query")?;
+        let mut writer =
+            GeneratedPacketWriter::new_in(self.runtime, packet_len, DEFAULT_PACKET_HEADROOM)
+                .ok_or("Failed to allocate DNS query")?;
         writer
             .write_u16_be(id)
             .ok_or("Failed to write DNS header")?;
@@ -113,7 +118,7 @@ impl DnsClient {
         id: u16,
     ) -> Result<kernel_api::resource::net::PacketPayload, &'static str> {
         let message = self.build_query_payload_for_name_with_id(name, qtype, id)?;
-        let mut prefix = GeneratedPacketWriter::new(2, DEFAULT_PACKET_HEADROOM)
+        let mut prefix = GeneratedPacketWriter::new_in(self.runtime, 2, DEFAULT_PACKET_HEADROOM)
             .ok_or("Buffer too small for TCP length prefix")?;
         prefix
             .write_u16_be(message.total_len() as u16)

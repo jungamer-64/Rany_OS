@@ -168,7 +168,7 @@ impl DnsClient {
         select: impl Fn(&DnsRecordData) -> Option<A>,
     ) -> Option<A> {
         let current_tick = crate::task::current_tick();
-        let name = DnsNameOwned::parse_ascii(name_text).ok()?;
+        let name = self.query_name(name_text).ok()?;
         let key = DnsNormalizedName::from_name(&name)?;
         let cached = lookup_cached(cache, policy, &key, current_tick);
         if !matches!(cached, CacheLookup::Miss)
@@ -190,7 +190,7 @@ impl DnsClient {
             }
         }
 
-        let query = DnsNameOwned::parse_ascii(name_text).ok()?;
+        let query = self.query_name(name_text).ok()?;
         let response = self
             .query_servers_with_failover(policy, name, qtype)
             .await
@@ -256,7 +256,7 @@ impl DnsClient {
     }
 
     pub async fn resolve_txt(&self, name: &str) -> Option<Vec<String>> {
-        let name = DnsNameOwned::parse_ascii(name).ok()?;
+        let name = self.query_name(name).ok()?;
         let response = self
             .query_internal_name(name, DnsQueryType::TXT)
             .await
@@ -274,7 +274,7 @@ impl DnsClient {
     }
 
     pub async fn resolve_srv(&self, name: &str) -> Option<Vec<DnsSrvRecord>> {
-        let name = DnsNameOwned::parse_ascii(name).ok()?;
+        let name = self.query_name(name).ok()?;
         let response = self
             .query_internal_name(name, DnsQueryType::SRV)
             .await
@@ -302,7 +302,7 @@ impl DnsClient {
     }
 
     pub async fn resolve_mx(&self, name: &str) -> Option<Vec<DnsMxRecord>> {
-        let name = DnsNameOwned::parse_ascii(name).ok()?;
+        let name = self.query_name(name).ok()?;
         let response = self
             .query_internal_name(name, DnsQueryType::MX)
             .await
@@ -331,7 +331,7 @@ impl DnsClient {
             octets[1],
             octets[0]
         );
-        let name = DnsNameOwned::parse_ascii(&query).ok()?;
+        let name = self.query_name(&query).ok()?;
         let response = self
             .query_internal_name(name, DnsQueryType::PTR)
             .await
@@ -354,7 +354,7 @@ impl DnsClient {
             let _ = write!(query, "{:x}.{:x}.", byte & 0x0f, byte >> 4);
         }
         query.push_str("ip6.arpa");
-        let name = DnsNameOwned::parse_ascii(&query).ok()?;
+        let name = self.query_name(&query).ok()?;
         let response = self
             .query_internal_name(name, DnsQueryType::PTR)
             .await

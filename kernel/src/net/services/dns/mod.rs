@@ -222,22 +222,9 @@ pub struct DnsNameOwned {
 }
 
 impl DnsNameOwned {
-    pub fn parse_ascii(name: &str) -> Result<Self, DnsNameError> {
-        Self::parse_ascii_with(name, GeneratedPacketWriter::new)
-    }
-
     pub(crate) fn parse_ascii_in(
         runtime: NetRuntimeHandle,
         name: &str,
-    ) -> Result<Self, DnsNameError> {
-        Self::parse_ascii_with(name, |len, headroom| {
-            GeneratedPacketWriter::new_in(runtime, len, headroom)
-        })
-    }
-
-    fn parse_ascii_with(
-        name: &str,
-        writer: impl FnOnce(usize, usize) -> Option<GeneratedPacketWriter>,
     ) -> Result<Self, DnsNameError> {
         let trimmed = name.strip_suffix('.').unwrap_or(name);
         if trimmed.is_empty() {
@@ -262,7 +249,8 @@ impl DnsNameOwned {
         }
 
         let mut writer =
-            writer(payload_len, DEFAULT_PACKET_HEADROOM).ok_or(DnsNameError::AllocationFailed)?;
+            GeneratedPacketWriter::new_in(runtime, payload_len, DEFAULT_PACKET_HEADROOM)
+                .ok_or(DnsNameError::AllocationFailed)?;
         let mut label_bounds = Vec::new();
         let mut payload_offset = 0usize;
         for label in trimmed.split('.') {

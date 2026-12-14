@@ -251,6 +251,50 @@ fn verify_mdns_packet_ownership(runtime: NetRuntimeHandle, service: &mut mdns::M
     );
 }
 
+fn verify_dns_query_ownership(runtime: NetRuntimeHandle) {
+    use crate::net::datapath::mempool::header_pool_alloc_count_in;
+    use crate::net::services::dns::{DnsClient, DnsQueryType};
+    use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
+
+    // Reuse the isolated mDNS pool. No resolver tasks, ports or I/O are needed.
+    let client = DnsClient::new(runtime, 1_000);
+    let count = || header_pool_alloc_count_in(runtime).expect("DNS header pool");
+    let before = count();
+    let name = client.query_name("host.test").expect("outbound DNS name");
+    assert_eq!(count(), before + 1);
+    let [labels] = name.payload().segments() else {
+        panic!("expected one DNS label buffer")
+    };
+    assert_eq!(labels.data(), b"hosttest");
+    assert_eq!(labels.headroom(), DEFAULT_PACKET_HEADROOM);
+
+    // ID 0x1234, recursion desired, one A/IN question and an EDNS0 OPT.
+    const QUESTION: &[u8; 38] = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\x01\
+        \x04host\x04test\0\0\x01\0\x01\
+        \0\0\x29\x10\0\0\0\0\0\0\0";
+    let udp = client
+        .build_query_payload_for_name_with_id(&name, DnsQueryType::A, 0x1234)
+        .expect("DNS datagram");
+    assert_eq!(count(), before + 2);
+    let [question] = udp.segments() else {
+        panic!("expected one UDP DNS question")
+    };
+    assert_eq!(question.data(), QUESTION);
+    assert_eq!(question.headroom(), DEFAULT_PACKET_HEADROOM);
+
+    let tcp = client
+        .build_tcp_query_payload_for_name_with_id(&name, DnsQueryType::A, 0x1234)
+        .expect("DNS TCP query");
+    assert_eq!(count(), before + 4);
+    let [prefix, question] = tcp.segments() else {
+        panic!("expected a TCP length prefix and DNS question")
+    };
+    assert_eq!(prefix.data(), &[0, 38]);
+    assert_eq!(question.data(), QUESTION);
+    assert_eq!(prefix.headroom(), DEFAULT_PACKET_HEADROOM);
+    assert_eq!(question.headroom(), DEFAULT_PACKET_HEADROOM);
+}
+
 pub async fn mdns_configuration_commands_preserve_service_ownership_smoke() -> bool {
     let first = CommandRuntime::new();
     let second = CommandRuntime::new();
@@ -284,6 +328,7 @@ pub async fn mdns_configuration_commands_preserve_service_ownership_smoke() -> b
         Some(assigned)
     );
     verify_mdns_packet_ownership(first.runtime, &mut service);
+    verify_dns_query_ownership(first.runtime);
     let mut other = mdns::take_service_for_task_in(second.runtime).expect("second mDNS owner");
     assert_eq!(
         mdns_answered_address(&mut other, "query-b.local"),
