@@ -540,6 +540,7 @@ impl<'a> Ipv6PacketMut<'a> {
     }
 
     /// Finalize packet (set payload length based on actual data written)
+    #[cfg(any(test, feature = "qemu-test-export"))]
     pub fn finalize(&mut self, payload_len: usize) {
         // SECURITY: payload length を physical buffer size と u16 limit (65535) へ clamp する。
         let max_payload = self.data.len().saturating_sub(IPV6_HEADER_SIZE).min(65535);

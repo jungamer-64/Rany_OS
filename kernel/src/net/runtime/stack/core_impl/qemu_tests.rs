@@ -642,6 +642,25 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
     static DATAGRAMS: AtomicUsize = AtomicUsize::new(0);
     static SOLICITATIONS: AtomicUsize = AtomicUsize::new(0);
 
+    fn capture_icmpv6<const N: usize, const KIND: u8>(
+        runtime: NetRuntimeHandle,
+        if_id: NetIfId,
+        frame: TxFrame,
+        _: NetTxMeta,
+    ) -> Result<(), TxAdmissionError> {
+        let (src, dst) = if KIND == u8::from(Icmpv6Type::NeighborAdvertisement) {
+            (
+                manager::assigned_ipv6_link_local_in(runtime, if_id).unwrap(),
+                ROUTER,
+            )
+        } else {
+            (SOURCE, DESTINATION)
+        };
+        let message = super::send_v6::assert_icmpv6_body::<N>(frame, src, dst);
+        assert_eq!(message[0], KIND);
+        Ok(())
+    }
+
     fn capture(
         _: NetRuntimeHandle,
         _: NetIfId,
@@ -785,6 +804,56 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
         manager::assigned_ipv6_link_local_in(runtime, if_id),
         Some(link_local)
     );
+
+    // The gateway is reachable and DAD is complete. Observe all three
+    // ordinary ICMPv6 builders at the same TX boundary, without a real port.
+    let sent = |stack: &NetworkStack| {
+        stack
+            .interface_stats(if_id)
+            .unwrap()
+            .tx_packets
+            .load(Ordering::Relaxed)
+    };
+    let before = sent(&stack);
+    let payload = |bytes: &[u8]| {
+        let mut writer = GeneratedPacketWriter::new_in(runtime, bytes.len(), 0).unwrap();
+        writer.write_generated_bytes(bytes).unwrap();
+        writer.finish().unwrap()
+    };
+    stack.transmit_fn = capture_icmpv6::<32, 136>;
+    let na = NdpProcessor::build_na(
+        &link_local,
+        &ROUTER,
+        &link_local,
+        config.mac.as_bytes(),
+        true,
+    )
+    .expect("neighbor advertisement");
+    stack.send_ipv6_icmpv6_on(if_id, &link_local, &ROUTER, na);
+    stack.transmit_fn = capture_icmpv6::<13, 129>;
+    stack.send_icmpv6_echo_reply_with_src_on(
+        if_id,
+        SOURCE,
+        DESTINATION,
+        0x1234,
+        7,
+        payload(b"hello"),
+    );
+    stack.transmit_fn = capture_icmpv6::<56, 1>;
+    let mut quote = [0; 48];
+    let mut ip = Ipv6PacketMut::new(&mut quote).unwrap();
+    ip.init_header();
+    ip.set_source(&DESTINATION);
+    ip.set_destination(&SOURCE);
+    ip.set_next_header(IpProtocol::Udp);
+    // UDP 5002 -> 5003, length 8, checksum includes the IPv6 pseudo-header.
+    ip.payload_mut()
+        .copy_from_slice(b"\x13\x8a\x13\x8b\x00\x08\x7d\x4b");
+    ip.finalize(8);
+    assert!(stack.send_icmpv6_error_payload(if_id, DESTINATION, 4, payload(&quote)));
+    assert_eq!(sent(&stack), before + 3);
+    stack.transmit_fn = capture;
+
     manager::set_interface_link_state_in(runtime, if_id, manager::LinkState::Down).unwrap();
     manager::set_interface_link_state_in(runtime, if_id, manager::LinkState::Up).unwrap();
     assert_eq!(manager::assigned_ipv6_link_local_in(runtime, if_id), None);

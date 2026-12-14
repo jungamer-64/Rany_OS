@@ -54,6 +54,22 @@ impl Ipv6FrameHeader {
         EthernetHeader::SIZE + IPV6_HEADER_SIZE + if fragmented { 8 } else { 0 }
     }
 
+    /// The ICMPv6 body already includes its checksum. Its entire length goes
+    /// on the wire, independently of the space left in the header packet.
+    fn icmpv6_frame(
+        &self,
+        mut packet: PacketRef,
+        payload: PacketPayload,
+    ) -> Result<TxFrame, NetworkError> {
+        self.write(
+            packet.data_mut(),
+            IpProtocol::Icmpv6,
+            payload.total_len(),
+            None,
+        )?;
+        Ok(TxFrame::with_header(packet, TxBody::Owned(payload)))
+    }
+
     /// Write the Ethernet, IPv6 and optional fragment headers of a frame that
     /// carries `payload_len` bytes of `next_header` into `buffer`, which must be
     /// exactly as long as those headers.
@@ -369,40 +385,29 @@ impl NetworkStack {
                 return;
             }
         };
-        let payload_len = icmpv6_payload.total_len();
+        let header = Ipv6FrameHeader {
+            src_mac: config.mac,
+            dst_mac,
+            src: resolved_src,
+            dst: *dst,
+            hop_limit: 255,
+        };
+        let Ok(frame) = self.build_icmpv6_frame(&header, icmpv6_payload) else {
+            self.record_dropped_on(if_id);
+            return;
+        };
+        let _ = self.transmit_frame_on(if_id, frame);
+    }
 
-        let mut packet =
-            match self.alloc_ethernet_frame_packet(EthernetHeader::SIZE + IPV6_HEADER_SIZE) {
-                Some(packet) => packet,
-                None => return,
-            };
-        if let Some(mut frame) = EthernetFrameMut::new(packet.data_mut()) {
-            frame
-                .set_destination(dst_mac)
-                .set_source(config.mac)
-                .set_ether_type(EtherType::Ipv6);
-
-            let eth_payload = frame.payload_mut();
-            if let Some(mut ip_packet) = Ipv6PacketMut::new(eth_payload) {
-                ip_packet.init_header();
-                ip_packet.set_source(&resolved_src);
-                ip_packet.set_destination(dst);
-                ip_packet.set_next_header(IpProtocol::Icmpv6);
-                ip_packet.set_hop_limit(255);
-                ip_packet.finalize(payload_len);
-
-                frame.set_payload_len(IPV6_HEADER_SIZE);
-                let frame_len = frame.as_bytes().len();
-                drop(frame);
-                if set_packet_visible_len(&mut packet, frame_len).is_ok() {
-                    let Ok(payload) = icmpv6_payload.try_prepend(packet) else {
-                        self.record_dropped_on(if_id);
-                        return;
-                    };
-                    let _ = self.transmit_frame_on(if_id, TxFrame::whole(payload));
-                }
-            }
-        }
+    fn build_icmpv6_frame(
+        &self,
+        header: &Ipv6FrameHeader,
+        payload: PacketPayload,
+    ) -> Result<TxFrame, NetworkError> {
+        let packet = self
+            .alloc_header_packet(Ipv6FrameHeader::len(false))
+            .ok_or(NetworkError::BufferTooSmall)?;
+        header.icmpv6_frame(packet, payload)
     }
 
     fn allow_icmpv6_egress(
@@ -453,9 +458,7 @@ impl NetworkStack {
             dst,
             hop_limit: 255,
         };
-        let packet =
-            self.build_ipv6_header_packet(&header, IpProtocol::Icmpv6, payload.total_len(), None)?;
-        let mut frame = TxFrame::with_header(packet, TxBody::Owned(payload));
+        let mut frame = self.build_icmpv6_frame(&header, payload)?;
         if let Some(completion) = completion {
             frame = frame.observe_completion(completion);
         }
@@ -814,4 +817,64 @@ impl NetworkStack {
             let _ = self.transmit_frame_on(if_id, TxFrame::whole(payload));
         }
     }
+}
+
+#[cfg(any(
+    feature = "qemu-test-export",
+    all(test, any(feature = "std", target_os = "linux"))
+))]
+pub(super) fn assert_icmpv6_body<const N: usize>(
+    frame: TxFrame,
+    src: Ipv6Address,
+    dst: Ipv6Address,
+) -> [u8; N] {
+    use crate::net::l3::ipv4::data_checksum;
+    use crate::net::l3::ipv6::ipv6_pseudo_header_checksum;
+
+    assert_eq!(frame.total_len(), 54 + N);
+    let (packet, body) = frame.into_parts();
+    let packet = packet.expect("separate Ethernet and IPv6 header");
+    let bytes = packet.data();
+    assert_eq!(bytes.len(), 54, "no padding before the body");
+    assert_eq!(&bytes[12..14], &[0x86, 0xdd]);
+    assert_eq!(bytes[14] >> 4, 6);
+    let declared = u16::from_be_bytes([bytes[18], bytes[19]]);
+    assert_eq!(usize::from(declared), body.total_len());
+    assert_eq!((bytes[20], bytes[21]), (58, 255));
+    assert_eq!(&bytes[22..38], src.as_bytes());
+    assert_eq!(&bytes[38..54], dst.as_bytes());
+    let message = PacketPayloadView::new(body.payload())
+        .read_array::<N>(0)
+        .unwrap();
+    let pseudo = ipv6_pseudo_header_checksum(&src, &dst, IpProtocol::Icmpv6, u32::from(declared));
+    assert_eq!(data_checksum(&message, pseudo), 0);
+    message
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn icmpv6_split_frame_declares_the_entire_body_without_header_padding() {
+    use crate::net::l4::test_support::{packet_fixture, packet_fixture_with_data};
+
+    let header = Ipv6FrameHeader {
+        src_mac: MacAddress::new([2, 0, 0, 0, 0, 1]),
+        dst_mac: MacAddress::new([2, 0, 0, 0, 0, 2]),
+        src: Ipv6Address::parse_text("fe80::1").unwrap(),
+        dst: Ipv6Address::parse_text("fe80::2").unwrap(),
+        hop_limit: 255,
+    };
+    // Echo Reply, id 0x1234, seq 7. Its odd-length data straddles two segments.
+    let bytes = b"\x81\x00\x2b\xa6\x12\x34\x00\x07hello";
+    let payload = PacketPayload::try_pair(
+        packet_fixture_with_data(&bytes[..9]),
+        packet_fixture_with_data(&bytes[9..]),
+    )
+    .unwrap();
+    let mut packet = packet_fixture(128);
+    packet.try_resize(Ipv6FrameHeader::len(false)).unwrap();
+    let frame = header.icmpv6_frame(packet, payload).unwrap();
+    assert_eq!(
+        assert_icmpv6_body::<13>(frame, header.src, header.dst),
+        *bytes
+    );
 }
