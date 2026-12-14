@@ -97,6 +97,10 @@ impl ExchangeHeap {
             }
             result
         };
+        if !bound {
+            // No refill blocks were allocated to publish or return.
+            return Some(result);
+        }
         if let Some(cpu) = crate::cpu::CurrentCpu::acquire() {
             cpu.with_exchange_cache(|cache| {
                 if cache.matches(backing) {
