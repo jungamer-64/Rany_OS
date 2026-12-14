@@ -177,6 +177,9 @@ pub struct DhcpAckResult {
     pub lease: DhcpLease,
     pub dns_servers: Vec<Ipv4Address>,
     pub domain_name: Option<crate::net::services::dns::DnsNormalizedName>,
+    // Initial acquisitions are published on this precise link before Bound.
+    // A returned result with an epoch must never be installed a second time.
+    pub(super) request_link_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

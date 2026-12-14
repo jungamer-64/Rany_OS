@@ -510,6 +510,7 @@ pub fn test_release_clears_lease_and_sets_last_released() {
             lease,
             dns_servers: alloc::vec::Vec::new(),
             domain_name: None,
+            request_link_epoch: None,
         });
     };
     let configured_address = || {
@@ -561,10 +562,20 @@ pub fn test_release_clears_lease_and_sets_last_released() {
 pub async fn test_parse_t1_t2_and_timeout_transitions() {
     assert_drive_init_sends_discover_and_enters_selecting().await;
     assert_force_renew_or_restart_paths();
-    let client = DhcpClient::new(
-        crate::net::runtime::default_runtime(),
-        crate::net::runtime::manager::NetIfId(1),
-        crate::net::l2::ethernet::MacAddress::ZERO,
+    use crate::net::runtime::{manager, stack::NetworkConfig};
+    let runtime = crate::net::runtime::create_runtime().expect("isolated DHCP acquisition");
+    crate::net::datapath::mempool::init_net_mempool_in(runtime).expect("DHCP payload pool");
+    manager::init_network_manager_in(runtime);
+    let id =
+        manager::register_interface_in(runtime, "dhcp-timers", manager::PrimaryPreference::Never)
+            .expect("DHCP timer interface");
+    let config = NetworkConfig::default();
+    manager::set_interface_config_in(runtime, id, config).unwrap();
+    manager::set_interface_link_state_in(runtime, id, manager::LinkState::Up).unwrap();
+    let client = DhcpClient::new(runtime, id, config.mac);
+    client.offered_link_epoch.store(
+        manager::operational_link_epoch_in(runtime, id).unwrap(),
+        Ordering::SeqCst,
     );
     *client.state.lock().unwrap() = DhcpState::Requesting;
     *client.offered_lease.lock().unwrap() = Some(DhcpLease {
@@ -806,6 +817,7 @@ fn lease_deadline_withdraws_published_address_before_retries() {
         lease,
         dns_servers: Vec::new(),
         domain_name: None,
+        request_link_epoch: None,
     };
     let address = || {
         manager::get_interface_in(runtime, id)

@@ -63,29 +63,50 @@ pub(super) struct LeaseRequest {
     phase: DhcpState,
     xid: u32,
     lease: DhcpLease,
+    offer_epoch: Option<u64>,
 }
 
 impl LeaseRequest {
     pub(super) fn capture(client: &DhcpClient, phase: DhcpState) -> Option<Self> {
         let active = client.lease.lock().ok()?;
         let state = client.state.lock().ok()?;
-        if *state != phase || !matches!(phase, DhcpState::Renewing | DhcpState::Rebinding) {
+        if *state != phase {
             return None;
         }
+        let (lease, offer_epoch) = match phase {
+            DhcpState::Requesting => (
+                client.offered_lease()?,
+                Some(client.offered_link_epoch.load(Ordering::SeqCst)),
+            ),
+            DhcpState::Renewing | DhcpState::Rebinding => ((*active)?, None),
+            _ => return None,
+        };
         Some(Self {
             phase,
             xid: client.xid.load(Ordering::SeqCst),
-            lease: (*active)?,
+            lease,
+            offer_epoch,
         })
     }
 
     fn matches(&self, client: &DhcpClient, active: Option<DhcpLease>, phase: DhcpState) -> bool {
-        phase == self.phase
-            && active == Some(self.lease)
-            && client.xid.load(Ordering::SeqCst) == self.xid
+        if phase != self.phase || client.xid.load(Ordering::SeqCst) != self.xid {
+            return false;
+        }
+        match self.offer_epoch {
+            Some(epoch) => {
+                client.offered_link_epoch.load(Ordering::SeqCst) == epoch
+                    && client.offered_lease() == Some(self.lease)
+            }
+            None => active == Some(self.lease),
+        }
     }
 
     pub(super) fn finish(self, client: &DhcpClient, now: u64, admitted: bool) {
+        if self.phase == DhcpState::Requesting {
+            // Initial acquisition uses the discovery retry clock, not T1/T2.
+            return;
+        }
         let Ok(active) = client.lease.lock() else {
             return;
         };
@@ -141,6 +162,15 @@ impl DhcpClient {
         Ok(DhcpResponseResult::Offer(lease))
     }
 
+    fn ack_config(ack: &super::DhcpAckResult) -> crate::net::l3::ipv4::Ipv4Config {
+        crate::net::l3::ipv4::Ipv4Config {
+            address: ack.lease.ip_address,
+            subnet_mask: ack.lease.subnet_mask,
+            gateway: ack.lease.gateway.unwrap_or(Ipv4Address::ANY),
+            dns: ack.dns_servers.first().copied(),
+        }
+    }
+
     fn apply_ack(
         &self,
         expected_state: DhcpState,
@@ -153,6 +183,28 @@ impl DhcpClient {
         if *state != expected_state || self.xid.load(Ordering::SeqCst) != xid {
             return Err("DHCP transaction changed before ACK");
         }
+        if expected_state == DhcpState::Requesting {
+            let epoch = ack.request_link_epoch.ok_or("Missing DHCP request link")?;
+            if self.offered_link_epoch.load(Ordering::SeqCst) != epoch {
+                return Err("DHCP offer changed before ACK");
+            }
+            self.validate_ack_requesting(ack.lease.server_ip, ack.lease.ip_address)?;
+            // Commit first. A flap during ACK parsing must not leave a Bound
+            // client with no address, nor install an old offer on a new link.
+            if crate::net::runtime::manager::apply_dhcp_ipv4_on_link_in(
+                self.runtime,
+                self.if_id,
+                Self::ack_config(&ack),
+                &ack.dns_servers,
+                ack.domain_name.as_slice(),
+                Some(epoch),
+            )
+            .is_err()
+            {
+                let _ = self.check_offer_link(&mut state, epoch);
+                return Err("Cannot install DHCP lease on the offered link");
+            }
+        }
         *active = Some(ack.lease);
         *state = DhcpState::Bound;
         self.renew_requested.store(false, Ordering::SeqCst);
@@ -163,29 +215,21 @@ impl DhcpClient {
     }
 
     pub(in crate::net::services::dhcp) fn publish_ack(&self, ack: super::DhcpAckResult) {
+        if ack.request_link_epoch.is_some() {
+            return; // The initial ACK was already committed on its own link.
+        }
         let Ok(active) = self.lease.lock() else {
             return;
         };
         if *active != Some(ack.lease) {
             return;
         }
-        let super::DhcpAckResult {
-            lease,
-            dns_servers,
-            domain_name,
-        } = ack;
-        let config = crate::net::l3::ipv4::Ipv4Config {
-            address: lease.ip_address,
-            subnet_mask: lease.subnet_mask,
-            gateway: lease.gateway.unwrap_or(Ipv4Address::ANY),
-            dns: dns_servers.first().copied(),
-        };
         if let Err(error) = crate::net::runtime::manager::apply_dhcp_ipv4_in(
             self.runtime,
             self.if_id,
-            config,
-            &dns_servers,
-            domain_name,
+            Self::ack_config(&ack),
+            &ack.dns_servers,
+            ack.domain_name,
         ) {
             log::warn!(
                 "[NET] DHCPv4: if{} config publication failed: {error:?}",
@@ -220,10 +264,15 @@ impl DhcpClient {
         payload: kernel_api::resource::net::PacketPayload,
         current_tick: u64,
     ) -> Result<DhcpResponseResult, &'static str> {
+        let (current_state, request_link_epoch) = {
+            let state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
+            let epoch = (*state == DhcpState::Requesting)
+                .then(|| self.offered_link_epoch.load(Ordering::SeqCst));
+            (*state, epoch)
+        };
         let header = self.validate_header_payload(&payload)?;
         let opts = Self::parse_options_payload(payload);
         let msg_type = opts.message_type.ok_or("No message type in response")?;
-        let current_state = self.lock_dhcp_state()?;
 
         match msg_type {
             DhcpMessageType::Offer => {
@@ -242,6 +291,7 @@ impl DhcpClient {
                     lease,
                     dns_servers: opts.dns_servers,
                     domain_name: opts.domain_name,
+                    request_link_epoch,
                 };
                 self.apply_ack(current_state, header.xid(), ack, current_tick)
             }
@@ -472,35 +522,28 @@ impl DhcpClient {
         phase: DhcpState,
         current_tick: u64,
     ) -> Result<bool, &'static str> {
-        let request = match phase {
-            DhcpState::Requesting => None,
-            DhcpState::Renewing | DhcpState::Rebinding => {
-                let Some(request) = LeaseRequest::capture(self, phase) else {
-                    return Ok(false);
-                };
-                Some(request)
-            }
-            _ => return Ok(false),
+        let Some(request) = LeaseRequest::capture(self, phase) else {
+            return Ok(false);
         };
-        let result = self.queue_request(request.as_ref(), current_tick);
-        if let Some(request) = request {
-            request.finish(self, current_tick, matches!(result, Ok(true)));
-        }
+        let result = self.queue_request(&request, current_tick);
+        request.finish(self, current_tick, matches!(result, Ok(true)));
         result
     }
 
     fn request_addresses(
         &self,
-        request: Option<&LeaseRequest>,
+        request: &LeaseRequest,
     ) -> Result<Option<(Ipv4Address, Ipv4Address)>, &'static str> {
-        let Some(request) = request else {
-            return Ok((self.lock_dhcp_state()? == DhcpState::Requesting)
-                .then_some((Ipv4Address::ANY, Ipv4Address::BROADCAST)));
-        };
         let active = self.lease.lock().map_err(|_| "DHCP lease lock poisoned")?;
-        let state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
+        let mut state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
         if !request.matches(self, *active, *state) {
             return Ok(None);
+        }
+        if let Some(epoch) = request.offer_epoch {
+            return Ok(self
+                .check_offer_link(&mut state, epoch)
+                .is_ok()
+                .then_some((Ipv4Address::ANY, Ipv4Address::BROADCAST)));
         }
         // RFC 2131 §4.4.5: rebinding changes the destination, not the
         // client's still-assigned source address or ciaddr.
@@ -514,7 +557,7 @@ impl DhcpClient {
 
     fn queue_request(
         &self,
-        request: Option<&LeaseRequest>,
+        request: &LeaseRequest,
         current_tick: u64,
     ) -> Result<bool, &'static str> {
         let mut buf = [0u8; DHCP_MAX_MESSAGE_SIZE];
@@ -789,13 +832,13 @@ impl DhcpClient {
 
     // Called only after proving ownership under the state lock. A down link
     // must not start a discovery; recheck it on the next drive.
-    fn check_probe_link(
+    fn check_offer_link(
         &self,
         state: &mut DhcpState,
-        probe: OfferProbe,
+        offer_epoch: u64,
     ) -> Result<(), ArpProbeDecision> {
         let epoch = self.active_link_epoch().ok_or(ArpProbeDecision::Defer)?;
-        if epoch != probe.link_epoch {
+        if epoch != offer_epoch {
             self.clear_offer();
             self.retry_count.store(0, Ordering::SeqCst);
             *state = DhcpState::Init;
@@ -825,7 +868,7 @@ impl DhcpClient {
         if self.offer_probe(&state) != Some(probe) {
             return ArpProbeDecision::Defer;
         }
-        if let Err(decision) = self.check_probe_link(&mut state, probe) {
+        if let Err(decision) = self.check_offer_link(&mut state, probe.link_epoch) {
             return decision;
         }
         match result {
@@ -871,7 +914,7 @@ impl DhcpClient {
                     DhcpState::Init,
                 );
             };
-            if let Err(decision) = self.check_probe_link(&mut state, probe) {
+            if let Err(decision) = self.check_offer_link(&mut state, probe.link_epoch) {
                 return decision == ArpProbeDecision::Restart;
             }
             probe
@@ -989,11 +1032,19 @@ impl DhcpClient {
     /// タイムアウトをチェック
     pub async fn check_timeout(&self, current_tick: u64, tick_rate: u64) -> bool {
         let (state, xid, state_time) = match self.state.lock() {
-            Ok(g) => (
-                *g,
-                self.xid.load(Ordering::SeqCst),
-                self.state_time.load(Ordering::SeqCst),
-            ),
+            Ok(mut g) => {
+                if *g == DhcpState::Requesting
+                    && let Err(decision) = self
+                        .check_offer_link(&mut g, self.offered_link_epoch.load(Ordering::SeqCst))
+                {
+                    return decision == ArpProbeDecision::Restart;
+                }
+                (
+                    *g,
+                    self.xid.load(Ordering::SeqCst),
+                    self.state_time.load(Ordering::SeqCst),
+                )
+            }
             Err(_) => {
                 log::error!("[NET] DHCP State lock poisoned (check_timeout)");
                 return false;
@@ -1259,9 +1310,146 @@ mod tests {
         assert_eq!(query(&first, Some(&mut stack)), Some(false));
     }
 
+    fn acquisition_reply(
+        xid: u32,
+        kind: DhcpMessageType,
+        server: u8,
+        address: u8,
+    ) -> PacketPayload {
+        use crate::net::l4::test_support::packet_fixture_with_data;
+        let mut bytes = [0; DhcpHeader::SIZE + 20];
+        bytes[..3].copy_from_slice(&[DhcpOperation::Reply as u8, 1, 6]);
+        bytes[4..8].copy_from_slice(&xid.to_be_bytes());
+        bytes[16..20].copy_from_slice(&[10, 0, 0, address]);
+        let options = &mut bytes[DhcpHeader::SIZE..];
+        options[..4].copy_from_slice(&DHCP_MAGIC_COOKIE);
+        options[4..].copy_from_slice(&[
+            DhcpOption::MessageType as u8,
+            1,
+            kind as u8,
+            DhcpOption::ServerIdentifier as u8,
+            4,
+            10,
+            0,
+            0,
+            server,
+            DhcpOption::LeaseTime as u8,
+            4,
+            0,
+            0,
+            14,
+            16,
+            DhcpOption::End as u8,
+        ]);
+        PacketPayload::try_single(packet_fixture_with_data(&bytes)).unwrap()
+    }
+
+    fn start_request(client: &DhcpClient) -> LeaseRequest {
+        client.xid.store(11, Ordering::SeqCst);
+        *client.state.lock().unwrap() = DhcpState::Selecting;
+        let reply = acquisition_reply(11, DhcpMessageType::Offer, 1, 8);
+        client.process_response_payload(reply, 1_000).unwrap();
+        client.finish_arp_probe(current_probe(client), ProbeResult::Admission(Some(1_000)));
+        assert_eq!(
+            client.finish_arp_probe(current_probe(client), ProbeResult::Observation(Some(false))),
+            ArpProbeDecision::Request
+        );
+        let request = LeaseRequest::capture(client, DhcpState::Requesting).unwrap();
+        let mut bytes = [0; DHCP_MAX_MESSAGE_SIZE];
+        client.build_request(&mut bytes, 2_000).unwrap();
+        assert_eq!(&bytes[4..8], &request.xid.to_be_bytes());
+        request
+    }
+
+    #[test]
+    fn requesting_rechecks_the_link_before_send_and_retry() {
+        use crate::net::runtime::manager;
+        use core::task::{Context, Poll, Waker};
+        let runtime = runtime_fixture();
+        let client = managed_client(runtime, "send");
+        let timeout = || {
+            let mut tick = core::pin::pin!(client.check_timeout(2_001, 1_000));
+            tick.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        };
+        let prior = start_request(&client);
+        manager::set_interface_down_in(runtime, client.if_id).unwrap();
+        assert_eq!(client.request_addresses(&prior).unwrap(), None);
+        assert_eq!(timeout(), Poll::Ready(false));
+        manager::set_interface_up_in(runtime, client.if_id).unwrap();
+        assert_eq!(timeout(), Poll::Ready(true));
+        assert_eq!(client.state(), DhcpState::Init);
+        assert!(client.offered_lease().is_none());
+
+        // The same XID, offer and IP do not transfer send authority.
+        let fresh = start_request(&client);
+        assert_eq!(client.request_addresses(&prior).unwrap(), None);
+        assert_eq!(
+            client.request_addresses(&fresh).unwrap(),
+            Some((Ipv4Address::ANY, Ipv4Address::BROADCAST))
+        );
+        manager::set_interface_down_in(runtime, client.if_id).unwrap();
+        manager::set_interface_up_in(runtime, client.if_id).unwrap();
+        assert_eq!(client.request_addresses(&fresh).unwrap(), None);
+        assert_eq!(client.state(), DhcpState::Init);
+    }
+
+    #[test]
+    fn acquisition_ack_only_binds_and_publishes_on_the_probed_link() {
+        use crate::net::runtime::{manager, stack::NetworkConfig};
+        let runtime = runtime_fixture();
+        let client = managed_client(runtime, "ack");
+        let configured = || {
+            manager::get_interface_in(runtime, client.if_id)
+                .unwrap()
+                .unwrap()
+                .config
+                .unwrap()
+                .ipv4
+                .address
+        };
+        let reply = || acquisition_reply(11, DhcpMessageType::Ack, 1, 8);
+        let old = start_request(&client);
+        manager::set_interface_down_in(runtime, client.if_id).unwrap();
+        manager::set_interface_up_in(runtime, client.if_id).unwrap();
+        assert!(client.process_response_payload(reply(), 2_001).is_err());
+        assert_eq!(client.state(), DhcpState::Init);
+        assert!(client.lease().is_none());
+        assert_eq!(configured(), Ipv4Address::ANY);
+
+        let fresh = start_request(&client);
+        let stale = super::super::DhcpAckResult {
+            lease: old.lease,
+            dns_servers: alloc::vec::Vec::new(),
+            domain_name: None,
+            request_link_epoch: old.offer_epoch,
+        };
+        assert!(
+            client
+                .apply_ack(DhcpState::Requesting, old.xid, stale, 2_001)
+                .is_err()
+        );
+        assert_eq!(client.state(), DhcpState::Requesting);
+        assert_eq!(client.offered_lease(), Some(fresh.lease));
+        assert_eq!(configured(), Ipv4Address::ANY);
+        let mut config = NetworkConfig::default();
+        config.ipv4.dns = Some(Ipv4Address::new([192, 0, 2, 53]));
+        manager::set_interface_config_in(runtime, client.if_id, config).unwrap();
+        let DhcpResponseResult::Ack(ack) = client.process_response_payload(reply(), 2_002).unwrap()
+        else {
+            panic!("expected initial ACK")
+        };
+        assert_eq!(client.state(), DhcpState::Bound);
+        assert_eq!(client.lease(), Some(ack.lease));
+        assert_eq!(configured(), fresh.lease.ip_address);
+
+        // A deferred dispatcher must not reinstall over a later admin config.
+        manager::set_interface_config_in(runtime, client.if_id, config).unwrap();
+        client.publish_ack(ack);
+        assert_eq!(configured(), Ipv4Address::ANY);
+    }
+
     #[test]
     fn exhausted_requests_release_the_offer_for_a_new_discovery() {
-        use crate::net::l4::test_support::packet_fixture_with_data;
         use core::task::{Context, Poll, Waker};
 
         let client = managed_client(runtime_fixture(), "retry");
@@ -1273,27 +1461,8 @@ mod tests {
             client.build_discover(&mut bytes, now).unwrap();
             assert_eq!(&bytes[4..8], &xid.to_be_bytes());
         };
-        let response = |xid: u32, server, address| {
-            let mut bytes = [0; DhcpHeader::SIZE + 14];
-            bytes[..3].copy_from_slice(&[DhcpOperation::Reply as u8, 1, 6]);
-            bytes[4..8].copy_from_slice(&xid.to_be_bytes());
-            bytes[16..20].copy_from_slice(&[10, 0, 0, address]);
-            let options = &mut bytes[DhcpHeader::SIZE..];
-            options[..4].copy_from_slice(&DHCP_MAGIC_COOKIE);
-            options[4..].copy_from_slice(&[
-                DhcpOption::MessageType as u8,
-                1,
-                DhcpMessageType::Offer as u8,
-                DhcpOption::ServerIdentifier as u8,
-                4,
-                10,
-                0,
-                0,
-                server,
-                DhcpOption::End as u8,
-            ]);
-            PacketPayload::try_single(packet_fixture_with_data(&bytes)).unwrap()
-        };
+        let response =
+            |xid, server, address| acquisition_reply(xid, DhcpMessageType::Offer, server, address);
         let timeout = |now| {
             let mut future = core::pin::pin!(client.check_timeout(now, 1));
             future
@@ -1377,7 +1546,7 @@ mod tests {
 
     #[test]
     fn request_source_matches_ciaddr_across_acquisition_and_rebinding() {
-        let client = DhcpClient::new(runtime_fixture(), NetIfId(1), MacAddress::ZERO);
+        let client = managed_client(runtime_fixture(), "request-source");
         let lease = DhcpLease {
             ip_address: Ipv4Address::new([192, 168, 10, 10]),
             subnet_mask: Ipv4Address::new([255, 255, 255, 0]),
@@ -1388,7 +1557,8 @@ mod tests {
             t2: 3150,
             obtained_at: 0,
         };
-        *client.offered_lease.lock().unwrap() = Some(lease);
+        *client.state.lock().unwrap() = DhcpState::Selecting;
+        client.apply_offer(0, lease).unwrap();
         for (phase, source, destination) in [
             (
                 DhcpState::Requesting,
@@ -1404,12 +1574,12 @@ mod tests {
         ] {
             *client.state.lock().unwrap() = phase;
             *client.lease.lock().unwrap() = (phase != DhcpState::Requesting).then_some(lease);
-            let attempt = LeaseRequest::capture(&client, phase);
+            let attempt = LeaseRequest::capture(&client, phase).unwrap();
             let mut bytes = [0; DHCP_MAX_MESSAGE_SIZE];
             client.build_request(&mut bytes, 0).unwrap();
             assert_eq!(&bytes[12..16], source.as_bytes());
             assert_eq!(
-                client.request_addresses(attempt.as_ref()).unwrap(),
+                client.request_addresses(&attempt).unwrap(),
                 Some((source, destination))
             );
         }

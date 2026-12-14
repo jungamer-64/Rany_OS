@@ -999,11 +999,25 @@ pub(crate) fn apply_dhcp_ipv4_in(
     dns_servers: &[Ipv4Address],
     domain: Option<crate::net::services::dns::DnsNormalizedName>,
 ) -> Result<(), NetworkError> {
-    let dns = LeaseDns::new(dns_servers, domain.as_slice());
+    apply_dhcp_ipv4_on_link_in(runtime, if_id, ipv4, dns_servers, domain.as_slice(), None)
+}
+
+/// A new lease must be installed on the exact link that was probed. Compare
+/// under the same topology lock that updates the address, routes and DNS.
+pub(crate) fn apply_dhcp_ipv4_on_link_in(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+    ipv4: Ipv4Config,
+    dns_servers: &[Ipv4Address],
+    domains: &[DnsNormalizedName],
+    required_epoch: Option<u64>,
+) -> Result<(), NetworkError> {
+    let dns = LeaseDns::new(dns_servers, domains);
     mutate_topology_in(runtime, |manager| {
         let iface = manager
             .get_interface(if_id)
             .filter(|interface| interface.is_operational())
+            .filter(|iface| required_epoch.is_none_or(|epoch| epoch == iface.link_epoch))
             .ok_or(NetworkError::NetworkUnreachable)?;
         let mut config = iface.config.ok_or(NetworkError::InvalidAddress)?;
         let previous = iface
