@@ -179,7 +179,7 @@ impl RuntimeCommandHandler {
                 ip,
                 mac,
             }) => with_stack(stack, |stack| {
-                let now = crate::time::get_uptime_ms();
+                let now = stack.current_time();
                 let ipv4 = crate::net::l3::ipv4::Ipv4Address::new(ip);
                 let mac_addr = MacAddress::new(mac);
                 stack.arp_cache_insert_on(if_id, ipv4, mac_addr, now);
@@ -193,7 +193,7 @@ impl RuntimeCommandHandler {
                     mac,
                 },
             ) => with_stack(stack, |stack| {
-                let now = crate::time::get_uptime_ms();
+                let now = stack.current_time();
                 let ipv4 = crate::net::l3::ipv4::Ipv4Address::new(ip);
                 let mac_addr = crate::net::l2::ethernet::MacAddress::new(mac);
                 stack.apply_arp_resolution_on(if_id, link_epoch, ipv4, mac_addr, now);
@@ -234,4 +234,69 @@ impl RuntimeCommandHandler {
             _ => EventHandleResult::ProtocolError(EndpointError::InvalidStateTransition),
         }
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn arp_control_updates_expire_on_the_receiving_stacks_clock() {
+    use crate::net::l3::ipv4::Ipv4Address;
+    use crate::net::runtime::command::ControlCommand;
+    use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+    use crate::net::runtime::stack::{NetworkConfig, NetworkStack};
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let if_id =
+        manager::register_interface_in(runtime, "arp-clock", PrimaryPreference::Auto).unwrap();
+    let mut config = NetworkConfig::default();
+    config.ipv4.address = Ipv4Address::new([192, 0, 2, 1]);
+    manager::set_interface_config_in(runtime, if_id, config).unwrap();
+    manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+    let link_epoch = manager::operational_link_epoch_in(runtime, if_id).unwrap();
+    let mut stack = NetworkStack::new_in(runtime);
+    let handler = RuntimeCommandHandler::new();
+    let manual = Ipv4Address::new([192, 0, 2, 2]);
+    let learned = Ipv4Address::new([192, 0, 2, 3]);
+    let mac = [2, 0, 0, 0, 0, 2];
+    let inserted = 1_500_000;
+    for (now, command) in [
+        (
+            inserted,
+            ControlCommand::ArpInsert {
+                if_id,
+                ip: manual.octets(),
+                mac,
+            },
+        ),
+        (
+            inserted + 1,
+            ControlCommand::NeighborResolvedV4 {
+                if_id,
+                link_epoch,
+                ip: learned.octets(),
+                mac,
+            },
+        ),
+    ] {
+        stack.update_time(now);
+        assert!(matches!(
+            handler.dispatch(runtime, RuntimeCommand::Control(command), Some(&mut stack)),
+            EventHandleResult::Success
+        ));
+    }
+
+    // The cache retains an entry at exactly 20 minutes, not one ms later.
+    let deadline = inserted + 20 * 60 * 1000;
+    stack.update_time(deadline);
+    for ip in [manual, learned] {
+        assert_eq!(
+            stack.arp_resolve_on(if_id, ip, stack.current_time()),
+            Ok(Some(MacAddress::new(mac)))
+        );
+    }
+    stack.update_time(deadline + 1);
+    assert_eq!(stack.has_resolved_arp_on(if_id, manual), Some(false));
+    assert_eq!(stack.has_resolved_arp_on(if_id, learned), Some(true));
+    stack.update_time(deadline + 2);
+    assert_eq!(stack.has_resolved_arp_on(if_id, learned), Some(false));
 }
