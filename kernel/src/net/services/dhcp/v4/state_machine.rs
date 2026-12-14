@@ -458,6 +458,29 @@ impl DhcpClient {
         result
     }
 
+    fn request_addresses(
+        &self,
+        request: Option<&LeaseRequest>,
+    ) -> Result<Option<(Ipv4Address, Ipv4Address)>, &'static str> {
+        let Some(request) = request else {
+            return Ok((self.lock_dhcp_state()? == DhcpState::Requesting)
+                .then_some((Ipv4Address::ANY, Ipv4Address::BROADCAST)));
+        };
+        let active = self.lease.lock().map_err(|_| "DHCP lease lock poisoned")?;
+        let state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
+        if !request.matches(self, *active, *state) {
+            return Ok(None);
+        }
+        // RFC 2131 §4.4.5: rebinding changes the destination, not the
+        // client's still-assigned source address or ciaddr.
+        let dst = if request.phase == DhcpState::Renewing {
+            request.lease.server_ip
+        } else {
+            Ipv4Address::BROADCAST
+        };
+        Ok(Some((request.lease.ip_address, dst)))
+    }
+
     fn queue_request(
         &self,
         request: Option<&LeaseRequest>,
@@ -466,22 +489,8 @@ impl DhcpClient {
         let mut buf = [0u8; DHCP_MAX_MESSAGE_SIZE];
         let len = self.build_request(&mut buf, current_tick)?;
         let payload = dhcpv4_generated_payload(&buf[..len])?;
-        let (src, dst) = if let Some(request) = request {
-            let active = self.lease.lock().map_err(|_| "DHCP lease lock poisoned")?;
-            let state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
-            if !request.matches(self, *active, *state) {
-                return Ok(false);
-            }
-            if request.phase == DhcpState::Renewing {
-                (request.lease.ip_address, request.lease.server_ip)
-            } else {
-                (Ipv4Address::ANY, Ipv4Address::BROADCAST)
-            }
-        } else {
-            if self.lock_dhcp_state()? != DhcpState::Requesting {
-                return Ok(false);
-            }
-            (Ipv4Address::ANY, Ipv4Address::BROADCAST)
+        let Some((src, dst)) = self.request_addresses(request)? else {
+            return Ok(false);
         };
         Ok(send_dhcpv4_packet_on(
             self.runtime,
@@ -958,6 +967,53 @@ impl DhcpClient {
                 self.handle_lease_timeout(state, current_tick, tick_rate, elapsed_secs)
             }
             _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::l2::ethernet::MacAddress;
+    use crate::net::runtime::context::tests::runtime_fixture;
+
+    #[test]
+    fn request_source_matches_ciaddr_across_acquisition_and_rebinding() {
+        let client = DhcpClient::new(runtime_fixture(), NetIfId(1), MacAddress::ZERO);
+        let lease = DhcpLease {
+            ip_address: Ipv4Address::new([192, 168, 10, 10]),
+            subnet_mask: Ipv4Address::new([255, 255, 255, 0]),
+            gateway: None,
+            server_ip: Ipv4Address::new([192, 168, 10, 1]),
+            lease_time: 3600,
+            t1: 1800,
+            t2: 3150,
+            obtained_at: 0,
+        };
+        *client.offered_lease.lock().unwrap() = Some(lease);
+        for (phase, source, destination) in [
+            (
+                DhcpState::Requesting,
+                Ipv4Address::ANY,
+                Ipv4Address::BROADCAST,
+            ),
+            (DhcpState::Renewing, lease.ip_address, lease.server_ip),
+            (
+                DhcpState::Rebinding,
+                lease.ip_address,
+                Ipv4Address::BROADCAST,
+            ),
+        ] {
+            *client.state.lock().unwrap() = phase;
+            *client.lease.lock().unwrap() = (phase != DhcpState::Requesting).then_some(lease);
+            let attempt = LeaseRequest::capture(&client, phase);
+            let mut bytes = [0; DHCP_MAX_MESSAGE_SIZE];
+            client.build_request(&mut bytes, 0).unwrap();
+            assert_eq!(&bytes[12..16], source.as_bytes());
+            assert_eq!(
+                client.request_addresses(attempt.as_ref()).unwrap(),
+                Some((source, destination))
+            );
         }
     }
 }
