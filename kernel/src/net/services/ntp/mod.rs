@@ -98,6 +98,20 @@ impl NtpHeader {
         (self.li_vn_mode >> 6) & 0x03
     }
 
+    /// The caller has already matched the peer and the echoed origin.
+    fn synchronized_server_seconds(&self, requested_version: u8) -> Option<u64> {
+        // RFC 5905 §7.3: zero is invalid (including KoD), 16 is
+        // unsynchronized, and the higher strata are reserved.
+        if self.mode() != 4
+            || self.version() != requested_version
+            || self.leap_indicator() == 3
+            || !(1..=15).contains(&self.stratum)
+        {
+            return None;
+        }
+        self.transmit_timestamp.to_unix_seconds()
+    }
+
     pub fn encode(&self) -> [u8; 48] {
         let mut bytes = [0u8; Self::SIZE];
         bytes[0] = self.li_vn_mode;
@@ -227,19 +241,8 @@ pub async fn sync_time_in(
                 return Err(EndpointError::Internal);
             }
 
-            // RFC 4330 Section 5: accept only a synchronized (LI != 3) server-mode
-            // reply of the requested version; stratum 0 is a Kiss-o'-Death message.
-            if resp.mode() != 4
-                || resp.version() != req.version()
-                || resp.leap_indicator() == 3
-                || resp.stratum == 0
-            {
-                return Err(EndpointError::Internal);
-            }
-
             let unix_time = resp
-                .transmit_timestamp
-                .to_unix_seconds()
+                .synchronized_server_seconds(req.version())
                 .ok_or(EndpointError::Internal)?;
 
             log::info!("[NTP] Synced time: {} (UNIX)", unix_time);

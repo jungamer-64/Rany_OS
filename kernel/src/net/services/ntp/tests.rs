@@ -59,6 +59,31 @@ pub fn test_ntp_timestamp_rejects_unsupported_era_without_anchor() {
     assert_eq!(era_one_low_word.to_unix_seconds(), None);
 }
 
+#[cfg(test)]
+#[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+#[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+fn test_ntp_time_selection_requires_a_synchronized_server_stratum() {
+    let select = |flags, stratum| {
+        let mut bytes = [0u8; NtpHeader::SIZE];
+        bytes[0] = flags;
+        bytes[1] = stratum;
+        // Fixed era-0 time: one second after the Unix epoch.
+        bytes[40..44].copy_from_slice(&2_208_988_801u32.to_be_bytes());
+        NtpHeader::decode(&bytes)
+            .expect("server header")
+            .synchronized_server_seconds(4)
+    };
+    for stratum in [1, 2, 15] {
+        assert_eq!(select(0x24, stratum), Some(1));
+    }
+    for stratum in [0, 16, 17, 255] {
+        assert_eq!(select(0x24, stratum), None);
+    }
+    assert_eq!(select(0xe4, 1), None); // unsynchronized leap indicator
+    assert_eq!(select(0x1c, 1), None); // wrong version
+    assert_eq!(select(0x23, 1), None); // client mode
+}
+
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 pub fn test_ntp_header_layout() {
