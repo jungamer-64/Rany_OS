@@ -312,6 +312,12 @@ impl BlockDeviceAdapter {
         }
     }
 
+    /// The callback gate prevents slot reuse across retirement and polling.
+    /// Each fixed slot can yield at most one route, even if its lease is retained.
+    fn completion_output_bound(&self) -> usize {
+        usize::from(self.registration.queue.capacity).min(COMPLETION_BATCH)
+    }
+
     /// A proved completion or a failed pre-publication abort needs no additional
     /// device entry. Retry the retained software transition on later polls.
     fn progress_retirement(&self, output: &mut Vec<DeviceCompletion>) {
@@ -628,7 +634,10 @@ impl PollHandler for BlockDeviceAdapter {
     fn poll_completions(&self) -> Vec<DeviceCompletion> {
         let mut output = Vec::new();
         // Acquire output storage before consuming any driver notification.
-        if output.try_reserve_exact(COMPLETION_BATCH).is_err() {
+        if output
+            .try_reserve_exact(self.completion_output_bound())
+            .is_err()
+        {
             return output;
         }
         let Ok(_gate) = self.enter(ResourceInvocation::Finalize) else {
@@ -754,6 +763,15 @@ mod tests {
             },
         )
         .expect("fixture defines a valid bounded queue with kernel-owned callbacks")
+    }
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn completion_output_is_bounded_by_both_slots_and_batch_size() {
+        assert_eq!(adapter(1).completion_output_bound(), 1);
+        assert_eq!(adapter(31).completion_output_bound(), 31);
+        assert_eq!(adapter(32).completion_output_bound(), 32);
+        assert_eq!(adapter(33).completion_output_bound(), 32);
     }
 
     #[cfg(any(feature = "std", target_os = "linux"))]
