@@ -1301,11 +1301,56 @@ impl TcbTable {
         }
     }
 
+    const TIME_WAIT_TIMEOUT_MS: u64 = 240_000;
+
+    // RFC 9293 §3.10.7.4. Timestamp admission has already succeeded for
+    // this snapshot. The FIN must occupy exactly the last consumed sequence
+    // number, even if its retransmission includes already-delivered data.
+    pub(super) fn refresh_time_wait_on_duplicate_fin(
+        &self,
+        snapshot: &TcpControlBlockSnapshot,
+        flags: u8,
+        seq: u32,
+        payload_len: u32,
+        ack: u32,
+        now_ms: u64,
+    ) -> bool {
+        let required = tcp_flags::ACK | tcp_flags::FIN;
+        if snapshot.state != TcpConnectionState::TimeWait
+            || flags & (required | tcp_flags::SYN | tcp_flags::RST) != required
+            || seq.wrapping_add(payload_len).wrapping_add(1) != snapshot.rcv_nxt
+            || ack != snapshot.snd_nxt
+        {
+            return false;
+        }
+
+        let mut refreshed = false;
+        self.mutate_entry(snapshot.if_id, snapshot.local, snapshot.remote, |entry| {
+            let TcpTcbState::TimeWait(data, since) = &mut entry.state else {
+                return;
+            };
+            // Recheck identity and the admitted sequence/timestamp state
+            // under the same lock as expiry. Never revive an expired TCB.
+            if entry.socket_id == snapshot.socket_id
+                && data.seq.rcv_nxt == snapshot.rcv_nxt
+                && data.seq.snd_nxt == ack
+                && data.seq.snd_una == ack
+                && data.ts_enabled == snapshot.ts_enabled
+                && data.ts_ecr == snapshot.ts_ecr
+                && now_ms >= *since
+                && now_ms - *since <= Self::TIME_WAIT_TIMEOUT_MS
+            {
+                *since = now_ms;
+                refreshed = true;
+            }
+        });
+        refreshed
+    }
+
     fn scavenge_time_wait(&self, current_tick: u64) -> Vec<TcpControlBlock> {
-        const TIME_WAIT_TIMEOUT_MS: u64 = 240_000;
         const MAX_SCAVENGE_TIME_WAIT: usize = 256;
         self.remove_expired(MAX_SCAVENGE_TIME_WAIT, |entry| {
-            matches!(&entry.state, TcpTcbState::TimeWait(_, since) if current_tick.saturating_sub(*since) > TIME_WAIT_TIMEOUT_MS)
+            matches!(&entry.state, TcpTcbState::TimeWait(_, since) if current_tick.saturating_sub(*since) > Self::TIME_WAIT_TIMEOUT_MS)
         })
     }
 
@@ -2261,8 +2306,35 @@ pub mod tests {
             TcpConnectionState::TimeWait
         );
 
-        assert!(table.scavenge_time_wait(10 + 240_000).is_empty());
-        let removed = table.scavenge_time_wait(10 + 240_001);
+        let tw = snapshot(&table, local, remote);
+        let flags = tcp_flags::FIN | tcp_flags::ACK;
+        let refresh = |view, bits, seq, len, ack, now| {
+            table.refresh_time_wait_on_duplicate_fin(view, bits, seq, len, ack, now)
+        };
+        assert!(refresh(&tw, flags, 4001, 0, 9002, 20));
+        assert!(refresh(&tw, flags | tcp_flags::PSH, 3997, 4, 9002, 30));
+        assert_eq!(snapshot(&table, local, remote).rcv_nxt, 4002);
+
+        let stale = TcpControlBlockSnapshot {
+            socket_id: SocketId::from_raw(7),
+            ..tw
+        };
+        assert!(!refresh(&stale, flags, 4001, 0, 9002, 40));
+        assert!(!refresh(&tw, flags, 4000, 0, 9002, 40));
+        assert!(!refresh(&tw, flags, 4002, 0, 9002, 40));
+        assert!(!refresh(&tw, flags, 4001, 0, 9001, 40));
+        assert!(!refresh(&tw, flags, 4001, 0, 9003, 40));
+        for bits in [
+            tcp_flags::FIN,
+            tcp_flags::ACK,
+            flags | tcp_flags::SYN,
+            flags | tcp_flags::RST,
+        ] {
+            assert!(!refresh(&tw, bits, 4001, 0, 9002, 40));
+        }
+        assert!(table.scavenge_time_wait(30 + 240_000).is_empty());
+        assert!(!refresh(&tw, flags, 4001, 0, 9002, 30 + 240_001));
+        let removed = table.scavenge_time_wait(30 + 240_001);
         assert_eq!(removed.len(), 1);
         assert_eq!(
             TcpControlBlockSnapshot::from(&removed[0]).socket_id,

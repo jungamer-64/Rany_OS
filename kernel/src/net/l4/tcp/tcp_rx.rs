@@ -1260,6 +1260,23 @@ fn process_admitted_segment(
         seg_len += 1;
     }
 
+    // A retransmitted FIN is just outside the receive window. Restart
+    // 2MSL independently of the best-effort ACK's budget or TX admission.
+    if tcb.state == TcpConnectionState::TimeWait
+        && flags & tcp_flags::FIN != 0
+        && tcp_table_in(runtime).refresh_time_wait_on_duplicate_fin(
+            &tcb,
+            flags,
+            seq_num,
+            payload_len as u32,
+            ack_num,
+            crate::time::get_uptime_ms(),
+        )
+    {
+        send_challenge_ack(runtime, &tcb);
+        return;
+    }
+
     let crossing_syn_ack = tcb.syn_received_origin == Some(SynReceivedOrigin::Simultaneous)
         && (flags & (tcp_flags::SYN | tcp_flags::ACK | tcp_flags::RST))
             == (tcp_flags::SYN | tcp_flags::ACK)
