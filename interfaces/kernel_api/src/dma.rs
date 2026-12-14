@@ -331,9 +331,13 @@ pub enum DmaLeaseError {
 /// request retirement but must retain backing until the visit returns or unwinds.
 /// Mutable visits must be exclusive. Successful transitions must be linearizable. After a
 /// successful `prepare`, `prepared_queue` must return exactly the queue passed
-/// to that transition until it is aborted or armed. Failed `close` and
-/// `retry_close` must retain the mapping and allocation in an
-/// unmap-failed quarantine, and `abandon` must never free memory that a device
+/// to that transition until it is aborted or armed. If `close` or `retry_close`
+/// accepts retirement of a live generation but cannot finish it, the registry
+/// must retain the remaining mapping and backing in quarantine or, for a
+/// detached owner, in pending retirement. It must preserve confirmed retirement
+/// progress in either case. A stale generation, foreign owner, or invalid state
+/// can cause rejection before any unmap.
+/// `abandon` must never free memory that a device
 /// might still access.
 /// Only CPU-owned allocations may enter final unmap. Retry must resume the
 /// same mapping's retirement progress, including translation invalidation,
@@ -425,7 +429,8 @@ pub unsafe trait DmaLeaseAuthority: Send + Sync {
     /// Explicitly unmap and release a CPU-owned allocation.
     ///
     /// # Errors
-    /// Returns the unmap failure after retaining the mapping and allocation in quarantine.
+    /// Returns a validation error if the request is rejected. On unmap failure,
+    /// the registry retains the remaining mapping and backing for retirement.
     fn close(&self) -> Result<(), DmaLeaseError>;
 
     /// Prepare descriptor/ring RAM for device sharing without CPU references.
@@ -466,7 +471,8 @@ pub unsafe trait DmaLeaseAuthority: Send + Sync {
     /// Resume final unmap for this allocation's failed close.
     ///
     /// # Errors
-    /// Returns an error while retaining the allocation and retirement progress.
+    /// Returns a validation error if the retry is rejected. An accepted retry
+    /// that fails must preserve the remaining resources and confirmed progress.
     fn retry_close(&self) -> Result<(), DmaLeaseError>;
 
     /// Conservatively retain a capability that was dropped without finalization.
@@ -694,12 +700,12 @@ impl CpuDmaLease {
 
     /// Explicitly unmap and release this allocation.
     ///
-    /// On failure the allocation is retained in quarantine and returned to the
-    /// caller; it cannot be accessed or freed until reconciliation succeeds.
+    /// If retirement starts but cannot finish, the registry retains the
+    /// remaining mapping and backing without restoring CPU access.
     ///
     /// # Errors
-    /// Returns [`DmaCloseError`] containing the unmap-failed capability whenever
-    /// final unmap or release does not complete.
+    /// Returns [`DmaCloseError`] with the cause and a close-only capability,
+    /// even if the authority rejected the request before retirement.
     pub fn close(mut self) -> Result<(), DmaCloseError> {
         if let Err(cause) = self.authority().close() {
             return Err(DmaCloseError {
@@ -977,11 +983,11 @@ impl RevokedAfterResetDmaLease {
 impl UnmapFailedDmaLease {
     /// Resume this allocation's final unmap and translation invalidation.
     ///
-    /// CPU access remains unavailable. Repeated failure retains the same
-    /// allocation and completed retirement steps; success consumes its owner.
+    /// CPU access remains unavailable. Success consumes the capability.
     ///
     /// # Errors
-    /// Returns [`DmaCloseError`] retaining the owner if retirement is incomplete.
+    /// Returns [`DmaCloseError`] with the same capability and the new cause.
+    /// A rejected retry does not establish that the generation is still live.
     pub fn retry_close(mut self) -> Result<(), DmaCloseError> {
         if let Err(cause) = self.authority().retry_close() {
             return Err(DmaCloseError {
@@ -994,7 +1000,11 @@ impl UnmapFailedDmaLease {
     }
 }
 
-/// Explicit close failure retaining the quarantined allocation capability.
+/// Close or retry failure carrying the cause and a close-only capability.
+///
+/// The capability grants no CPU access and does not prove that backing still
+/// exists or that retry is valid. `StaleLease` means the identity no longer
+/// names the same generation; it does not confirm successful retirement.
 #[derive(Debug)]
 pub struct DmaCloseError {
     lease: UnmapFailedDmaLease,
@@ -1007,7 +1017,7 @@ impl DmaCloseError {
         self.cause
     }
 
-    /// Recover the quarantined allocation and failure reason.
+    /// Recover the failure reason and capability without restoring CPU access.
     pub fn into_parts(self) -> (DmaLeaseError, UnmapFailedDmaLease) {
         (self.cause, self.lease)
     }
