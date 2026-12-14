@@ -7,7 +7,7 @@ use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::sync::PoisonLock;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 pub const DHCP_CLIENT_PORT: u16 = 68;
 pub const DHCP_SERVER_PORT: u16 = 67;
@@ -239,6 +239,7 @@ pub struct DhcpClient {
     pub(crate) last_released: AtomicU32,
     pub(crate) state_time: AtomicU64,
     pub(crate) retry_count: AtomicU32,
+    pub(super) renew_requested: AtomicBool,
 }
 
 pub(super) struct ParsedOptions {

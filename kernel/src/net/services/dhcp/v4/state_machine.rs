@@ -83,6 +83,7 @@ impl DhcpClient {
         }
         *active = Some(ack.lease);
         *state = DhcpState::Bound;
+        self.renew_requested.store(false, Ordering::SeqCst);
         self.offered_probe_at.store(0, Ordering::SeqCst);
         self.state_time.store(current_tick, Ordering::SeqCst);
         self.retry_count.store(0, Ordering::SeqCst);
@@ -477,6 +478,7 @@ impl DhcpClient {
             }
             let mut state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
             *state = DhcpState::Informing;
+            self.renew_requested.store(false, Ordering::SeqCst);
             self.state_time.store(current_tick, Ordering::SeqCst);
             self.retry_count.store(0, Ordering::SeqCst);
         }
@@ -561,6 +563,7 @@ impl DhcpClient {
         match *state {
             DhcpState::Bound | DhcpState::Renewing | DhcpState::Rebinding => {
                 *state = DhcpState::Renewing;
+                self.renew_requested.store(true, Ordering::SeqCst);
             }
             expected => {
                 drop(state);
@@ -615,6 +618,7 @@ impl DhcpClient {
         }
         *active = None;
         *state = DhcpState::Init;
+        self.renew_requested.store(false, Ordering::SeqCst);
     }
 
     fn clear_offer(&self) {
@@ -662,10 +666,6 @@ impl DhcpClient {
             let actual_retry = self.retry_count.fetch_add(1, Ordering::SeqCst);
             if actual_retry >= Self::MAX_RETRIES {
                 self.retry_count.store(0, Ordering::SeqCst);
-                if expected_state == DhcpState::Rebinding {
-                    drop(state);
-                    return self.reset_leases(Some(expected_state));
-                }
                 *state = max_retry_state;
             }
             return true;
@@ -832,6 +832,9 @@ impl DhcpClient {
             self.clear_offer();
             return true;
         }
+        // A manual renew requests one send, not a new retransmission epoch.
+        // Consume it under the state lock; expiry and T2 still take priority.
+        let forced = self.renew_requested.swap(false, Ordering::SeqCst);
         let next = match expected {
             DhcpState::Bound | DhcpState::Renewing
                 if lease.needs_rebind(current_tick, tick_rate) =>
@@ -839,22 +842,29 @@ impl DhcpClient {
                 DhcpState::Rebinding
             }
             DhcpState::Bound if lease.needs_renewal(current_tick, tick_rate) => DhcpState::Renewing,
-            _ => {
+            DhcpState::Renewing if forced => return true,
+            DhcpState::Renewing | DhcpState::Rebinding => {
+                // RFC 2131 §4.4.5: wait half the time remaining at the last
+                // request (minimum 60 s). Only T2 and expiry change phase.
+                let boundary = if expected == DhcpState::Renewing {
+                    lease.t2
+                } else {
+                    lease.lease_time
+                };
+                let deadline = lease
+                    .obtained_at
+                    .saturating_add(u64::from(boundary).saturating_mul(tick_rate));
+                let last_request = self.state_time.load(Ordering::SeqCst);
+                let wait = (deadline.saturating_sub(last_request) / 2)
+                    .max(60u64.saturating_mul(tick_rate));
+                return current_tick.saturating_sub(last_request) >= wait;
+            }
+            DhcpState::Informing => {
                 drop(state);
                 drop(active);
-                return match expected {
-                    DhcpState::Informing => {
-                        self.check_retry_or_transition(elapsed_secs, expected, DhcpState::Bound)
-                    }
-                    DhcpState::Renewing => {
-                        self.check_retry_or_transition(elapsed_secs, expected, DhcpState::Rebinding)
-                    }
-                    DhcpState::Rebinding => {
-                        self.check_retry_or_transition(elapsed_secs, expected, DhcpState::Init)
-                    }
-                    _ => false,
-                };
+                return self.check_retry_or_transition(elapsed_secs, expected, DhcpState::Bound);
             }
+            _ => return false,
         };
         *state = next;
         self.state_time.store(current_tick, Ordering::SeqCst);

@@ -11,7 +11,7 @@ use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::runtime::manager::NetIfId;
 use crate::sync::PoisonLock;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 impl DhcpClient {
     /// 最大再試行回数
@@ -39,6 +39,7 @@ impl DhcpClient {
             last_released: AtomicU32::new(0),
             state_time: AtomicU64::new(0),
             retry_count: AtomicU32::new(0),
+            renew_requested: AtomicBool::new(false),
         }
     }
 
@@ -727,32 +728,6 @@ impl DhcpClient {
         }
     }
 
-    /// ACK を Renewing/Rebinding 状態で検証する
-    pub(super) fn validate_ack_renewing(
-        &self,
-        server_id: Ipv4Address,
-        yiaddr: Ipv4Address,
-    ) -> Result<(), &'static str> {
-        match self.lease.lock() {
-            Ok(l) => {
-                let lease_guard = l.as_ref().ok_or("No active lease for ACK")?;
-                if lease_guard.server_ip != server_id {
-                    return Err("ACK server identifier does not match bound server");
-                }
-                if lease_guard.ip_address != yiaddr {
-                    return Err("ACK yiaddr does not match bound IP");
-                }
-                Ok(())
-            }
-            Err(_) => {
-                log::error!(
-                    "[NET] DHCP Lease lock poisoned (process_response Ack) - cannot verify ACK"
-                );
-                Err("Lease lock poisoned")
-            }
-        }
-    }
-
     /// ACK を Informing 状態で検証する
     pub(super) fn validate_ack_informing(
         &self,
@@ -810,7 +785,18 @@ impl DhcpClient {
         match current_state {
             DhcpState::Requesting => self.validate_ack_requesting(server_id, yiaddr),
             DhcpState::Renewing | DhcpState::Rebinding => {
-                self.validate_ack_renewing(server_id, yiaddr)
+                let lease = self.get_active_lease()?;
+                if lease.ip_address != yiaddr {
+                    return Err("ACK yiaddr does not match bound IP");
+                }
+                // RFC 2131 §4.4.5: only a broadcast rebind can change servers.
+                if current_state == DhcpState::Renewing && lease.server_ip != server_id {
+                    return Err("ACK server identifier does not match bound server");
+                }
+                if !matches!(server_id.as_bytes()[0], 1..=126 | 128..=223) || server_id == yiaddr {
+                    return Err("Invalid DHCP server identifier");
+                }
+                Ok(())
             }
             DhcpState::Informing => self.validate_ack_informing(server_id, yiaddr),
             _ => Err("No outstanding DHCP request for ACK"),

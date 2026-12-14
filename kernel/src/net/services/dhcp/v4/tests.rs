@@ -568,6 +568,7 @@ pub async fn test_parse_t1_t2_and_timeout_transitions() {
     offset += 3;
 
     // Server Identifier
+    let server_offset = offset + 2;
     buf[offset] = DhcpOption::ServerIdentifier as u8;
     buf[offset + 1] = 4;
     buf[offset + 2..offset + 6].copy_from_slice(&[10, 0, 0, 1]);
@@ -601,30 +602,130 @@ pub async fn test_parse_t1_t2_and_timeout_transitions() {
             assert_eq!(lease.lease.t1, 30);
             assert_eq!(lease.lease.t2, 60);
 
-            // Verify T1 transition to Renewing
-            {
-                let mut s = client.state.lock().unwrap();
-                *s = DhcpState::Bound;
-            }
-            client.lease.lock().unwrap().as_mut().unwrap().obtained_at = 0;
-            // current_tick passes T1
-            assert!(client.check_timeout(31, 1).await);
+            assert!(client.check_timeout(30, 1).await);
             assert_eq!(client.state(), DhcpState::Renewing);
-
-            // advance past T2 -> Rebinding
-            assert!(client.check_timeout(61, 1).await);
+            let alternate = Ipv4Address::new([10, 0, 0, 2]);
+            buf[server_offset..server_offset + 4].copy_from_slice(alternate.as_bytes());
+            assert!(
+                client
+                    .process_response_payload(response_payload(&buf), 59)
+                    .is_err()
+            );
+            assert!(client.check_timeout(60, 1).await);
             assert_eq!(client.state(), DhcpState::Rebinding);
-            assert!(client.check_timeout(100, 1).await);
+            let mut request = [0; DHCP_MAX_MESSAGE_SIZE];
+            client.build_request(&mut request, 60).unwrap();
+            let renewed = client
+                .process_response_payload(response_payload(&buf), 60)
+                .unwrap();
+            assert!(
+                matches!(renewed, DhcpResponseResult::Ack(ack) if ack.lease.server_ip == alternate)
+            );
+            assert_eq!(client.state(), DhcpState::Bound);
+            assert!(client.check_timeout(160, 1).await);
             assert_eq!(client.state(), DhcpState::Init);
             assert!(
                 client
-                    .process_response_payload(response_payload(&buf), 101)
+                    .process_response_payload(response_payload(&buf), 161)
                     .is_err()
             );
             assert!(client.lease().is_none());
         }
         _ => panic!("expected Ack"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rebinding_keeps_the_address_and_accepts_a_new_server_only_from_t2() {
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::runtime::{context::tests::runtime_fixture, manager::NetIfId};
+    use core::task::{Context, Poll, Waker};
+    use kernel_api::resource::net::PacketPayload;
+
+    let client = DhcpClient::new(
+        runtime_fixture(),
+        NetIfId(1),
+        crate::net::l2::ethernet::MacAddress::new([2, 0, 0, 0, 0, 1]),
+    );
+    let lease = DhcpLease {
+        ip_address: Ipv4Address::new([192, 168, 10, 10]),
+        subnet_mask: Ipv4Address::new([255, 255, 255, 0]),
+        gateway: None,
+        server_ip: Ipv4Address::new([192, 168, 10, 1]),
+        lease_time: 7740,
+        t1: 60,
+        t2: 3900,
+        obtained_at: 0,
+    };
+    *client.lease.lock().unwrap() = Some(lease);
+    *client.state.lock().unwrap() = DhcpState::Bound;
+    client.xid.store(1234, Ordering::SeqCst);
+    let timeout = |now| {
+        let mut future = core::pin::pin!(client.check_timeout(now, 1));
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+    };
+    let alternate = Ipv4Address::new([192, 168, 10, 2]);
+    let reply = |address: Ipv4Address| {
+        let mut bytes = [0; DhcpHeader::SIZE + 20];
+        bytes[0..3].copy_from_slice(&[DhcpOperation::Reply as u8, 1, 6]);
+        bytes[4..8].copy_from_slice(&1234u32.to_be_bytes());
+        bytes[16..20].copy_from_slice(address.as_bytes());
+        bytes[28..34].copy_from_slice(client.mac_address.as_bytes());
+        let opts = &mut bytes[DhcpHeader::SIZE..];
+        opts[..4].copy_from_slice(&DHCP_MAGIC_COOKIE);
+        opts[4..9].copy_from_slice(&[
+            DhcpOption::MessageType as u8,
+            1,
+            DhcpMessageType::Ack as u8,
+            DhcpOption::ServerIdentifier as u8,
+            4,
+        ]);
+        opts[9..13].copy_from_slice(alternate.as_bytes());
+        opts[13..15].copy_from_slice(&[DhcpOption::LeaseTime as u8, 4]);
+        opts[15..19].copy_from_slice(&3600u32.to_be_bytes());
+        opts[19] = DhcpOption::End as u8;
+        PacketPayload::try_single(packet_fixture_with_data(&bytes)).unwrap()
+    };
+
+    // Both phases outlast the retry budget used for initial acquisition.
+    let mut request = [0; DHCP_MAX_MESSAGE_SIZE];
+    for (start, phase) in [(60, DhcpState::Renewing), (3900, DhcpState::Rebinding)] {
+        for offset in [0, 1920, 2880, 3360, 3600, 3720, 3780] {
+            let now = start + offset;
+            assert_eq!(timeout(now - 1), Poll::Ready(false));
+            assert_eq!(timeout(now), Poll::Ready(true));
+            assert_eq!(client.state(), phase);
+            assert_eq!(client.lease(), Some(lease));
+            client.build_request(&mut request, now).unwrap();
+        }
+        if phase == DhcpState::Renewing {
+            assert!(
+                client
+                    .process_response_payload(reply(lease.ip_address), 3899)
+                    .is_err()
+            );
+        }
+    }
+    assert!(
+        client
+            .process_response_payload(reply(Ipv4Address::new([192, 168, 10, 11])), 7681)
+            .is_err()
+    );
+    let result = client
+        .process_response_payload(reply(lease.ip_address), 7682)
+        .unwrap();
+    assert!(matches!(result, DhcpResponseResult::Ack(ack) if ack.lease.server_ip == alternate));
+    assert_eq!(client.state(), DhcpState::Bound);
+    assert_eq!(client.lease().unwrap().server_ip, alternate);
+
+    // A manual renewal before T1 sends once without waiting for the retry timer.
+    client.force_renew_or_restart(7683);
+    assert_eq!(timeout(7683), Poll::Ready(true));
+    client.build_request(&mut request, 7683).unwrap();
+    assert_eq!(timeout(7684), Poll::Ready(false));
 }
 
 #[cfg(test)]
