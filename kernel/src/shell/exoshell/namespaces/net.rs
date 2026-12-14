@@ -157,9 +157,15 @@ impl NetNamespace {
 
     /// ARPキャッシュ（非同期版）
     pub async fn arp_cache() -> ExoValue<'static> {
-        let entries =
-            crate::net::api::connections::get_arp_cache_in(crate::net::runtime::default_runtime())
-                .await;
+        let entries = match crate::net::api::connections::get_arp_cache_in(
+            crate::net::runtime::default_runtime(),
+        )
+        .checked()
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return ExoValue::Error(String::from(error)),
+        };
         let values: Vec<ExoValue> = entries
             .into_iter()
             .map(|e| {

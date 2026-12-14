@@ -84,6 +84,11 @@ impl GetArpCacheFuture {
             sent: false,
         }
     }
+
+    pub(crate) async fn checked(mut self) -> Result<Vec<ArpCacheEntry>, &'static str> {
+        let rows = (&mut self).await;
+        checked_connection_rows(self.sent, rows)
+    }
 }
 
 impl Future for GetArpCacheFuture {
@@ -301,6 +306,10 @@ fn checked_connection_lists_distinguish_dispatch_failure_from_empty_replies() {
     assert!(crate::cpu::try_runtime().is_none());
     let runtime = crate::net::runtime::context::tests::runtime_fixture();
     rejected(
+        get_arp_cache_in(runtime).checked(),
+        get_arp_cache_in(runtime),
+    );
+    rejected(
         get_tcp_connections_in(runtime).checked(),
         get_tcp_connections_in(runtime),
     );
@@ -310,7 +319,11 @@ fn checked_connection_lists_distinguish_dispatch_failure_from_empty_replies() {
     );
 
     // Start at the admitted phase and complete the real tickets directly.
-    // No connection table or endpoint registry is consulted.
+    // No ARP cache, connection table or endpoint registry is consulted.
+    let mut arp = get_arp_cache_in(runtime);
+    arp.sent = true;
+    let arp_ticket = arp.reply;
+    empty_reply(arp.checked(), arp_ticket);
     let mut tcp = get_tcp_connections_in(runtime);
     tcp.sent = true;
     let tcp_ticket = tcp.reply;
