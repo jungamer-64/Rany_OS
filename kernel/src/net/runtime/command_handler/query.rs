@@ -58,7 +58,7 @@ impl RuntimeCommandHandler {
             }) => {
                 use crate::net::services::dhcp;
 
-                let now = crate::time::get_uptime_ms();
+                let now = crate::task::current_tick();
                 let mut touched = false;
                 let mut err_msg: Option<alloc::string::String> = None;
 
@@ -107,7 +107,7 @@ impl RuntimeCommandHandler {
             }) => {
                 use crate::net::services::dhcp;
 
-                let now = crate::time::get_uptime_ms();
+                let now = crate::task::current_tick();
                 let result = if let Some(client) = dhcp::primary_v4_client_in(runtime) {
                     match client.inform(now) {
                         Ok(true) => Ok(()),
