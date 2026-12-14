@@ -34,8 +34,7 @@ pub use pool_impl::*;
 #[cfg(test)]
 mod tests;
 
-/// Slots are carved from physically contiguous chunks of at most this size,
-/// so a pool never needs one large contiguous allocation.
+/// Target size for contiguous chunks. A larger slot gets its own chunk.
 const POOL_CHUNK_BYTES: usize = 16 * PAGE_SIZE_4K;
 const SLOT_ALIGN: usize = 64;
 const CPU_CACHE_CAPACITY: usize = 32;
@@ -87,6 +86,15 @@ impl PacketPoolGeometry {
 
     fn slots_per_chunk(self) -> usize {
         (POOL_CHUNK_BYTES / self.slot_bytes).max(1)
+    }
+
+    /// Request only the slots present in each chunk. PacketStorage rounds
+    /// the resulting byte count up to whole pages.
+    fn chunk_bytes(self) -> impl ExactSizeIterator<Item = usize> {
+        let per_chunk = self.slots_per_chunk();
+        (0..self.slots)
+            .step_by(per_chunk)
+            .map(move |first| (self.slots - first).min(per_chunk) * self.slot_bytes)
     }
 }
 
@@ -245,14 +253,14 @@ impl PacketPool {
         let capacity =
             DmaByteCount::new(geometry.slot_bytes).ok_or(MempoolError::InvalidGeometry)?;
         let per_chunk = geometry.slots_per_chunk();
-        let chunk_count = geometry.slots.div_ceil(per_chunk);
+        let chunk_bytes = geometry.chunk_bytes();
         let mut chunks = Vec::new();
         chunks
-            .try_reserve_exact(chunk_count)
+            .try_reserve_exact(chunk_bytes.len())
             .map_err(|_| MempoolError::BufferMetadataAllocationFailed)?;
-        for _ in 0..chunk_count {
+        for bytes in chunk_bytes {
             chunks.push(
-                backing::PacketStorage::allocate(per_chunk * geometry.slot_bytes)
+                backing::PacketStorage::allocate(bytes)
                     .map_err(|_| MempoolError::BufferAllocationFailed)?,
             );
         }
