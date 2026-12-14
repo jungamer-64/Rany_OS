@@ -115,7 +115,7 @@ impl AmdIommuDriver {
             return Err(IommuError::OutOfMemory);
         }
         let domain_id = raw_id as u16;
-        let domain = DomainState::new(
+        let domain = DomainState::try_new(
             domain_id,
             numa_node,
             false,
@@ -125,7 +125,7 @@ impl AmdIommuDriver {
             domain_type,
             self.page_table_pool.clone(),
             PteFormat::Amd,
-        );
+        )?;
         let domain = Arc::new(domain);
         let info = AmdDomainInfo { domain };
 
@@ -507,4 +507,23 @@ impl AmdIommuDriver {
             log::info!("[IOMMU][AMD-Vi] CQ: not initialized");
         }
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn domain_creation_preserves_page_pool_placement_errors_without_registration() {
+    let driver = AmdIommuDriver::new(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        hashbrown::HashMap::new(),
+    )
+    .unwrap();
+    let unavailable_node = driver.page_table_pool.num_nodes();
+    assert_eq!(
+        driver.create_domain(Some(unavailable_node), IommuDomainType::Translated),
+        Err(IommuError::InvalidAddress)
+    );
+    assert!(matches!(driver.domains.lock(), Ok(domains) if domains.is_empty()));
 }
