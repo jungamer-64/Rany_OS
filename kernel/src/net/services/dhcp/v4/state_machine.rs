@@ -9,7 +9,7 @@ use super::{
 };
 use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l4::udp::UdpPorts;
-use crate::net::payload::GeneratedPacketWriter;
+use crate::net::payload::alloc_packet_with_headroom_in;
 use crate::net::runtime::command::{
     CommandFuture, ControlCommand, RuntimeCommand, new_command_channel_in, send_command_in,
 };
@@ -36,15 +36,6 @@ fn send_dhcpv4_packet_on(
         payload,
         ttl,
     )
-}
-
-pub(super) fn dhcpv4_generated_payload(bytes: &[u8]) -> Result<PacketPayload, &'static str> {
-    let mut writer = GeneratedPacketWriter::new(bytes.len(), DEFAULT_PACKET_HEADROOM)
-        .ok_or("Failed to allocate DHCPv4 payload")?;
-    writer
-        .write_generated_bytes(bytes)
-        .ok_or("Failed to write DHCPv4 payload")?;
-    writer.finish().ok_or("Incomplete DHCPv4 payload")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +92,14 @@ impl LeaseRequest {
 }
 
 impl DhcpClient {
+    pub(super) fn generated_payload(&self, bytes: &[u8]) -> Result<PacketPayload, &'static str> {
+        let mut packet =
+            alloc_packet_with_headroom_in(self.runtime, bytes.len(), DEFAULT_PACKET_HEADROOM)
+                .ok_or("Failed to allocate DHCPv4 payload")?;
+        packet.data_mut().copy_from_slice(bytes);
+        PacketPayload::try_single(packet).map_err(|_| "Invalid DHCPv4 payload")
+    }
+
     /// Only the current discovery owns its offer and probe clock. Take the
     /// state lock before the offer lock. The periodic drive sends the probe.
     fn apply_offer(&self, xid: u32, lease: DhcpLease) -> Result<DhcpResponseResult, &'static str> {
@@ -316,7 +315,7 @@ impl DhcpClient {
 
                 // RFC 2131 §4.4.4: the server identifier belongs in option 54.
                 // The client cannot use the declined address to reach that server.
-                dhcpv4_generated_payload(&buf[..len]).is_ok_and(|payload| {
+                self.generated_payload(&buf[..len]).is_ok_and(|payload| {
                     send_dhcpv4_packet_on(
                         self.runtime,
                         self.if_id,
@@ -411,7 +410,7 @@ impl DhcpClient {
             let Ok(len) = self.build_release(&mut buf, 0) else {
                 return false;
             };
-            let Ok(payload) = dhcpv4_generated_payload(&buf[..len]) else {
+            let Ok(payload) = self.generated_payload(&buf[..len]) else {
                 return false;
             };
             stack
@@ -432,7 +431,7 @@ impl DhcpClient {
     async fn send_discover_packet_on(&self, current_tick: u64) -> Result<bool, &'static str> {
         let mut buf = [0u8; DHCP_MAX_MESSAGE_SIZE];
         let len = self.build_discover(&mut buf, current_tick)?;
-        let payload = dhcpv4_generated_payload(&buf[..len])?;
+        let payload = self.generated_payload(&buf[..len])?;
         Ok(send_dhcpv4_packet_on(
             self.runtime,
             self.if_id,
@@ -497,7 +496,7 @@ impl DhcpClient {
     ) -> Result<bool, &'static str> {
         let mut buf = [0u8; DHCP_MAX_MESSAGE_SIZE];
         let len = self.build_request(&mut buf, current_tick)?;
-        let payload = dhcpv4_generated_payload(&buf[..len])?;
+        let payload = self.generated_payload(&buf[..len])?;
         let Some((src, dst)) = self.request_addresses(request)? else {
             return Ok(false);
         };
@@ -528,7 +527,7 @@ impl DhcpClient {
             lease.server_ip
         };
 
-        let payload = dhcpv4_generated_payload(&buf[..len])?;
+        let payload = self.generated_payload(&buf[..len])?;
         Ok(send_dhcpv4_packet_on(
             self.runtime,
             self.if_id,

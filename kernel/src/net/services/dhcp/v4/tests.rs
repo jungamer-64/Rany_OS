@@ -9,8 +9,38 @@ use crate::net::l3::ipv4::Ipv4Address;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-fn response_payload(bytes: &[u8]) -> kernel_api::resource::net::PacketPayload {
-    super::state_machine::dhcpv4_generated_payload(bytes).expect("DHCP test payload")
+fn response_payload(client: &DhcpClient, bytes: &[u8]) -> kernel_api::resource::net::PacketPayload {
+    client.generated_payload(bytes).expect("DHCP test payload")
+}
+
+#[cfg(feature = "qemu-test-export")]
+pub(crate) fn verify_payload_pool(runtime: crate::net::runtime::NetRuntimeHandle) {
+    use crate::net::l2::ethernet::MacAddress;
+    use crate::net::runtime::manager::NetIfId;
+    use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
+
+    let client = DhcpClient::new(runtime, NetIfId(1), MacAddress::new([2, 0, 0, 0, 1, 1]));
+    let mut bytes = [0; DHCP_MAX_MESSAGE_SIZE];
+    let len = client
+        .build_decline(
+            &mut bytes,
+            Ipv4Address::new([192, 0, 2, 10]),
+            Some(Ipv4Address::new([192, 0, 2, 1])),
+            0,
+        )
+        .expect("build DHCP payload");
+    let frames =
+        crate::net::datapath::mempool::net_mempool_in(runtime).expect("isolated frame pool");
+    let before = frames.stats().alloc_count;
+    let payload = client
+        .generated_payload(&bytes[..len])
+        .expect("generate DHCP payload");
+    assert_eq!(frames.stats().alloc_count, before + 1);
+    let [packet] = payload.segments() else {
+        panic!("expected a single DHCP packet")
+    };
+    assert_eq!(packet.headroom(), DEFAULT_PACKET_HEADROOM);
+    assert_eq!(packet.data(), &bytes[..len]);
 }
 
 fn dhcp_options_contain(opts_with_cookie: &[u8], target: DhcpOption) -> bool {
@@ -188,7 +218,7 @@ pub fn test_process_response_chaddr_mismatch() {
 
     assert!(
         client
-            .process_response_payload(response_payload(&buf), 100)
+            .process_response_payload(response_payload(&client, &buf), 100)
             .is_err()
     );
 }
@@ -226,7 +256,7 @@ pub fn test_process_response_offer_missing_serverid_returns_err() {
 
     assert!(
         client
-            .process_response_payload(response_payload(&buf), 200)
+            .process_response_payload(response_payload(&client, &buf), 200)
             .is_err()
     );
 }
@@ -289,7 +319,7 @@ pub fn test_process_response_ack_requesting_mismatch() {
 
     assert!(
         client
-            .process_response_payload(response_payload(&buf), 400)
+            .process_response_payload(response_payload(&client, &buf), 400)
             .is_err()
     );
 }
@@ -350,7 +380,7 @@ pub fn test_process_response_ack_renewal_success() {
     buf[offset] = DhcpOption::End as u8;
 
     let res = client
-        .process_response_payload(response_payload(&buf), 500)
+        .process_response_payload(response_payload(&client, &buf), 500)
         .expect("ACK should be accepted");
     match res {
         DhcpResponseResult::Ack(l) => {
@@ -518,7 +548,7 @@ pub fn test_release_clears_lease_and_sets_last_released() {
     nak[DhcpHeader::SIZE + 9..DhcpHeader::SIZE + 13].copy_from_slice(lease.server_ip.as_bytes());
     nak[DhcpHeader::SIZE + 13] = DhcpOption::End as u8;
     assert!(matches!(
-        client.process_response_payload(response_payload(&nak), 1),
+        client.process_response_payload(response_payload(&client, &nak), 1),
         Ok(DhcpResponseResult::Nak)
     ));
     assert_eq!(client.state(), DhcpState::Init);
@@ -593,7 +623,7 @@ pub async fn test_parse_t1_t2_and_timeout_transitions() {
     buf[offset] = DhcpOption::End as u8;
 
     let res = client
-        .process_response_payload(response_payload(&buf), 0)
+        .process_response_payload(response_payload(&client, &buf), 0)
         .expect("ACK should be accepted");
     match res {
         DhcpResponseResult::Ack(lease) => {
@@ -607,7 +637,7 @@ pub async fn test_parse_t1_t2_and_timeout_transitions() {
             buf[server_offset..server_offset + 4].copy_from_slice(alternate.as_bytes());
             assert!(
                 client
-                    .process_response_payload(response_payload(&buf), 59)
+                    .process_response_payload(response_payload(&client, &buf), 59)
                     .is_err()
             );
             assert!(client.check_timeout(60, 1).await);
@@ -615,7 +645,7 @@ pub async fn test_parse_t1_t2_and_timeout_transitions() {
             let mut request = [0; DHCP_MAX_MESSAGE_SIZE];
             client.build_request(&mut request, 60).unwrap();
             let renewed = client
-                .process_response_payload(response_payload(&buf), 60)
+                .process_response_payload(response_payload(&client, &buf), 60)
                 .unwrap();
             assert!(
                 matches!(renewed, DhcpResponseResult::Ack(ack) if ack.lease.server_ip == alternate)
@@ -625,7 +655,7 @@ pub async fn test_parse_t1_t2_and_timeout_transitions() {
             assert_eq!(client.state(), DhcpState::Init);
             assert!(
                 client
-                    .process_response_payload(response_payload(&buf), 161)
+                    .process_response_payload(response_payload(&client, &buf), 161)
                     .is_err()
             );
             assert!(client.lease().is_none());
@@ -1032,7 +1062,7 @@ fn assert_process_response_ack_informing_accepts_zero_yiaddr() {
     buf[offset] = DhcpOption::End as u8;
 
     let res = client
-        .process_response_payload(response_payload(&buf), 999)
+        .process_response_payload(response_payload(&client, &buf), 999)
         .expect("INFORM ACK should be accepted");
     match res {
         DhcpResponseResult::Ack(updated) => {
