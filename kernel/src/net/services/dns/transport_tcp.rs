@@ -22,7 +22,7 @@ impl DnsClient {
         };
         for _ in 0..DNS_MAX_RETRIES {
             if !server.is_live(self.runtime) {
-                return Err((name, "DNS server advertisement expired"));
+                return Err((name, "DNS server no longer active"));
             }
             let payload = match self.build_query_payload_for_name_with_id(&name, qtype, id) {
                 Ok(payload) => payload,
@@ -146,7 +146,7 @@ impl DnsClient {
         let dest = Self::endpoint_addr_for_server(server);
 
         if !server.is_live(self.runtime) {
-            return Err((name, "DNS server advertisement expired"));
+            return Err((name, "DNS server no longer active"));
         }
         let connection =
             crate::net::l4::tcp::TcpConnection::dial_scoped_in(self.runtime, server.scope(), dest)
@@ -223,19 +223,23 @@ impl DnsClient {
 
     fn udp_addr_for_server(server: DnsServerAddr) -> UdpAddr {
         match server {
-            DnsServerAddr::V4(ip) => UdpAddr::new(ip, DNS_PORT),
-            DnsServerAddr::ConfiguredV6(ip) | DnsServerAddr::AdvertisedV6 { address: ip, .. } => {
-                UdpAddr::new_v6(ip, DNS_PORT)
+            DnsServerAddr::V4(ip) | DnsServerAddr::PrimaryV4 { address: ip, .. } => {
+                UdpAddr::new(ip, DNS_PORT)
             }
+            DnsServerAddr::ConfiguredV6(ip)
+            | DnsServerAddr::PrimaryV6 { address: ip, .. }
+            | DnsServerAddr::AdvertisedV6 { address: ip, .. } => UdpAddr::new_v6(ip, DNS_PORT),
         }
     }
 
     fn source_matches_server(src: UdpAddr, server: DnsServerAddr) -> bool {
         match server {
-            DnsServerAddr::V4(ip) => src.ip_v4() == Some(ip),
-            DnsServerAddr::ConfiguredV6(ip) | DnsServerAddr::AdvertisedV6 { address: ip, .. } => {
-                src.ip_v6() == Some(ip)
+            DnsServerAddr::V4(ip) | DnsServerAddr::PrimaryV4 { address: ip, .. } => {
+                src.ip_v4() == Some(ip)
             }
+            DnsServerAddr::ConfiguredV6(ip)
+            | DnsServerAddr::PrimaryV6 { address: ip, .. }
+            | DnsServerAddr::AdvertisedV6 { address: ip, .. } => src.ip_v6() == Some(ip),
         }
     }
 
@@ -243,8 +247,12 @@ impl DnsClient {
         use crate::net::l4::types::EndpointAddr;
 
         match server {
-            DnsServerAddr::V4(ip) => EndpointAddr::new(ip.octets(), DNS_PORT),
-            DnsServerAddr::ConfiguredV6(ip) | DnsServerAddr::AdvertisedV6 { address: ip, .. } => {
+            DnsServerAddr::V4(ip) | DnsServerAddr::PrimaryV4 { address: ip, .. } => {
+                EndpointAddr::new(ip.octets(), DNS_PORT)
+            }
+            DnsServerAddr::ConfiguredV6(ip)
+            | DnsServerAddr::PrimaryV6 { address: ip, .. }
+            | DnsServerAddr::AdvertisedV6 { address: ip, .. } => {
                 EndpointAddr::new_v6(ip.octets(), DNS_PORT)
             }
         }

@@ -13,9 +13,11 @@ pub(crate) use ipv6_discovery::{
     rdnss_server_live_in, rdnss_servers_in, stage_dhcp_ipv6_in, update_ipv6_dad_in,
 };
 
+use crate::net::services::dns::{DNS_MAX_SEARCH_DOMAINS, DNS_MAX_SERVERS, DnsNormalizedName};
 use crate::net::types::{InterfaceScope, NetworkError};
 use crate::sync::PoisonLock;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Opaque network interface identifier.
@@ -119,6 +121,52 @@ impl RouteFlags {
     }
 }
 
+/// A lease replaces all of its options, including omitted options. Share the
+/// bounded set with readers so topology snapshots never copy search strings.
+#[derive(Debug)]
+pub(crate) struct LeaseDns<A> {
+    pub servers: Vec<A>,
+    pub domains: Vec<DnsNormalizedName>,
+}
+
+impl<A: Copy> LeaseDns<A> {
+    fn new(servers: &[A], domains: &[DnsNormalizedName]) -> Arc<Self> {
+        Arc::new(Self {
+            servers: servers.iter().copied().take(DNS_MAX_SERVERS).collect(),
+            domains: domains
+                .iter()
+                .take(DNS_MAX_SEARCH_DOMAINS)
+                .cloned()
+                .collect(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DhcpV4Settings {
+    previous: Ipv4Config,
+    dns: Arc<LeaseDns<Ipv4Address>>,
+}
+
+pub(crate) struct PrimaryServices {
+    pub if_id: NetIfId,
+    pub ipv4: Ipv4Config,
+    pub v4: Option<Arc<LeaseDns<Ipv4Address>>>,
+    pub v6: Option<Arc<LeaseDns<Ipv6Address>>>,
+}
+
+impl PrimaryServices {
+    pub fn servers_v4(&self) -> &[Ipv4Address] {
+        self.v4
+            .as_ref()
+            .map_or(self.ipv4.dns.as_slice(), |lease| &lease.servers)
+    }
+
+    pub fn servers_v6(&self) -> &[Ipv6Address] {
+        self.v6.as_ref().map_or(&[], |lease| &lease.servers)
+    }
+}
+
 /// Interface metadata managed by `NetworkManager`.
 #[derive(Debug, Clone)]
 pub struct NetworkInterfaceInfo {
@@ -129,6 +177,7 @@ pub struct NetworkInterfaceInfo {
     pub config: Option<NetworkConfig>,
     primary_preference: PrimaryPreference,
     was_operational: bool,
+    dhcp_v4: Option<DhcpV4Settings>,
     ipv6_discovery: Ipv6Discovery,
 }
 
@@ -215,6 +264,7 @@ impl NetworkManager {
                 config: None,
                 primary_preference,
                 was_operational: false,
+                dhcp_v4: None,
                 ipv6_discovery: Ipv6Discovery::default(),
             },
         );
@@ -325,6 +375,9 @@ impl NetworkManager {
             } else {
                 Ipv6Discovery::default()
             };
+        }
+        if iface.config.map(|old| (old.mac, old.ipv4)) != Some((config.mac, config.ipv4)) {
+            iface.dhcp_v4 = None;
         }
         iface.config = Some(config);
         self.refresh_managed_routes_for_interface(if_id, config);
@@ -885,22 +938,22 @@ pub fn unregister_interface_in(
     })
 }
 
-/// Edit a single interface's configuration and publish its routes and topology
-/// revision under the same manager lock.
-pub(crate) fn update_interface_config_in<R>(
-    runtime: NetRuntimeHandle,
-    if_id: NetIfId,
-    update: impl FnOnce(&mut NetworkConfig) -> R,
-) -> Result<R, NetworkError> {
-    mutate_topology_in(runtime, |manager| {
-        let mut config = manager
-            .get_interface(if_id)
-            .and_then(|interface| interface.config)
-            .ok_or(NetworkError::InvalidAddress)?;
-        let result = update(&mut config);
-        let change = manager.set_interface_config(if_id, config)?;
-        Ok((result, change))
+/// Read the current owner and both lease families under one topology lock.
+/// No delayed "set global DNS" command can race failover or resurrect a lease.
+pub(crate) fn primary_services_in(runtime: NetRuntimeHandle, now: u64) -> Option<PrimaryServices> {
+    with_manager_in(runtime, |manager| {
+        let iface = manager
+            .get_interface(manager.primary?)
+            .filter(|iface| iface.is_operational())?;
+        Some(PrimaryServices {
+            if_id: iface.if_id,
+            ipv4: iface.config?.ipv4,
+            v4: iface.dhcp_v4.as_ref().map(|lease| lease.dns.clone()),
+            v6: iface.ipv6_discovery.lease_dns(now),
+        })
     })
+    .ok()
+    .flatten()
 }
 
 pub(crate) fn apply_dhcp_ipv4_in(
@@ -910,26 +963,26 @@ pub(crate) fn apply_dhcp_ipv4_in(
     dns_servers: &[Ipv4Address],
     domain: Option<crate::net::services::dns::DnsNormalizedName>,
 ) -> Result<(), NetworkError> {
+    let dns = LeaseDns::new(dns_servers, domain.as_slice());
     mutate_topology_in(runtime, |manager| {
-        let mut config = manager
+        let iface = manager
             .get_interface(if_id)
             .filter(|interface| interface.is_operational())
-            .and_then(|interface| interface.config)
             .ok_or(NetworkError::NetworkUnreachable)?;
+        let mut config = iface.config.ok_or(NetworkError::InvalidAddress)?;
+        let previous = iface
+            .dhcp_v4
+            .as_ref()
+            .map_or(config.ipv4, |lease| lease.previous);
         config.ipv4 = ipv4;
         let change = manager.set_interface_config(if_id, config)?;
+        manager
+            .interfaces
+            .get_mut(&if_id)
+            .ok_or(NetworkError::InvalidAddress)?
+            .dhcp_v4 = Some(DhcpV4Settings { previous, dns });
         Ok(((), change))
-    })?;
-    if primary_interface_in(runtime) == Some(if_id) {
-        if !dns_servers.is_empty() {
-            crate::net::services::dns::set_ipv4_servers_in(runtime, dns_servers);
-        }
-        if let Some(domain) = domain {
-            crate::net::services::dns::set_search_domains_in(runtime, &[domain]);
-        }
-        crate::net::services::mdns::set_local_ip_in(runtime, ipv4.address);
-    }
-    Ok(())
+    })
 }
 
 pub(crate) fn withdraw_dhcp_ipv4_in(
@@ -937,15 +990,20 @@ pub(crate) fn withdraw_dhcp_ipv4_in(
     if_id: NetIfId,
     leased_address: Ipv4Address,
 ) -> Result<(), NetworkError> {
-    update_interface_config_in(runtime, if_id, |config| {
-        if config.ipv4.address == leased_address {
-            config.ipv4 = Ipv4Config {
-                address: Ipv4Address::ANY,
-                subnet_mask: Ipv4Config::default().subnet_mask,
-                gateway: Ipv4Address::ANY,
-                dns: None,
-            };
+    mutate_topology_in(runtime, |manager| {
+        let iface = manager
+            .interfaces
+            .get_mut(&if_id)
+            .ok_or(NetworkError::InvalidAddress)?;
+        let mut config = iface.config.ok_or(NetworkError::InvalidAddress)?;
+        if config.ipv4.address != leased_address {
+            return Ok(((), TopologyChange::Unchanged));
         }
+        let Some(lease) = iface.dhcp_v4.take() else {
+            return Ok(((), TopologyChange::Unchanged));
+        };
+        config.ipv4 = lease.previous;
+        Ok(((), manager.set_interface_config(if_id, config)?))
     })
 }
 

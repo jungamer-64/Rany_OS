@@ -3,6 +3,7 @@
 // ============================================================================
 
 use super::*;
+use crate::net::runtime::manager;
 use alloc::string::String;
 
 fn dns_public_span_to_string(span: crate::net::payload::PayloadSpanRef<'_>) -> String {
@@ -155,6 +156,7 @@ impl DnsClient {
     async fn resolve_address<A: Copy>(
         &self,
         name_text: &str,
+        primary: Option<&manager::PrimaryServices>,
         qtype: DnsQueryType,
         cache: &PoisonLock<DnsCache<A>>,
         select: impl Fn(&DnsRecordData) -> Option<A>,
@@ -177,7 +179,11 @@ impl DnsClient {
         }
 
         let query = DnsNameOwned::parse_ascii(name_text).ok()?;
-        let response = self.query_internal_name(name, qtype).await.ok()?;
+        let servers = self.resolver_servers(primary, current_tick);
+        let response = self
+            .query_servers_with_failover(&servers, name, qtype)
+            .await
+            .ok()?;
         admit_answer(
             cache,
             key,
@@ -199,17 +205,23 @@ impl DnsClient {
         cache: &PoisonLock<DnsCache<A>>,
         select: impl Fn(&DnsRecordData) -> Option<A> + Copy,
     ) -> Option<A> {
+        // Keep suffixes and DHCP servers on the same link across awaits.
+        let link = manager::primary_services_in(self.runtime, crate::task::current_tick());
+        let primary = link.as_ref();
         let trimmed = name.strip_suffix('.').unwrap_or(name);
         if !trimmed.is_empty() && !name.ends_with('.') && !trimmed.contains('.') {
-            for domain in self.search_domains_snapshot() {
+            for domain in Self::search_domains_snapshot(primary) {
                 let candidate = alloc::format!("{}.{}", trimmed, domain.as_str());
-                if let Some(address) = self.resolve_address(&candidate, qtype, cache, select).await
+                if let Some(address) = self
+                    .resolve_address(&candidate, primary, qtype, cache, select)
+                    .await
                 {
                     return Some(address);
                 }
             }
         }
-        self.resolve_address(name, qtype, cache, select).await
+        self.resolve_address(name, primary, qtype, cache, select)
+            .await
     }
 
     pub async fn resolve_ipv4(&self, name: &str) -> Option<Ipv4Address> {
@@ -373,32 +385,6 @@ impl DnsClient {
         }
     }
 
-    /// IPv4 DNSサーバーを設定
-    pub fn set_ipv4_servers(&self, servers: &[Ipv4Address]) {
-        match self.ipv4_servers.lock() {
-            Ok(mut guard) => {
-                guard.clear();
-                guard.extend(servers.iter().copied().take(DNS_MAX_SERVERS));
-            }
-            Err(_) => log::error!(
-                "[NET] DNS IPv4 Servers lock poisoned (set_ipv4_servers) - operation skipped"
-            ),
-        }
-    }
-
-    /// IPv6 DNSサーバーを設定
-    pub fn set_ipv6_servers(&self, servers: &[Ipv6Address]) {
-        match self.ipv6_servers.lock() {
-            Ok(mut guard) => {
-                guard.clear();
-                guard.extend(servers.iter().copied().take(DNS_MAX_SERVERS));
-            }
-            Err(_) => log::error!(
-                "[NET] DNS IPv6 Servers lock poisoned (set_ipv6_servers) - operation skipped"
-            ),
-        }
-    }
-
     /// IPv4 DNSサーバーを追加
     pub fn add_ipv4_server(&self, server: Ipv4Address) {
         match self.ipv4_servers.lock() {
@@ -427,30 +413,49 @@ impl DnsClient {
         }
     }
 
-    /// 検索ドメインを置き換える
-    pub fn set_search_domains(&self, domains: &[DnsNormalizedName]) {
-        match self.search_domains.lock() {
-            Ok(mut guard) => {
-                guard.clear();
-                guard.extend(domains.iter().take(DNS_MAX_SEARCH_DOMAINS).cloned());
+    pub(super) fn search_domains_snapshot(
+        primary: Option<&manager::PrimaryServices>,
+    ) -> Vec<DnsNormalizedName> {
+        let mut domains = Vec::new();
+        if let Some(link) = primary {
+            // DHCPv6 supplies an ordered list. Append the DHCPv4 domain if distinct.
+            if let Some(lease) = &link.v6 {
+                domains.extend(lease.domains.iter().cloned());
             }
-            Err(_) => log::error!(
-                "[NET] DNS search domain lock poisoned (set_search_domains) - operation skipped"
-            ),
-        }
-    }
-
-    pub(crate) fn search_domains_snapshot(&self) -> Vec<DnsNormalizedName> {
-        match self.search_domains.lock() {
-            Ok(domains) => domains.clone(),
-            Err(_) => {
-                log::error!("[NET] DNS search domain lock poisoned - no search domains applied");
-                Vec::new()
+            if let Some(lease) = &link.v4
+                && let Some(domain) = lease.domains.first()
+                && domains.len() < DNS_MAX_SEARCH_DOMAINS
+                && !domains.contains(domain)
+            {
+                domains.push(domain.clone());
             }
         }
+        domains
     }
 
     pub(crate) fn ipv4_servers_snapshot(&self) -> Vec<Ipv4Address> {
+        let mut servers = self.configured_ipv4_servers();
+        if servers.is_empty()
+            && let Some(link) =
+                manager::primary_services_in(self.runtime, crate::task::current_tick())
+        {
+            servers.extend_from_slice(link.servers_v4());
+        }
+        servers
+    }
+
+    pub(crate) fn ipv6_servers_snapshot(&self) -> Vec<Ipv6Address> {
+        let mut servers = self.configured_ipv6_servers();
+        if servers.is_empty()
+            && let Some(link) =
+                manager::primary_services_in(self.runtime, crate::task::current_tick())
+        {
+            servers.extend_from_slice(link.servers_v6());
+        }
+        servers
+    }
+
+    pub(super) fn configured_ipv4_servers(&self) -> Vec<Ipv4Address> {
         match self.ipv4_servers.lock() {
             Ok(servers) => servers.iter().take(DNS_MAX_SERVERS).copied().collect(),
             Err(_) => {
@@ -460,7 +465,7 @@ impl DnsClient {
         }
     }
 
-    pub(crate) fn ipv6_servers_snapshot(&self) -> Vec<Ipv6Address> {
+    pub(super) fn configured_ipv6_servers(&self) -> Vec<Ipv6Address> {
         match self.ipv6_servers.lock() {
             Ok(servers) => servers.iter().take(DNS_MAX_SERVERS).copied().collect(),
             Err(_) => {

@@ -15,57 +15,6 @@ pub fn init_in(runtime: crate::net::runtime::NetRuntimeHandle, tick_rate: u64) {
     }
 }
 
-/// IPv4 DNSサーバーを設定
-pub fn set_ipv4_servers_in(
-    runtime: crate::net::runtime::NetRuntimeHandle,
-    servers: &[Ipv4Address],
-) {
-    match super::shared_client_lock_in(runtime).lock() {
-        Ok(g) => {
-            if let Some(client) = g.as_ref() {
-                client.set_ipv4_servers(servers);
-            }
-        }
-        Err(_) => {
-            log::error!("[NET] DNS Global lock poisoned (set_ipv4_servers) - operation skipped")
-        }
-    }
-}
-
-/// IPv6 DNSサーバーを設定
-pub fn set_ipv6_servers_in(
-    runtime: crate::net::runtime::NetRuntimeHandle,
-    servers: &[Ipv6Address],
-) {
-    match super::shared_client_lock_in(runtime).lock() {
-        Ok(g) => {
-            if let Some(client) = g.as_ref() {
-                client.set_ipv6_servers(servers);
-            }
-        }
-        Err(_) => {
-            log::error!("[NET] DNS Global lock poisoned (set_ipv6_servers) - operation skipped")
-        }
-    }
-}
-
-/// 検索ドメインを設定
-pub fn set_search_domains_in(
-    runtime: crate::net::runtime::NetRuntimeHandle,
-    domains: &[DnsNormalizedName],
-) {
-    match super::shared_client_lock_in(runtime).lock() {
-        Ok(g) => {
-            if let Some(client) = g.as_ref() {
-                client.set_search_domains(domains);
-            }
-        }
-        Err(_) => {
-            log::error!("[NET] DNS Global lock poisoned (set_search_domains) - operation skipped")
-        }
-    }
-}
-
 /// IPv6 DNSサーバーを追加
 pub fn add_ipv6_server_in(runtime: crate::net::runtime::NetRuntimeHandle, server: Ipv6Address) {
     match super::shared_client_lock_in(runtime).lock() {

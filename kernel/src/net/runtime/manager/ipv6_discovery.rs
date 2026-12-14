@@ -38,6 +38,7 @@ pub(super) struct Ipv6Discovery {
     prefixes: [Option<OnLinkPrefix>; MAX_ON_LINK_PREFIXES],
     routers: [Option<AdvertisedRouter>; MAX_ADVERTISED_ROUTERS],
     dns: [Option<AdvertisedDns>; MAX_RDNSS_SERVERS_PER_LINK],
+    dhcp_dns: Option<Arc<LeaseDns<Ipv6Address>>>,
     now: u64,
 }
 
@@ -244,6 +245,15 @@ impl Ipv6Discovery {
             // full resolver list does not invalidate the rest of the RA.
             let _capacity = update_slot(&mut self.dns, |old| old.address == address, entry);
         }
+    }
+
+    pub(super) fn lease_dns(&self, now: u64) -> Option<Arc<LeaseDns<Ipv6Address>>> {
+        self.addresses.iter().flatten().find(|entry| {
+            entry.origin == Ipv6AddressOrigin::Dhcp
+                && entry.lifetimes.valid_until > now.max(self.now)
+                && !matches!(entry.dad, DadState::Duplicate)
+        })?;
+        self.dhcp_dns.clone()
     }
 
     fn advertised_dns(&self, now: u64) -> impl Iterator<Item = Ipv6Address> + '_ {
@@ -522,6 +532,7 @@ pub(crate) fn stage_dhcp_ipv6_in(
     {
         return Err(NetworkError::InvalidAddress);
     }
+    let dns = LeaseDns::new(dns_servers, domain_search);
     mutate_topology_in(runtime, |manager| {
         let (config, mut state) = manager.discovery_config(if_id)?;
         state.advance(now);
@@ -531,17 +542,9 @@ pub(crate) fn stage_dhcp_ipv6_in(
         state
             .stage_address(address, Ipv6AddressOrigin::Dhcp, lifetimes)
             .map_err(|NoFreeSlot| NetworkError::ResourceExhausted)?;
+        state.dhcp_dns = Some(dns);
         Ok(((), manager.publish_discovery(if_id, config, state)?))
-    })?;
-    if super::primary_interface_in(runtime) == Some(if_id) {
-        if !dns_servers.is_empty() {
-            crate::net::services::dns::set_ipv6_servers_in(runtime, dns_servers);
-        }
-        if !domain_search.is_empty() {
-            crate::net::services::dns::set_search_domains_in(runtime, domain_search);
-        }
-    }
-    Ok(())
+    })
 }
 
 pub(crate) fn update_ipv6_dad_in(

@@ -612,8 +612,6 @@ pub struct DnsClient {
     ipv4_cache: PoisonLock<DnsCache<Ipv4Address>>,
     /// AAAA レコードキャッシュ
     ipv6_cache: PoisonLock<DnsCache<Ipv6Address>>,
-    /// 単一ラベル名に付加する検索ドメイン (RFC 1536 Section 6)
-    search_domains: PoisonLock<Vec<DnsNormalizedName>>,
     /// 統計情報
     stats: DnsStats,
 }
@@ -625,6 +623,14 @@ pub enum DnsServerAddr {
     V4(Ipv4Address),
     /// IPv6 DNS サーバー
     ConfiguredV6(Ipv6Address),
+    PrimaryV4 {
+        address: Ipv4Address,
+        if_id: crate::net::runtime::manager::NetIfId,
+    },
+    PrimaryV6 {
+        address: Ipv6Address,
+        if_id: crate::net::runtime::manager::NetIfId,
+    },
     AdvertisedV6 {
         address: Ipv6Address,
         if_id: crate::net::runtime::manager::NetIfId,

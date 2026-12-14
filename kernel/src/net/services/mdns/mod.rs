@@ -15,7 +15,7 @@
 
 // Building block: mDNS implementation
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +25,7 @@ use crate::net::l4::udp::UdpAddr;
 use crate::net::payload::{GeneratedPacketWriter, PacketPayloadView, PayloadRange};
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::services::dns::{DnsNameOwned, DnsNameView, DnsNormalizedName};
+use crate::net::types::InterfaceScope;
 use crate::sync::PoisonLock;
 use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};
 
@@ -114,12 +115,14 @@ pub struct MdnsService {
     hostname: String,
     /// 自ホストのIPアドレス
     local_ip: Ipv4Address,
+    follow_primary: bool,
     /// 送信待ちの one-shot query (RFC 6762 Section 5.1)
-    pending_queries: Vec<DnsNormalizedName>,
+    pending_queries: VecDeque<DnsNormalizedName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MdnsCommand {
+    #[cfg(any(test, feature = "qemu-test-export"))]
     SetLocalIp(Ipv4Address),
     Query(DnsNormalizedName),
 }
@@ -139,7 +142,8 @@ impl MdnsService {
             runtime,
             hostname,
             local_ip,
-            pending_queries: Vec::new(),
+            follow_primary: false,
+            pending_queries: VecDeque::new(),
         }
     }
 
@@ -149,44 +153,73 @@ impl MdnsService {
             .map(|current| current.id())
             .ok_or("mDNS service requires a CPU-local execution context")?;
         log::info!("[NET][boot] mDNS task entered run loop on CPU {}", cpu);
-        self.drain_runtime_commands();
-        let socket = crate::net::l4::udp::UdpEndpoint::bind_in(
-            self.runtime,
-            crate::net::types::InterfaceScope::Any,
-            MDNS_PORT,
-            None,
-        )
-        .map_err(|_| "Failed to bind mDNS socket")?;
-
-        if self.local_ip.is_any() {
-            log::info!("[NET] mDNS: deferring multicast join until IPv4 address is assigned");
-        }
-        // LOOP_PROOF: mode=condition; reason=Each iteration drains configuration commands and awaits an admitted timer until an address arrives or timer failure returns.;
-        while self.local_ip.is_any() {
+        // LOOP_PROOF: mode=event; reason=Each iteration waits for configuration or serves a joined socket until its link changes or an operation fails.;
+        loop {
             self.drain_runtime_commands();
-            crate::task::sleep_ms(100)
-                .await
-                .map_err(|_| "mDNS configuration timer failed")?;
+            let Some(binding) = self.binding() else {
+                crate::task::sleep_ms(100)
+                    .await
+                    .map_err(|_| "mDNS configuration timer failed")?;
+                continue;
+            };
+            let socket = match crate::net::l4::udp::UdpEndpoint::bind_in(
+                self.runtime,
+                binding.0,
+                MDNS_PORT,
+                None,
+            ) {
+                Ok(socket) => socket,
+                Err(_) if self.binding() != Some(binding) => {
+                    crate::task::yield_now().await;
+                    continue;
+                }
+                Err(_) => return Err("Failed to bind mDNS socket"),
+            };
+            // RFC 6762 Section 11: send mDNS packets with TTL 255.
+            socket.set_ttl(255);
+            if !socket.join_multicast_group(MDNS_MULTICAST_GROUP).await {
+                if self.binding() != Some(binding) {
+                    continue;
+                }
+                return Err("Failed to join mDNS multicast group");
+            }
+            let result = self.serve(&socket, binding).await;
+            // Cleanup belongs to the original link, even if it is now down.
+            let left = match binding.0 {
+                InterfaceScope::Pinned(id) => {
+                    crate::net::runtime::stack::leave_multicast_in(
+                        self.runtime,
+                        id,
+                        MDNS_MULTICAST_GROUP,
+                    )
+                    .await
+                        || matches!(
+                            crate::net::runtime::manager::get_interface_in(self.runtime, id),
+                            Ok(None)
+                        )
+                }
+                InterfaceScope::Any => socket.leave_multicast_group(MDNS_MULTICAST_GROUP).await,
+            };
+            if !left {
+                log::warn!("[NET] mDNS: multicast leave was not delivered");
+            }
+            result?;
         }
+    }
 
-        // SECURITY: RFC 6762 Section 11 に従い、mDNS packet の IP TTL は 255 でなければならない。
-        socket.set_ttl(255);
-        // mDNSマルチキャストグループに参加（非同期・イベントキュー経由）
-        if !socket.join_multicast_group(MDNS_MULTICAST_GROUP).await {
-            return Err("Failed to join mDNS multicast group");
-        }
-
-        log::info!(
-            "[NET] mDNS service task started (hostname: {}.local)",
-            self.hostname
-        );
-
-        let result = self.serve(&socket).await;
-        // The responder no longer listens; report leaving the group (RFC 2236 Section 3).
-        if !socket.leave_multicast_group(MDNS_MULTICAST_GROUP).await {
-            log::warn!("[NET] mDNS: multicast leave was not delivered");
-        }
-        result
+    fn binding(&mut self) -> Option<(InterfaceScope, Ipv4Address)> {
+        let scope = if self.follow_primary {
+            self.local_ip = Ipv4Address::ANY;
+            let link = crate::net::runtime::manager::primary_services_in(
+                self.runtime,
+                crate::task::current_tick(),
+            )?;
+            self.local_ip = link.ipv4.address;
+            InterfaceScope::Pinned(link.if_id)
+        } else {
+            InterfaceScope::Any
+        };
+        (!self.local_ip.is_any()).then_some((scope, self.local_ip))
     }
 
     /// Responder loop over the joined socket; returns when the socket or the
@@ -194,11 +227,22 @@ impl MdnsService {
     async fn serve(
         &mut self,
         socket: &crate::net::l4::udp::UdpEndpoint,
+        binding: (InterfaceScope, Ipv4Address),
     ) -> Result<(), &'static str> {
         // LOOP_PROOF: mode=event; reason=The retained responder awaits datagrams with a timer and returns when the socket or timer can no longer provide service.;
         loop {
             self.drain_runtime_commands();
-            for name in core::mem::take(&mut self.pending_queries) {
+            if self.binding() != Some(binding) {
+                return Ok(());
+            }
+            // LOOP_PROOF: mode=condition; reason=Every iteration removes one pending query or returns to rebind.;
+            while !self.pending_queries.is_empty() {
+                if self.binding() != Some(binding) {
+                    return Ok(());
+                }
+                let Some(name) = self.pending_queries.pop_front() else {
+                    break;
+                };
                 let Some(payload) = DnsNameOwned::parse_ascii(name.as_str())
                     .ok()
                     .and_then(|name| Self::build_query_payload(&name))
@@ -213,6 +257,9 @@ impl MdnsService {
             // パケット受信を待機
             match crate::task::with_timeout(socket.recv(), 100).await {
                 crate::task::TimeoutResult::Completed(Ok((_if_id, src, ttl, packet))) => {
+                    if self.binding() != Some(binding) {
+                        return Ok(());
+                    }
                     let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
                         continue;
                     };
@@ -253,6 +300,9 @@ impl MdnsService {
                     return Err("mDNS receive resources exhausted");
                 }
                 crate::task::TimeoutResult::Completed(Err(_)) => {
+                    if self.binding() != Some(binding) {
+                        return Ok(());
+                    }
                     return Err("mDNS socket closed");
                 }
                 crate::task::TimeoutResult::TimerFailed(cause) => {
@@ -271,16 +321,19 @@ impl MdnsService {
     }
 
     /// ローカルIPを設定
+    #[cfg(any(test, feature = "qemu-test-export"))]
     pub fn set_local_ip(&mut self, ip: Ipv4Address) {
+        self.follow_primary = false;
         self.local_ip = ip;
     }
 
     fn apply_command(&mut self, command: MdnsCommand) {
         match command {
+            #[cfg(any(test, feature = "qemu-test-export"))]
             MdnsCommand::SetLocalIp(ip) => self.set_local_ip(ip),
             MdnsCommand::Query(name) => {
                 if !self.pending_queries.contains(&name) {
-                    self.pending_queries.push(name);
+                    self.pending_queries.push_back(name);
                 }
             }
         }
@@ -729,6 +782,15 @@ pub(crate) fn runtime_state_for(runtime: NetRuntimeHandle) -> &'static MdnsRunti
     &runtime.context().mdns
 }
 
+pub(super) fn init_primary_in(runtime: NetRuntimeHandle, hostname: String) {
+    let mut service = MdnsService::new_in(runtime, hostname, Ipv4Address::ANY);
+    service.follow_primary = true;
+    if let Ok(mut guard) = runtime_state_for(runtime).service.lock() {
+        *guard = Some(service);
+    }
+}
+
+#[cfg(any(test, feature = "qemu-test-export"))]
 pub fn init_in(runtime: NetRuntimeHandle, hostname: String, local_ip: Ipv4Address) {
     let service = MdnsService::new_in(runtime, hostname, local_ip);
     if let Ok(mut guard) = runtime_state_for(runtime).service.lock() {
@@ -796,6 +858,7 @@ pub(crate) fn enqueue_command_in(runtime: NetRuntimeHandle, command: MdnsCommand
     }
 }
 
+#[cfg(any(test, feature = "qemu-test-export"))]
 pub(crate) fn set_local_ip_in(runtime: NetRuntimeHandle, ip: Ipv4Address) {
     enqueue_command_in(runtime, MdnsCommand::SetLocalIp(ip));
 }
@@ -859,4 +922,35 @@ fn rejected_task_admission_keeps_the_configured_mdns_owner() {
     assert!(start_background_task(runtime).is_err());
     assert!(take_service_for_task_in(runtime).is_some());
     assert!(take_service_for_task_in(runtime).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn primary_responder_rebinds_on_failover_and_stops_without_an_address() {
+    use crate::net::runtime::{manager as m, stack::NetworkConfig};
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    m::init_network_manager_in(runtime);
+    let ip = Ipv4Address::new([192, 0, 2, 8]);
+    let add = |name| {
+        let id = m::register_interface_in(runtime, name, m::PrimaryPreference::Auto).unwrap();
+        let mut config = NetworkConfig::default();
+        config.ipv4.address = ip;
+        m::set_interface_config_in(runtime, id, config).unwrap();
+        m::set_interface_link_state_in(runtime, id, m::LinkState::Up).unwrap();
+        id
+    };
+    let a = add("first");
+    let b = add("second");
+    crate::net::services::initialize_for_runtime(runtime);
+    let mut service = take_service_for_task_in(runtime).unwrap();
+    assert_eq!(service.binding(), Some((InterfaceScope::Pinned(a), ip)));
+    m::set_interface_link_state_in(runtime, a, m::LinkState::Down).unwrap();
+    assert_eq!(service.binding(), Some((InterfaceScope::Pinned(b), ip)));
+    m::set_interface_config_in(runtime, b, NetworkConfig::default()).unwrap();
+    assert_eq!(service.binding(), None);
+    m::unregister_interface_in(runtime, b).unwrap();
+    assert_eq!(service.binding(), None);
+    set_local_ip_in(runtime, ip);
+    service.drain_runtime_commands();
+    assert_eq!(service.binding(), Some((InterfaceScope::Any, ip)));
 }
