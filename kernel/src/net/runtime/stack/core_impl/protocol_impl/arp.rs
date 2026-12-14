@@ -10,12 +10,20 @@ impl NetworkStack {
     // Topology refresh is nonblocking. An unapplied revision cannot prove
     // that a cached neighbor or a probe still belongs to the current link.
     fn current_arp_state(&self, if_id: NetIfId) -> Option<&InterfaceStackState> {
-        let revision =
-            crate::net::runtime::manager::current_interface_topology_revision_in(self.runtime);
-        if self.needs_interface_topology_revision(revision) {
+        if !self.ingress_topology_ready() {
             return None;
         }
         self.interfaces.get(&if_id)
+    }
+
+    pub(super) fn current_arp_state_mut(
+        &mut self,
+        if_id: NetIfId,
+    ) -> Option<&mut InterfaceStackState> {
+        if !self.ingress_topology_ready() {
+            return None;
+        }
+        self.interfaces.get_mut(&if_id)
     }
 
     /// Process ARP packet
@@ -266,16 +274,18 @@ impl NetworkStack {
         false
     }
 
-    /// Resolve an IP address in a specific interface's ARP cache.
-    pub fn arp_resolve_on(
+    /// Only a miss on a current interface may start resolution.
+    /// A missing or stale interface must not deliver a cached MAC or issue ARP.
+    pub(crate) fn arp_resolve_on(
         &self,
         if_id: super::NetIfId,
         ip: Ipv4Address,
         current_time: u64,
-    ) -> Option<MacAddress> {
-        self.interfaces
-            .get(&if_id)
-            .and_then(|state| state.arp.resolve(ip, current_time))
+    ) -> Result<Option<MacAddress>, NetworkError> {
+        let state = self
+            .current_arp_state(if_id)
+            .ok_or(NetworkError::NetworkUnreachable)?;
+        Ok(state.arp.resolve(ip, current_time))
     }
 
     /// Query only observed entries, not synthetic mappings such as broadcast.
@@ -404,14 +414,18 @@ impl NetworkStack {
 #[test]
 fn arp_link_epoch_retires_neighbors_pending_data_and_delayed_publications() {
     use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::l4::types::EndpointError;
+    use crate::net::l4::udp::{UdpPayload, UdpPorts};
     use crate::net::runtime::command::{ControlCommand, RuntimeCommand};
     use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
     use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+    use core::task::{Context, Poll, Waker};
 
     let runtime = crate::net::runtime::context::tests::runtime_fixture();
     manager::init_network_manager_in(runtime);
     let if_id = manager::register_interface_in(runtime, "arp", PrimaryPreference::Auto).unwrap();
     let mut config = NetworkConfig::default();
+    config.ipv4.address = Ipv4Address::new([10, 0, 0, 7]);
     manager::set_interface_config_in(runtime, if_id, config).unwrap();
     manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
     let mut stack = NetworkStack::new_in(runtime);
@@ -420,7 +434,15 @@ fn arp_link_epoch_retires_neighbors_pending_data_and_delayed_publications() {
     let old = stack.interfaces[&if_id].link_epoch;
     let peer = Ipv4Address::new([10, 0, 0, 8]);
     let waiting = Ipv4Address::new([10, 0, 0, 9]);
+    let absent = Ipv4Address::new([10, 0, 0, 10]);
     let mac = MacAddress::new([2, 0, 0, 0, 0, 8]);
+    let resolve = |stack: &mut NetworkStack, ip: Ipv4Address| {
+        let command = RuntimeCommand::Control(ControlCommand::ArpResolveRequest {
+            if_id,
+            target_ip: ip.octets(),
+        });
+        RuntimeCommandHandler::new().dispatch(runtime, command, Some(stack))
+    };
     let publish = |stack: &mut NetworkStack, link_epoch, ip: Ipv4Address| {
         let command = RuntimeCommand::Control(ControlCommand::NeighborResolvedV4 {
             if_id,
@@ -433,25 +455,27 @@ fn arp_link_epoch_retires_neighbors_pending_data_and_delayed_publications() {
             EventHandleResult::Success
         ));
     };
+    let pending = |ip| PendingIpv4Packet {
+        next_hop: ip,
+        dst: ip,
+        src: config.ipv4.address,
+        payload: PendingIpv4Payload::Udp {
+            src_port: 30000,
+            dst_port: 30001,
+            ttl: 64,
+            data: UdpPayload::Data(
+                PacketPayload::try_single(packet_fixture_with_data(b"pending")).unwrap(),
+            ),
+        },
+        queued_at: 100,
+    };
     let enqueue = |stack: &mut NetworkStack| {
         let state = stack.interfaces.get_mut(&if_id).unwrap();
         state.arp.request_sent(waiting, 100);
-        let packet = PacketPayload::try_single(packet_fixture_with_data(b"pending")).unwrap();
         assert!(
             state
                 .arp_pending_queue
-                .try_enqueue(PendingIpv4Packet {
-                    next_hop: waiting,
-                    dst: waiting,
-                    src: Ipv4Address::ANY,
-                    payload: PendingIpv4Payload::Udp {
-                        src_port: 30000,
-                        dst_port: 30001,
-                        ttl: 64,
-                        data: crate::net::l4::udp::UdpPayload::Data(packet),
-                    },
-                    queued_at: 100,
-                })
+                .try_enqueue(pending(waiting))
                 .is_ok()
         );
     };
@@ -471,18 +495,67 @@ fn arp_link_epoch_retires_neighbors_pending_data_and_delayed_publications() {
 
     // No worker saw the down snapshot. A missed nonblocking refresh must
     // still prevent both a stale conflict decision and a new probe.
+    let now = crate::time::get_uptime_ms();
+    let mut waiter = runtime
+        .context()
+        .arp_waiters
+        .register(if_id, peer.octets(), now)
+        .unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
     manager::set_interface_link_state_in(runtime, if_id, LinkState::Down).unwrap();
     manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
     let guard = runtime.context().manager.lock().ok().expect("manager");
     stack.refresh_interface_topology();
     assert_eq!(stack.has_resolved_arp_on(if_id, peer), None);
+    for target in [peer, absent] {
+        assert_eq!(
+            stack.arp_resolve_on(if_id, target, 100),
+            Err(NetworkError::NetworkUnreachable)
+        );
+        assert!(matches!(
+            resolve(&mut stack, target),
+            EventHandleResult::ProtocolError(EndpointError::NetworkUnreachable)
+        ));
+    }
+    assert!(waiter.poll(&mut cx, now).is_pending());
     drop(guard);
     assert!(!stack.send_arp_probe_on(if_id, peer));
+    assert!(matches!(
+        stack.ipv4_neighbor(if_id, peer, &config, 100),
+        Err(NetworkError::NetworkUnreachable)
+    ));
+    let send = |stack: &mut NetworkStack| {
+        stack.send_ipv4_udp(
+            if_id,
+            None,
+            absent,
+            UdpPorts::new(30000, 30001),
+            UdpPayload::Empty,
+            64,
+        )
+    };
+    assert!(matches!(
+        send(&mut stack),
+        Err(NetworkError::NetworkUnreachable)
+    ));
+    // Even an already prepared datagram cannot join the old pending queue.
+    assert!(matches!(
+        stack.defer_ipv4_packet(if_id, pending(absent)),
+        Err((
+            NetworkError::NetworkUnreachable,
+            PendingIpv4Payload::Udp {
+                data: UdpPayload::Data(_),
+                ..
+            }
+        ))
+    ));
+    assert_eq!(stack.interfaces[&if_id].arp_pending_queue.packets.len(), 1);
 
     stack.refresh_interface_topology();
     let fresh = stack.interfaces[&if_id].link_epoch;
     assert_ne!(fresh, old);
     assert_eq!(stack.has_resolved_arp_on(if_id, peer), Some(false));
+    assert_eq!(stack.arp_resolve_on(if_id, peer, 100), Ok(None));
     assert!(
         !stack.interfaces[&if_id]
             .arp
@@ -507,5 +580,15 @@ fn arp_link_epoch_retires_neighbors_pending_data_and_delayed_publications() {
     publish(&mut stack, old, peer);
     assert_eq!(stack.has_resolved_arp_on(if_id, peer), Some(false));
     publish(&mut stack, fresh, peer);
-    assert_eq!(stack.arp_resolve_on(if_id, peer, 100), Some(mac));
+    assert_eq!(stack.arp_resolve_on(if_id, peer, 100), Ok(Some(mac)));
+    assert!(matches!(
+        resolve(&mut stack, peer),
+        EventHandleResult::Success
+    ));
+    assert!(matches!(waiter.poll(&mut cx, now), Poll::Ready(Ok(found)) if found == mac));
+    assert!(matches!(
+        send(&mut stack),
+        Ok(IpSendOutcome::WaitingForNeighbor)
+    ));
+    assert_eq!(stack.interfaces[&if_id].arp_pending_queue.packets.len(), 2);
 }

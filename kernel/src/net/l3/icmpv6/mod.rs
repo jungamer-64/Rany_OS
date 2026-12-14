@@ -16,6 +16,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use super::delivery::EchoData;
 use super::ipv4::IpProtocol;
 use super::ipv6::{Ipv6Address, ipv6_pseudo_header_checksum};
 use crate::net::payload::{PacketPayloadView, alloc_packet_with_headroom};
@@ -180,7 +181,7 @@ pub enum Icmpv6Result {
         /// Echo sequence number
         sequence: u16,
         /// Echo data payload
-        data: PacketPayload,
+        data: EchoData,
     },
     /// Echo Reply received (from our ping)
     EchoReplyReceived {

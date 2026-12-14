@@ -497,7 +497,7 @@ pub(crate) fn verify_dhcp_probe_admission(client: &crate::net::services::dhcp::D
             .unwrap()
             .init_reply(peer, target, client.mac_address, Ipv4Address::ANY);
         stack.process_arp(runtime, if_id, &reply, 5_001, peer);
-        assert_eq!(stack.arp_resolve_on(if_id, target, 5_001), Some(peer));
+        assert_eq!(stack.arp_resolve_on(if_id, target, 5_001), Ok(Some(peer)));
     }
     assert!(!timeout(started + 999));
     assert_eq!(client.state(), DhcpState::Selecting);
@@ -658,6 +658,12 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
         };
         let message = super::send_v6::assert_icmpv6_body::<N>(frame, src, dst);
         assert_eq!(message[0], KIND);
+        if KIND == u8::from(Icmpv6Type::EchoReply) {
+            assert_eq!(&message[4..8], &[0x12, 0x34, 0, 7]);
+            if N > 8 {
+                assert_eq!(&message[8..], b"hello");
+            }
+        }
         Ok(())
     }
 
@@ -830,15 +836,32 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
     )
     .expect("neighbor advertisement");
     stack.send_ipv6_icmpv6_on(if_id, &link_local, &ROUTER, na);
-    stack.transmit_fn = capture_icmpv6::<13, 129>;
-    stack.send_icmpv6_echo_reply_with_src_on(
-        if_id,
-        SOURCE,
-        DESTINATION,
-        0x1234,
-        7,
-        payload(b"hello"),
-    );
+    for len in [8, 13] {
+        stack.transmit_fn = if len == 8 {
+            capture_icmpv6::<8, 129>
+        } else {
+            capture_icmpv6::<13, 129>
+        };
+        let mut request = *b"\x80\x00\x00\x00\x12\x34\x00\x07hello";
+        let pseudo = crate::net::l3::ipv6::ipv6_pseudo_header_checksum(
+            &DESTINATION,
+            &SOURCE,
+            IpProtocol::Icmpv6,
+            len as u32,
+        );
+        let checksum = crate::net::l3::ipv4::data_checksum(&request[..len], pseudo);
+        request[2..4].copy_from_slice(&checksum.to_be_bytes());
+        stack.process_icmpv6_data(
+            runtime,
+            if_id,
+            payload(&request[..len]),
+            DESTINATION,
+            SOURCE,
+            MacAddress::new(ROUTER_MAC),
+            64,
+            stack.current_time(),
+        );
+    }
     stack.transmit_fn = capture_icmpv6::<56, 1>;
     let mut quote = [0; 48];
     let mut ip = Ipv6PacketMut::new(&mut quote).unwrap();
@@ -851,7 +874,7 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
         .copy_from_slice(b"\x13\x8a\x13\x8b\x00\x08\x7d\x4b");
     ip.finalize(8);
     assert!(stack.send_icmpv6_error_payload(if_id, DESTINATION, 4, payload(&quote)));
-    assert_eq!(sent(&stack), before + 3);
+    assert_eq!(sent(&stack), before + 4);
     stack.transmit_fn = capture;
 
     manager::set_interface_link_state_in(runtime, if_id, manager::LinkState::Down).unwrap();
@@ -1641,6 +1664,52 @@ fn icmp_ipv4_error_quotes_the_complete_header_and_transport_prefix() {
         now,
     );
     assert_eq!(RESPONSES.load(Ordering::Relaxed), 1);
+
+    // Use the same resolved neighbor to observe replies with and without
+    // data. Ethernet padding is outside the IPv4 total length and checksum.
+    stack.transmit_fn = |_, _, frame, _| {
+        let (header, body) = frame.into_parts();
+        assert!(header.is_none());
+        let view = PacketPayloadView::new(body.payload());
+        let ip = view.read_array::<20>(14).unwrap();
+        assert_eq!(&ip[12..16], LOCAL.as_bytes());
+        assert_eq!(&ip[16..20], SOURCE.as_bytes());
+        assert_eq!(crate::net::l3::ipv4::data_checksum(&ip, 0), 0);
+        let echo = view.read_array::<8>(34).unwrap();
+        assert_eq!(&echo[..2], &[0, 0]);
+        assert_eq!(&echo[4..], &[0x12, 0x34, 0, 7]);
+        match RESPONSES.fetch_add(1, Ordering::Relaxed) {
+            1 => {
+                assert_eq!(&ip[2..4], &[0, 28]);
+                assert_eq!(crate::net::l3::ipv4::data_checksum(&echo, 0), 0);
+            }
+            2 => {
+                assert_eq!(&ip[2..4], &[0, 31]);
+                let message = view.read_array::<11>(34).unwrap();
+                assert_eq!(&message[8..], b"abc");
+                assert_eq!(crate::net::l3::ipv4::data_checksum(&message, 0), 0);
+            }
+            _ => panic!("unexpected echo response"),
+        }
+        Ok(())
+    };
+    for len in [8, 11] {
+        let mut request = *b"\x08\x00\x00\x00\x12\x34\x00\x07abc";
+        let checksum = crate::net::l3::ipv4::data_checksum(&request[..len], 0);
+        request[2..4].copy_from_slice(&checksum.to_be_bytes());
+        let mut writer = GeneratedPacketWriter::new_in(runtime, len, 0).unwrap();
+        writer.write_generated_bytes(&request[..len]).unwrap();
+        stack.process_icmp_payload(
+            runtime,
+            if_id,
+            writer.finish().unwrap(),
+            SOURCE,
+            LOCAL,
+            64,
+            now,
+        );
+    }
+    assert_eq!(RESPONSES.load(Ordering::Relaxed), 3);
 }
 
 pub(crate) fn interface_topology() -> bool {

@@ -267,7 +267,7 @@ impl NetworkStack {
         dst: Ipv6Address,
         identifier: u16,
         sequence: u16,
-        echo_data: kernel_api::resource::net::PacketPayload,
+        echo_data: crate::net::l3::delivery::EchoData,
     ) {
         let Some(icmpv6_msg) =
             Icmpv6Builder::build_echo_reply(&src, &dst, identifier, sequence, echo_data)

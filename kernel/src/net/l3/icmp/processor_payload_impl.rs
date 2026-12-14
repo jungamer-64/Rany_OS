@@ -78,7 +78,9 @@ impl IcmpProcessor {
         let code = header[1];
 
         match icmp_type {
-            IcmpType::EchoRequest => self.process_payload_echo_request(&view, src_ip, dst_ip),
+            IcmpType::EchoRequest if code == 0 => {
+                self.process_payload_echo_request(&view, src_ip, dst_ip)
+            }
             IcmpType::EchoReply => self.process_payload_echo_reply(&view),
             IcmpType::DestinationUnreachable
             | IcmpType::SourceQuench

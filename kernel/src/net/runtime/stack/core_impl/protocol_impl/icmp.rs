@@ -69,7 +69,7 @@ impl NetworkStack {
         dst_ip: Ipv4Address,
         identifier: u16,
         sequence: u16,
-        echo_data: PacketPayload,
+        echo_data: crate::net::l3::delivery::EchoData,
         current_time: u64,
     ) -> bool {
         if !self.check_icmp_rate_limit(if_id, dst_ip, current_time) {
@@ -147,7 +147,7 @@ impl NetworkStack {
                     else {
                         return false;
                     };
-                    let Ok(mut frame_payload) = frame_payload.try_append(echo_data) else {
+                    let Some(mut frame_payload) = echo_data.append_to(frame_payload) else {
                         return false;
                     };
                     let Some(icmp_span) = crate::net::payload::PayloadRange::checked(

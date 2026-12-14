@@ -3,7 +3,7 @@
 // ============================================================================
 //! RuntimeCommandHandler ソケット制御/ライフサイクル系メソッド
 
-use super::common::with_stack;
+use super::common::{endpoint_error_from_network, with_stack};
 use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::RuntimeCommand;
@@ -27,15 +27,19 @@ impl RuntimeCommandHandler {
             ) => with_stack(stack, |stack| {
                 let ip = crate::net::l3::ipv4::Ipv4Address::new(target_ip);
                 let current_time = stack.current_time();
-                if let Some(mac) = stack.arp_resolve_on(if_id, ip, current_time) {
-                    crate::net::l2::arp::notify_arp_resolved_in(
+                match stack.arp_resolve_on(if_id, ip, current_time) {
+                    Ok(Some(mac)) => crate::net::l2::arp::notify_arp_resolved_in(
                         runtime,
                         if_id,
                         target_ip,
                         *mac.as_bytes(),
-                    );
-                } else {
-                    stack.send_arp_request_on(if_id, ip);
+                    ),
+                    Ok(None) => stack.send_arp_request_on(if_id, ip),
+                    Err(error) => {
+                        return EventHandleResult::ProtocolError(endpoint_error_from_network(
+                            error,
+                        ));
+                    }
                 }
                 EventHandleResult::Success
             }),

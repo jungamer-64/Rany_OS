@@ -146,7 +146,7 @@ impl Icmpv6Processor {
     ) -> Icmpv6Result {
         let view = PacketPayloadView::new(&payload);
         match msg_type {
-            Icmpv6Type::EchoRequest => {
+            Icmpv6Type::EchoRequest if code == 0 => {
                 self.stats.rx_echo_requests.fetch_add(1, Ordering::Relaxed);
                 self.handle_echo_request_payload(payload, src, dst)
             }
@@ -239,16 +239,8 @@ impl Icmpv6Processor {
                 echo_data_len
             );
         }
-        let Some(bounds) = crate::net::payload::OwnedPayloadBounds::checked(
-            &payload,
-            ICMPV6_ECHO_HEADER_SIZE,
-            echo_data_len,
-        ) else {
-            return Icmpv6Result::Error;
-        };
-        let Some(echo_data) = bounds
-            .take_from(payload)
-            .and_then(|window| window.into_payload().ok())
+        let Some(echo_data) =
+            EchoData::from_request(payload, ICMPV6_ECHO_HEADER_SIZE, echo_data_len)
         else {
             return Icmpv6Result::Error;
         };

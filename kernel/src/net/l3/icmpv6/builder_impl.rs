@@ -13,7 +13,7 @@ impl Icmpv6Builder {
         dst: &Ipv6Address,
         identifier: u16,
         sequence: u16,
-        payload: PacketPayload,
+        payload: EchoData,
     ) -> Option<PacketPayload> {
         Self::build_echo(
             src,
@@ -32,7 +32,7 @@ impl Icmpv6Builder {
         msg_type: Icmpv6Type,
         identifier: u16,
         sequence: u16,
-        payload: PacketPayload,
+        payload: EchoData,
     ) -> Option<PacketPayload> {
         let payload_len = payload.total_len();
         let total_len = ICMPV6_ECHO_HEADER_SIZE + payload_len;
@@ -49,10 +49,7 @@ impl Icmpv6Builder {
             return None;
         }
 
-        let mut message_payload = PacketPayload::try_single(packet).ok()?;
-        if payload_len > 0 {
-            message_payload = message_payload.try_append(payload).ok()?;
-        }
+        let mut message_payload = payload.append_to(PacketPayload::try_single(packet).ok()?)?;
 
         let pseudo = ipv6_pseudo_header_checksum(src, dst, IpProtocol::Icmpv6, total_len as u32);
         let cksum = payload_checksum(&PacketPayloadView::new(&message_payload), pseudo);

@@ -8,7 +8,7 @@
 // =============================================================================
 
 use super::*;
-use crate::net::l3::delivery::IpDelivery;
+use crate::net::l3::delivery::{EchoData, IpDelivery};
 use crate::net::l3::ipv6::Ipv6IngressPacket;
 use crate::net::l4::tcp::tcp_rx::{TcpAddresses, process_tcp_window_on};
 use crate::net::runtime::NetRuntimeHandle;
@@ -56,18 +56,7 @@ impl NetworkStack {
                 if !ingress_config.icmp_echo_enabled {
                     return;
                 }
-                let Some(bounds) = crate::net::payload::OwnedPayloadBounds::checked(
-                    &payload,
-                    data_offset,
-                    data_len,
-                ) else {
-                    self.record_rx_error_on(ingress_if_id);
-                    return;
-                };
-                let Some(echo_data) = bounds
-                    .take_from(payload)
-                    .and_then(|window| window.into_payload().ok())
-                else {
+                let Some(echo_data) = EchoData::from_request(payload, data_offset, data_len) else {
                     self.record_rx_error_on(ingress_if_id);
                     return;
                 };
@@ -927,6 +916,95 @@ mod tests {
     use crate::net::l4::test_support::packet_fixture_with_data;
     use crate::net::l4::udp::UdpEndpoint;
     use crate::net::types::InterfaceScope;
+
+    #[test]
+    fn header_only_echo_v4_reaches_the_existing_egress_gate() {
+        use crate::net::l3::icmp::{IcmpEchoBuilder, IcmpEchoHeader};
+        use crate::net::security::firewall::{
+            FirewallAction, FirewallDirection, enable_in, set_default_policy_in,
+        };
+        use kernel_api::resource::net::PacketPayload;
+
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        let mut stack = NetworkStack::new_in(runtime);
+        let if_id = NetIfId(1);
+        let local = Ipv4Address::new([192, 0, 2, 2]);
+        let peer = Ipv4Address::new([192, 0, 2, 1]);
+        let mut config = NetworkConfig::default();
+        config.ipv4.address = local;
+        enable_in(runtime).unwrap();
+        set_default_policy_in(runtime, FirewallDirection::Egress, FirewallAction::Deny).unwrap();
+        let mut bytes = [0; IcmpEchoHeader::SIZE];
+        IcmpEchoBuilder::new(&mut bytes)
+            .unwrap()
+            .build_request(0x1234, 7)
+            .finalize();
+        for enabled in [false, true] {
+            config.icmp_echo_enabled = enabled;
+            stack.register_interface_state(if_id, config);
+            let counters = |stack: &NetworkStack| {
+                let stats = stack.interface_stats(if_id).unwrap();
+                (
+                    stats.rx_errors.load(Ordering::Relaxed),
+                    stats.rx_dropped.load(Ordering::Relaxed),
+                    stats.tx_packets.load(Ordering::Relaxed),
+                )
+            };
+            let (errors, dropped, sent) = counters(&stack);
+            let request = PacketPayload::try_single(packet_fixture_with_data(&bytes)).unwrap();
+            stack.process_icmp_payload(runtime, if_id, request, peer, local, 64, 1);
+            assert_eq!(
+                counters(&stack),
+                (errors, dropped + u64::from(enabled), sent)
+            );
+        }
+    }
+
+    #[test]
+    fn echo_v6_distinguishes_empty_and_nonempty_data_after_validation() {
+        use crate::net::l3::ipv4::data_checksum;
+        use crate::net::l3::ipv6::ipv6_pseudo_header_checksum;
+        use kernel_api::resource::net::PacketPayload;
+
+        let peer = Ipv6Address::parse_text("fe80::1").unwrap();
+        let local = Ipv6Address::parse_text("fe80::2").unwrap();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        for len in [8, 11] {
+            let mut bytes = [128, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3];
+            let pseudo = ipv6_pseudo_header_checksum(&peer, &local, IpProtocol::Icmpv6, len as u32);
+            let checksum = data_checksum(&bytes[..len], pseudo);
+            bytes[2..4].copy_from_slice(&checksum.to_be_bytes());
+            let process = |enabled| {
+                let request = PacketPayload::try_pair(
+                    packet_fixture_with_data(&bytes[..5]),
+                    packet_fixture_with_data(&bytes[5..len]),
+                )
+                .unwrap();
+                Icmpv6Processor::new(enabled).process_payload(request, peer, local, mac, 64, 1)
+            };
+            assert!(matches!(process(false), Icmpv6Result::Dropped));
+            let Icmpv6Result::SendEchoReply {
+                dst,
+                identifier,
+                sequence,
+                data,
+            } = process(true)
+            else {
+                panic!("valid unicast Echo Request");
+            };
+            assert_eq!((dst, identifier, sequence), (peer, 0x1234, 7));
+            match data {
+                EchoData::Empty => assert_eq!(len, 8),
+                EchoData::Bytes(payload) => {
+                    assert_eq!(len, 11);
+                    assert_eq!(
+                        PacketPayloadView::new(&payload).read_array::<3>(0),
+                        Some([1, 2, 3])
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn ipv4_echo_reply_completes_without_a_command_worker() {

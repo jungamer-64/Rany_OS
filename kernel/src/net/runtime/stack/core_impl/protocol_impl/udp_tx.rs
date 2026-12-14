@@ -22,11 +22,10 @@ impl NetworkStack {
             return Some(dst_ip);
         }
 
-        if let Some(state) = self.interfaces.get_mut(&if_id) {
-            state.redirect_cache.set_time(current_time);
-            if let Some(redirected_gateway) = state.redirect_cache.get(dst_ip) {
-                return Some(redirected_gateway);
-            }
+        let state = self.current_arp_state_mut(if_id)?;
+        state.redirect_cache.set_time(current_time);
+        if let Some(redirected_gateway) = state.redirect_cache.get(dst_ip) {
+            return Some(redirected_gateway);
         }
 
         if let Ok(Some(route)) =
@@ -134,11 +133,7 @@ impl NetworkStack {
         let next_hop = self
             .resolve_ipv4_next_hop_on(if_id, destination, config, now)
             .ok_or(NetworkError::NetworkUnreachable)?;
-        let state = self
-            .interfaces
-            .get_mut(&if_id)
-            .ok_or(NetworkError::NetworkUnreachable)?;
-        Ok(match state.arp.resolve(next_hop, now) {
+        Ok(match self.arp_resolve_on(if_id, next_hop, now)? {
             Some(mac) => Ipv4Neighbor::Resolved(mac),
             None => Ipv4Neighbor::Resolving(next_hop),
         })
@@ -149,7 +144,8 @@ impl NetworkStack {
         if_id: NetIfId,
         pending: PendingIpv4Packet,
     ) -> Result<IpSendOutcome, (NetworkError, PendingIpv4Payload)> {
-        let Some(state) = self.interfaces.get_mut(&if_id) else {
+        // Topology can change between the cache miss and queue admission.
+        let Some(state) = self.current_arp_state_mut(if_id) else {
             return Err((NetworkError::NetworkUnreachable, pending.payload));
         };
         let next_hop = pending.next_hop;
