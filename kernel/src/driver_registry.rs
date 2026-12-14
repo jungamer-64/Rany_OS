@@ -113,6 +113,24 @@ fn take_owned_irq_binding(
     Ok(entry.remove())
 }
 
+fn take_failed_irq_binding(
+    bindings: &mut BTreeMap<u8, IrqBinding>,
+    owner: crate::domain::DomainId,
+    vector: u8,
+    stop: &Arc<AtomicBool>,
+) -> Option<IrqBinding> {
+    use alloc::collections::btree_map::Entry;
+
+    let Entry::Occupied(entry) = bindings.entry(vector) else {
+        return None;
+    };
+    let binding = entry.get();
+    if binding.owner != owner || !Arc::ptr_eq(&binding.stop, stop) {
+        return None;
+    }
+    Some(entry.remove())
+}
+
 #[cfg(any(not(test), feature = "full_mm_tests", feature = "qemu-test-export"))]
 fn unbind_irq_for_owner(owner: crate::domain::DomainId, vector: u8) -> KapiResult<()> {
     let binding = {
@@ -154,6 +172,9 @@ pub(crate) fn bind_irq_for_current_domain(irq: u32, cookie: u64) -> KapiResult<(
         );
     }
 
+    // A later binding can reuse the owner, vector and cookie. Keep this
+    // binding's stop allocation alive until the spawn result is known.
+    let rollback = Arc::clone(&stop);
     if crate::task::spawn_in_domain(
         async move {
             let source = crate::task::interrupt_waker::InterruptSource::Irq(vector);
@@ -179,10 +200,13 @@ pub(crate) fn bind_irq_for_current_domain(irq: u32, cookie: u64) -> KapiResult<(
     )
     .is_err()
     {
-        IRQ_BINDINGS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&vector);
+        let removed = {
+            let mut bindings = IRQ_BINDINGS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            take_failed_irq_binding(&mut bindings, owner, vector, &rollback)
+        };
+        drop(removed);
         return Err(KapiError::ResourceExhausted);
     }
 
@@ -2163,6 +2187,39 @@ fn irq_binding_take_selects_only_the_live_owner() {
     ));
     assert_eq!(bindings.len(), 1);
     assert_eq!(bindings[&7].owner, other);
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn irq_bind_rollback_takes_only_the_matching_stop_owner() {
+    use crate::domain::DomainId;
+    use core::sync::atomic::Ordering;
+
+    let owner = DomainId::new(17);
+    let other = DomainId::new(23);
+    let mut bindings = BTreeMap::new();
+    for vector in [4, 7] {
+        bindings.insert(
+            vector,
+            IrqBinding {
+                owner,
+                stop: Arc::new(AtomicBool::new(false)),
+                cookie: 42,
+            },
+        );
+    }
+    let rollback = Arc::clone(&bindings[&4].stop);
+    let unrelated = Arc::clone(&bindings[&7].stop);
+    assert!(take_failed_irq_binding(&mut bindings, owner, 7, &rollback).is_none());
+    assert!(take_failed_irq_binding(&mut bindings, other, 4, &rollback).is_none());
+    assert_eq!(bindings.len(), 2);
+    let taken = take_failed_irq_binding(&mut bindings, owner, 4, &rollback).unwrap();
+    assert!(Arc::ptr_eq(&taken.stop, &rollback));
+    assert!(!taken.stop.load(Ordering::Relaxed));
+    assert!(take_failed_irq_binding(&mut bindings, owner, 4, &rollback).is_none());
+    assert_eq!(bindings.len(), 1);
+    assert!(Arc::ptr_eq(&bindings[&7].stop, &unrelated));
+    assert!(!unrelated.load(Ordering::Relaxed));
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
