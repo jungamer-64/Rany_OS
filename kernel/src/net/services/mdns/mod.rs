@@ -104,6 +104,21 @@ pub enum MdnsResult {
     InvalidPacket,
 }
 
+enum MessageKind {
+    Query,
+    Response,
+}
+
+// RFC 6762 §§6 and 6.7: legacy questions may use an ephemeral port.
+// Only responses are required to originate from the mDNS port.
+fn message_kind(flags: u16, source_port: u16) -> Option<MessageKind> {
+    if flags & 0x8000 == 0 {
+        Some(MessageKind::Query)
+    } else {
+        (source_port == MDNS_PORT).then_some(MessageKind::Response)
+    }
+}
+
 // ============================================================================
 // Structs
 // ============================================================================
@@ -348,7 +363,7 @@ impl MdnsService {
 
                     // 受信パケットを処理
                     if let MdnsResult::SendResponse { payload } =
-                        self.process_packet_on(packet, origin, received_ms / 1000)
+                        self.process_packet_on(packet, src.port(), origin, received_ms / 1000)
                     {
                         // The answer contains the address of this particular binding.
                         let deadline = received_ms.saturating_add(MDNS_RESPONDER_TURN_MS);
@@ -598,12 +613,13 @@ impl MdnsService {
         _ttl: u8,
         current_time: u64,
     ) -> MdnsResult {
-        self.process_packet_on(packet, None, current_time)
+        self.process_packet_on(packet, MDNS_PORT, None, current_time)
     }
 
     fn process_packet_on(
         &mut self,
         packet: PacketPayload,
+        source_port: u16,
         ingress: Option<CacheOrigin>,
         current_time: u64,
     ) -> MdnsResult {
@@ -617,6 +633,9 @@ impl MdnsService {
                 Some(bytes) => u16::from_be_bytes(bytes),
                 None => return MdnsResult::InvalidPacket,
             };
+            let Some(kind) = message_kind(flags, source_port) else {
+                return MdnsResult::Ignored;
+            };
             let qdcount = match view.read_array::<2>(4) {
                 Some(bytes) => u16::from_be_bytes(bytes) as usize,
                 None => return MdnsResult::InvalidPacket,
@@ -627,7 +646,7 @@ impl MdnsService {
             };
 
             let mut offset = DNS_HEADER_SIZE;
-            if flags & 0x8000 == 0 {
+            if matches!(kind, MessageKind::Query) {
                 // Query path: answer A/ANY IN questions targeting `<hostname>.local`.
                 for _ in 0..qdcount {
                     let Some((name, next_offset)) = decode_dns_name_range_view(&view, offset)
@@ -1206,6 +1225,37 @@ fn aggregate_fixture(answers: &[(u8, u32, &[u8])], complete: bool) -> PacketPayl
 
 #[cfg(test)]
 #[test]
+fn response_port_rule_preserves_legacy_questions() {
+    for port in [MDNS_PORT, 49152] {
+        assert!(matches!(
+            message_kind(MDNS_QUERY_FLAGS, port),
+            Some(MessageKind::Query)
+        ));
+    }
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let mut service = MdnsService::new_in(runtime, "fixture".into(), Ipv4Address::ANY);
+    let now = crate::task::current_tick() / 1000;
+    let address = [192, 0, 2, 1];
+    let name = DnsNormalizedName::parse_ascii("x.local").unwrap();
+    let answer = || aggregate_fixture(&[(b'x', 120, &address)], true);
+    assert!(matches!(
+        service.process_packet_on(answer(), 53, None, now),
+        MdnsResult::Ignored
+    ));
+    assert_eq!(lookup_host_in(runtime, &name), None);
+    assert!(matches!(
+        service.process_packet_on(answer(), MDNS_PORT, None, now),
+        MdnsResult::CacheUpdated
+    ));
+    assert_eq!(
+        lookup_host_in(runtime, &name),
+        Some(Ipv4Address::new(address))
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn aggregate_answers_apply_all_hosts_only_after_validation() {
     let aggregate = |ttl: u32, complete: bool| {
         aggregate_fixture(
@@ -1226,19 +1276,19 @@ fn aggregate_answers_apply_all_hosts_only_after_validation() {
     let first = Ipv4Address::new([192, 0, 2, 1]);
     let second = Ipv4Address::new([192, 0, 2, 2]);
     assert!(matches!(
-        service.process_packet_on(aggregate(120, true), None, now),
+        service.process_packet_on(aggregate(120, true), MDNS_PORT, None, now),
         MdnsResult::CacheUpdated
     ));
     assert_eq!(lookup_host_in(runtime, &x), Some(first));
     assert_eq!(lookup_host_in(runtime, &y), Some(second));
     assert_eq!(lookup_host_in(runtime, &name("v.local")), None);
     assert!(matches!(
-        service.process_packet_on(aggregate(0, false), None, now),
+        service.process_packet_on(aggregate(0, false), MDNS_PORT, None, now),
         MdnsResult::InvalidPacket
     ));
     assert_eq!(lookup_host_in(runtime, &x), Some(first));
     assert_eq!(lookup_host_in(runtime, &y), Some(second));
-    let _ = service.process_packet_on(aggregate(0, true), None, now);
+    let _ = service.process_packet_on(aggregate(0, true), MDNS_PORT, None, now);
     assert!(hosts_in(runtime).is_empty());
 }
 
@@ -1255,9 +1305,10 @@ fn goodbye_retires_only_its_address_in_either_order() {
         let mut service = MdnsService::new_in(runtime, "fixture".into(), Ipv4Address::ANY);
         let now = crate::task::current_tick() / 1000;
         let initial = aggregate_fixture(&[(b'x', 120, &old)], true);
-        let _ = service.process_packet_on(initial, None, now);
+        let _ = service.process_packet_on(initial, MDNS_PORT, None, now);
         assert_eq!(lookup_host_in(runtime, &name), Some(Ipv4Address::new(old)));
-        let result = service.process_packet_on(aggregate_fixture(&answers, true), None, now);
+        let result =
+            service.process_packet_on(aggregate_fixture(&answers, true), MDNS_PORT, None, now);
         assert!(matches!(result, MdnsResult::CacheUpdated));
         assert_eq!(
             lookup_host_in(runtime, &name),
@@ -1410,7 +1461,7 @@ fn one_shot_queries_expire_and_stay_on_the_requesting_link() {
     assert_eq!(fresh_query.name, name);
     let reply = aggregate_fixture(&[(b'x', 120, &[192, 0, 2, 1])], true);
     let now = crate::task::current_tick() / 1000;
-    let _ = service.process_packet_on(reply, current_origin(runtime), now);
+    let _ = service.process_packet_on(reply, MDNS_PORT, current_origin(runtime), now);
     assert_eq!(lookup_reply_in(runtime, &name, query.primary), None);
     assert_eq!(
         lookup_reply_in(runtime, &name, fresh_query.primary),
@@ -1525,7 +1576,7 @@ fn primary_socket_retires_queued_replies_on_link_epoch_not_dns_change() {
     // Resolver policy ages the cache, but leaves this socket and join intact.
     let answer = |host| aggregate_fixture(&[(host, 120, &[192, 0, 2, 42])], true);
     let now = crate::task::current_tick() / 1000;
-    let _ = service.process_packet_on(answer(b'z'), current_origin(runtime), now);
+    let _ = service.process_packet_on(answer(b'z'), MDNS_PORT, current_origin(runtime), now);
     assert_eq!(hosts_in(runtime).len(), 1);
     config.ipv4.dns = Some(Ipv4Address::new([192, 0, 2, 53]));
     m::set_interface_config_in(runtime, id, config).unwrap();
@@ -1610,7 +1661,7 @@ fn primary_responder_rebinds_on_failover_and_stops_without_an_address() {
     assert_eq!(service.local_ip, ip);
     let first = current_origin(runtime);
     assert!(matches!(
-        service.process_packet_on(answer(120), first, now),
+        service.process_packet_on(answer(120), MDNS_PORT, first, now),
         MdnsResult::CacheUpdated
     ));
     assert_eq!(lookup_host_in(runtime, &name), Some(peer));
@@ -1626,10 +1677,10 @@ fn primary_responder_rebinds_on_failover_and_stops_without_an_address() {
     assert_eq!(service.local_ip, ip);
     let second = current_origin(runtime);
     assert!(matches!(
-        service.process_packet_on(answer(120), second, now),
+        service.process_packet_on(answer(120), MDNS_PORT, second, now),
         MdnsResult::CacheUpdated
     ));
-    let _ = service.process_packet_on(answer(0), first, now);
+    let _ = service.process_packet_on(answer(0), MDNS_PORT, first, now);
     assert_eq!(lookup_host_in(runtime, &name), Some(peer));
     m::set_interface_link_state_in(runtime, b, m::LinkState::Down).unwrap();
     m::set_interface_link_state_in(runtime, b, m::LinkState::Up).unwrap();
@@ -1639,9 +1690,9 @@ fn primary_responder_rebinds_on_failover_and_stops_without_an_address() {
     );
     assert_eq!(service.local_ip, ip);
     assert_eq!(lookup_host_in(runtime, &name), None);
-    let _ = service.process_packet_on(answer(120), second, now);
+    let _ = service.process_packet_on(answer(120), MDNS_PORT, second, now);
     assert_eq!(lookup_host_in(runtime, &name), None);
-    let _ = service.process_packet_on(answer(120), current_origin(runtime), now);
+    let _ = service.process_packet_on(answer(120), MDNS_PORT, current_origin(runtime), now);
     assert_eq!(lookup_host_in(runtime, &name), Some(peer));
     m::set_interface_config_in(runtime, b, NetworkConfig::default()).unwrap();
     assert_eq!(lookup_host_in(runtime, &name), None);
