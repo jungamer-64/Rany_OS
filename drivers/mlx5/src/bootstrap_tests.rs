@@ -356,16 +356,10 @@ fn retirement_retry_preserves_released_progress_across_distinct_failures() {
 
 #[test]
 fn queue_ram_retry_resumes_the_failed_region_before_closing_the_suffix() {
-    use crate::error::Mlx5Error;
     use crate::queue_memory::QueueMemory;
-    use kernel_api::abi::driver::PackedPciLocation;
 
-    let mut registry = Registry::default();
-    let queue = DmaQueueIdentity::new(PackedPciLocation::new(0, 1, 0, 0), 3, 7).unwrap();
     let request = DmaAllocationRequest::new(4096, DmaDirection::Bidirectional).unwrap();
-    let mut memory =
-        QueueMemory::<3>::new(queue, core::array::from_fn(|_| registry.allocate(request)));
-    let mut close = || {
+    assert_unpublished_ram_retry([request; 3], QueueMemory::<3>::new, |memory| {
         // SAFETY: these CPU-only leases never entered a descriptor or device.
         #[expect(
             unsafe_code,
@@ -374,12 +368,25 @@ fn queue_ram_retry_resumes_the_failed_region_before_closing_the_suffix() {
         unsafe {
             memory.close_quiesced()
         }
-    };
+    });
+}
+
+pub(crate) fn assert_unpublished_ram_retry<M>(
+    requests: [DmaAllocationRequest; 3],
+    create: impl FnOnce(DmaQueueIdentity, [CpuDmaLease; 3]) -> M,
+    close: impl Fn(&mut M) -> crate::error::Mlx5Result<()>,
+) {
+    use crate::error::Mlx5Error;
+    use kernel_api::abi::driver::PackedPciLocation;
+
+    let mut registry = Registry::default();
+    let queue = DmaQueueIdentity::new(PackedPciLocation::new(0, 1, 0, 0), 3, 7).unwrap();
+    let mut memory = create(queue, requests.map(|request| registry.allocate(request)));
     let [prefix, middle, suffix] = registry.allocations.first_chunk::<3>().unwrap();
     middle.inner.lock().fail_close = true;
     for attempts in 1..=2 {
         assert_eq!(
-            close(),
+            close(&mut memory),
             Err(Mlx5Error::DmaLease(DmaLeaseError::IommuFailure))
         );
         assert_eq!(prefix.inner.lock().close_attempts, 1);
@@ -387,13 +394,13 @@ fn queue_ram_retry_resumes_the_failed_region_before_closing_the_suffix() {
         let retained = middle.inner.lock();
         assert_eq!(retained.state, State::UnmapFailed);
         assert_eq!(retained.close_attempts, attempts);
-        assert_eq!(retained.bytes.len(), request.byte_count().get());
+        assert_eq!(retained.bytes.len(), requests[1].byte_count().get());
         assert!(retained.abandoned.is_empty());
     }
 
     middle.inner.lock().fail_close = false;
-    close().unwrap();
-    close().unwrap();
+    close(&mut memory).unwrap();
+    close(&mut memory).unwrap();
     for (allocation, attempts) in [(prefix, 1), (middle, 3), (suffix, 1)] {
         let inner = allocation.inner.lock();
         assert_eq!(inner.state, State::Closed);

@@ -5,8 +5,8 @@
 
 use crate::error::{Mlx5Error, Mlx5Result};
 use kernel_api::dma::{
-    CpuDmaLease, DmaDeviceAddress, DmaDirection, DmaLeaseError, DmaQueueIdentity,
-    DmaQuiesceWitness, PreparedSharedDmaLease, SharedDmaLease, UnmapFailedDmaLease,
+    CpuDmaLease, DmaDeviceAddress, DmaDirection, DmaQueueIdentity, DmaQuiesceWitness,
+    PreparedSharedDmaLease, SharedDmaLease, UnmapFailedDmaLease,
 };
 
 enum Region {
@@ -16,7 +16,7 @@ enum Region {
         lease: SharedDmaLease,
         address: DmaDeviceAddress,
     },
-    UnmapFailed(UnmapFailedDmaLease, DmaLeaseError),
+    UnmapFailed(UnmapFailedDmaLease),
     Released,
 }
 
@@ -185,10 +185,10 @@ impl CommandMemory {
     pub(super) unsafe fn close_unpublished(&mut self) -> Mlx5Result<()> {
         for region in &mut self.regions {
             let owned = core::mem::replace(region, Region::Released);
-            let cpu = match owned {
-                Region::Cpu(cpu) => cpu,
+            let result = match owned {
+                Region::Cpu(cpu) => cpu.close(),
                 Region::Prepared(prepared) => match prepared.abort() {
-                    Ok(cpu) => cpu,
+                    Ok(cpu) => cpu.close(),
                     Err(error) => {
                         let (cause, prepared) = error.into_parts();
                         *region = Region::Prepared(prepared);
@@ -202,7 +202,7 @@ impl CommandMemory {
                         DmaQuiesceWitness::after_queue_quiesced(self.identity, lease.lease_id())
                     };
                     match lease.quiesce(witness) {
-                        Ok(cpu) => cpu,
+                        Ok(cpu) => cpu.close(),
                         Err(error) => {
                             let (cause, lease) = error.into_parts();
                             *region = Region::Shared { lease, address };
@@ -210,18 +210,48 @@ impl CommandMemory {
                         }
                     }
                 }
-                Region::UnmapFailed(lease, cause) => {
-                    *region = Region::UnmapFailed(lease, cause);
-                    return Err(Mlx5Error::DmaLease(cause));
-                }
+                // Resume the same unpublished lease's retirement without
+                // regaining CPU access or repeating preparation.
+                Region::UnmapFailed(lease) => lease.retry_close(),
                 Region::Released => continue,
             };
-            if let Err(error) = cpu.close() {
+            if let Err(error) = result {
                 let (cause, failed) = error.into_parts();
-                *region = Region::UnmapFailed(failed, cause);
+                *region = Region::UnmapFailed(failed);
                 return Err(Mlx5Error::DmaLease(cause));
             }
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unpublished_command_ram_retry_resumes_after_failed_preparation() {
+    use crate::bootstrap::{BootstrapDmaPlan, Mlx5QueueProfile};
+
+    let plan = BootstrapDmaPlan::new(Mlx5QueueProfile::default()).unwrap();
+    let queue_bytes = (1 << plan.command_log_size()) * crate::regs::cmd_entry::ENTRY_SIZE;
+    let mut requirements = plan.requirements();
+    crate::bootstrap_tests::assert_unpublished_ram_retry(
+        core::array::from_fn(|_| requirements.next().unwrap().request()),
+        |identity, leases| {
+            let mut memory = CommandMemory::new(identity.with_index(0), leases);
+            assert_eq!(
+                memory.prepare(queue_bytes),
+                Err(Mlx5Error::DmaLease(
+                    kernel_api::dma::DmaLeaseError::NotSupported
+                ))
+            );
+            memory
+        },
+        |memory| {
+            // SAFETY: the authority refuses shared preparation and this fixture
+            // has no command registers or other descriptor consumers.
+            #[expect(unsafe_code, reason = "no command address was published")]
+            unsafe {
+                memory.close_unpublished()
+            }
+        },
+    );
 }
