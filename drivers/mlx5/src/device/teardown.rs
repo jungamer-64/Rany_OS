@@ -10,7 +10,39 @@ use crate::cmd::queues::*; // queue-related command builders
 use crate::cmd::res::*; // resource-management commands (dealloc etc)
 use crate::defs::{CmdOpcode, MLX5_CMD_MBOX_SIZE};
 use crate::device::{DeviceState, Mlx5Device};
-use crate::error::Mlx5Result;
+use crate::error::{CommandFailure, Mlx5Result};
+
+enum TransportObject {
+    Tir(u32),
+    Tis(u32),
+    Rqt(u32),
+}
+
+impl TransportObject {
+    // Linux v6.12 mlx5_ifc.h:7820–7861, 7928–7947: each command and
+    // response is 16 bytes. The object number follows reserved/op_mod.
+    fn destroy(
+        self,
+        execute: impl FnOnce(CmdOpcode, &CmdMailbox, u32, u32) -> Result<(), CommandFailure>,
+    ) -> Result<(), CommandFailure> {
+        let mut input = CmdMailbox::zeroed();
+        let opcode = match self {
+            Self::Tir(number) => {
+                build_destroy_tir_input(&mut input, number);
+                CmdOpcode::DestroyTir
+            }
+            Self::Tis(number) => {
+                build_destroy_tis_input(&mut input, number);
+                CmdOpcode::DestroyTis
+            }
+            Self::Rqt(number) => {
+                build_destroy_rqt_input(&mut input, number);
+                CmdOpcode::DestroyRqt
+            }
+        };
+        execute(opcode, &input, 0x10, 0x10)
+    }
+}
 
 impl Mlx5Device {
     /// # Errors
@@ -285,44 +317,28 @@ impl Mlx5Device {
         self.execute_command(CmdOpcode::DestroyEq, &input, 0x10, 0x10)
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if the resource is invalid, still in use, or cannot be released.
-    pub unsafe fn destroy_tir_hw(&mut self, tirn: u32) -> Mlx5Result<()> {
+    fn destroy_transport_object(&mut self, object: TransportObject) -> Mlx5Result<()> {
         self.cmd
             .as_ref()
             .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        *in_mbox = CmdMailbox::zeroed();
-        in_mbox.write_be32(0x04, tirn & 0x00FF_FFFF);
-        self.execute_command(
-            CmdOpcode::DestroyTir,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
+        object.destroy(|opcode, input, in_len, out_len| {
+            self.execute_command(opcode, input, in_len, out_len)
+        })?;
         Ok(())
     }
 
     /// # Errors
     ///
     /// Returns an error if the resource is invalid, still in use, or cannot be released.
+    pub unsafe fn destroy_tir_hw(&mut self, tirn: u32) -> Mlx5Result<()> {
+        self.destroy_transport_object(TransportObject::Tir(tirn))
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if the resource is invalid, still in use, or cannot be released.
     pub unsafe fn destroy_tis_hw(&mut self, tisn: u32) -> Mlx5Result<()> {
-        self.cmd
-            .as_ref()
-            .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        *in_mbox = CmdMailbox::zeroed();
-        in_mbox.write_be32(0x04, tisn & 0x00FF_FFFF);
-        self.execute_command(
-            CmdOpcode::DestroyTis,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
-        Ok(())
+        self.destroy_transport_object(TransportObject::Tis(tisn))
     }
 
     /// # Errors
@@ -348,19 +364,7 @@ impl Mlx5Device {
     ///
     /// Returns an error if the resource is invalid, still in use, or cannot be released.
     pub unsafe fn destroy_rqt_hw(&mut self, rqtn: u32) -> Mlx5Result<()> {
-        self.cmd
-            .as_ref()
-            .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        build_destroy_rqt_input(in_mbox, rqtn);
-        self.execute_command(
-            CmdOpcode::DestroyRqt,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
-        Ok(())
+        self.destroy_transport_object(TransportObject::Rqt(rqtn))
     }
 
     /// # Errors
@@ -611,5 +615,55 @@ impl Mlx5Device {
         );
         self.execute_command(CmdOpcode::ModifyRq, in_mbox, 0x110, 0x10)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Mlx5Error;
+
+    #[test]
+    fn transport_destroy_submits_only_the_inline_ifc_command_and_preserves_outcomes() {
+        for (object, opcode, id, completion) in [
+            (
+                TransportObject::Tir(0x123456),
+                0x902,
+                [0x12, 0x34, 0x56],
+                Ok(()),
+            ),
+            (
+                TransportObject::Tis(0xabcdef),
+                0x914,
+                [0xab, 0xcd, 0xef],
+                Err(CommandFailure::Rejected(3)),
+            ),
+            (
+                TransportObject::Rqt(0xff0011),
+                0x918,
+                [0xff, 0x00, 0x11],
+                Err(CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout)),
+            ),
+            (
+                TransportObject::Tir(0xffffff),
+                0x902,
+                [0xff, 0xff, 0xff],
+                Err(CommandFailure::NotPublished(Mlx5Error::DeviceNotReady)),
+            ),
+        ] {
+            let mut submitted = false;
+            let result = object.destroy(|op, input, in_len, out_len| {
+                submitted = true;
+                assert_eq!(op as u16, opcode);
+                assert_eq!((in_len, out_len), (16, 16));
+                // The transport supplies opcode and UID, not op_mod or the ID.
+                assert_eq!(&input.data[..9], &[0; 9]);
+                assert_eq!(&input.data[9..12], &id);
+                assert_eq!(&input.data[12..16], &[0; 4]);
+                completion
+            });
+            assert!(submitted);
+            assert_eq!(result, completion);
+        }
     }
 }

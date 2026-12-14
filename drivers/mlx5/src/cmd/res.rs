@@ -268,7 +268,7 @@ pub fn parse_query_tis_output(out_mbox: &CmdMailbox) -> QueryTisInfo {
 /// DESTROY_TIS コマンド入力の構築
 pub fn build_destroy_tis_input(in_mbox: &mut CmdMailbox, tisn: u32) {
     *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, tisn & 0x00FF_FFFF);
+    in_mbox.write_be32(0x08, tisn & 0x00FF_FFFF);
 }
 
 /// CREATE_TIR コマンド入力の構築
@@ -335,7 +335,7 @@ pub fn parse_create_tir_output(out_mbox: &CmdMailbox) -> u32 {
 /// DESTROY_TIR コマンド入力の構築
 pub fn build_destroy_tir_input(in_mbox: &mut CmdMailbox, tirn: u32) {
     *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, tirn & 0x00FF_FFFF);
+    in_mbox.write_be32(0x08, tirn & 0x00FF_FFFF);
 }
 
 /// QUERY_SPECIAL_CONTEXTS コマンド入力の構築

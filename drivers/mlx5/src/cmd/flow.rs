@@ -315,7 +315,7 @@ pub fn parse_create_rqt_output(out_mbox: &CmdMailbox) -> u32 {
 /// DESTROY_RQT コマンド入力の構築
 pub fn build_destroy_rqt_input(in_mbox: &mut CmdMailbox, rqtn: u32) {
     *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, rqtn & 0x00FF_FFFF);
+    in_mbox.write_be32(0x08, rqtn & 0x00FF_FFFF);
 }
 
 #[cfg(test)]
