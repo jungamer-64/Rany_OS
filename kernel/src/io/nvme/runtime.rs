@@ -147,13 +147,16 @@ impl RuntimeQueueState {
         matches!(self.phase, RuntimeQueuePhase::Running)
     }
 
-    fn needs_poll(&self) -> bool {
-        self.can_submit()
-            || self.pending.iter().any(Option::is_some)
+    fn has_pending_route(&self) -> bool {
+        self.pending.iter().any(Option::is_some)
             || matches!(
                 &self.phase,
                 RuntimeQueuePhase::Faulted(RuntimeQueueFault::RouteCollision(Some(_)))
             )
+    }
+
+    fn needs_poll(&self) -> bool {
+        self.can_submit() || self.has_pending_route()
     }
 
     fn fault_cause(&self) -> Option<IoError> {
@@ -441,18 +444,22 @@ impl NvmeRuntime {
     }
 
     fn poll_queue(&self, queue_id: u16) -> Vec<DeviceCompletion> {
-        let mut completions = Vec::new();
         let Some(queue_index) = queue_id.checked_sub(1).map(usize::from) else {
-            return completions;
+            return Vec::new();
         };
         let Some(queue) = self
             .queues
             .get(queue_index)
             .filter(|queue| queue.queue_id == queue_id)
         else {
-            return completions;
+            return Vec::new();
         };
         let mut state = queue.lock();
+        // The same guard covers route admission, polling and fault rundown.
+        // Secure output space before consuming a CQE or taking a pending route.
+        let Some(mut completions) = prepare_completion_batch(state.has_pending_route()) else {
+            return Vec::new();
+        };
         if !state.can_submit() {
             finish_one_faulted_route(&mut state, &mut completions);
             return completions;
@@ -581,6 +588,16 @@ fn finish_completion(
             ))
         }
     }
+}
+
+// One poll can finish at most one route. Without one, leave the batch empty
+// but still poll a running queue to detect unexpected completions.
+fn prepare_completion_batch(has_route: bool) -> Option<Vec<DeviceCompletion>> {
+    let mut completions = Vec::new();
+    if has_route {
+        completions.try_reserve_exact(1).ok()?;
+    }
+    Some(completions)
 }
 
 fn finish_one_faulted_route(
@@ -801,6 +818,18 @@ impl PollHandler for NvmeQueuePoller {
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_batch_keeps_idle_polling_and_reserves_for_one_route() {
+        let state = RuntimeQueueState::with_depth(4).expect("small fixed table");
+        assert!(state.needs_poll());
+        assert!(!state.has_pending_route());
+        let idle = prepare_completion_batch(state.has_pending_route()).expect("idle poll");
+        assert_eq!(idle.capacity(), 0);
+        let batch = prepare_completion_batch(true).expect("one notification");
+        assert!(batch.is_empty());
+        assert!(batch.capacity() >= 1);
+    }
 
     #[test]
     fn a_fault_stops_submission_and_reports_its_machine_cause() {
