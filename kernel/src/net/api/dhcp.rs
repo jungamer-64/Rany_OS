@@ -184,23 +184,31 @@ pub(crate) async fn try_get_dhcp_state_in(
     Ok(command_future.await)
 }
 
+/// Read the worker's list snapshot locally only if submission fails. In
+/// particular, a worker that is still starting keeps this query pending.
 pub async fn list_dhcp_states_in(runtime: NetRuntimeHandle) -> alloc::vec::Vec<InterfaceDhcpState> {
     let (reply, command_future) =
         new_command_channel_in::<alloc::vec::Vec<InterfaceDhcpState>>(runtime);
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::ListDhcpStates { reply },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    match crate::net::runtime::command::send_command_in(runtime, event).await {
+        Ok(()) => command_future.await,
+        Err(_) => list_dhcp_states_snapshot_in(runtime),
+    }
 }
 
+/// Best-effort primary status, using the same selection as the worker if
+/// submission fails. An admitted query always waits for its own reply.
 pub async fn dhcp_state_in(runtime: NetRuntimeHandle) -> DhcpRuntimeState {
     let (reply, command_future) = new_command_channel_in::<DhcpRuntimeState>(runtime);
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::GetDhcpState { if_id: None, reply },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    match crate::net::runtime::command::send_command_in(runtime, event).await {
+        Ok(()) => command_future.await,
+        Err(_) => dhcp_state_snapshot_in(runtime),
+    }
 }
 
 /// 非同期DHCPリニューFuture

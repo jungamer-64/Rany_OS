@@ -732,6 +732,76 @@ fn interface_status_distinguishes_dispatch_failure_from_the_live_dhcp_snapshot()
     unregister_interface_runtime_in(runtime, if_id);
 }
 
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn unsubmitted_dhcp_list_and_primary_match_the_worker_on_two_interfaces() {
+    use super::v4::DhcpState;
+    use crate::net::api::dhcp::{dhcp_state_in, list_dhcp_states_in};
+    use crate::net::runtime::command::{ControlCommand, RuntimeCommand, new_command_channel_in};
+    use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
+    use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+    use core::pin::{Pin, pin};
+    use core::task::{Context, Waker};
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let register = |name, state| {
+        let id = manager::register_interface_in(runtime, name, PrimaryPreference::Auto).unwrap();
+        let config = NetworkConfig::default();
+        manager::set_interface_config_in(runtime, id, config).unwrap();
+        manager::set_interface_link_state_in(runtime, id, LinkState::Up).unwrap();
+        let interface = Arc::new(DhcpInterfaceRuntime::new(runtime, id, config.mac));
+        *interface.v4.state.lock().unwrap() = state;
+        runtime_state_for(runtime)
+            .interface_runtimes
+            .lock()
+            .ok()
+            .expect("DHCP registry")
+            .insert(id, interface);
+        id
+    };
+    let first = register("query-a", DhcpState::Selecting);
+    let primary = register("query-b", DhcpState::Requesting);
+    manager::set_primary_interface_in(runtime, primary).unwrap();
+
+    // There is no host CurrentCpu. Check real values before comparing each
+    // unsubmitted query to the command handler on this same runtime.
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(states) = pin!(list_dhcp_states_in(runtime)).poll(&mut cx) else {
+        panic!("unsubmitted list must not wait for a reply");
+    };
+    let Poll::Ready(selected) = pin!(dhcp_state_in(runtime)).poll(&mut cx) else {
+        panic!("unsubmitted primary query must not wait for a reply");
+    };
+    assert_eq!(states.len(), 2);
+    assert_eq!(selected.v4_state, "Requesting");
+    assert!(
+        states
+            .iter()
+            .any(|s| s.if_id == first.0 && s.state.v4_state == "Selecting")
+    );
+    assert!(
+        states
+            .iter()
+            .any(|s| s.if_id == primary.0 && s.state == selected)
+    );
+
+    let dispatch = |command| {
+        assert!(matches!(
+            RuntimeCommandHandler::new().dispatch(runtime, RuntimeCommand::Control(command), None),
+            EventHandleResult::Success
+        ));
+    };
+    let (reply, mut result) = new_command_channel_in(runtime);
+    dispatch(ControlCommand::ListDhcpStates { reply });
+    assert_eq!(Pin::new(&mut result).poll(&mut cx), Poll::Ready(states));
+    let (reply, mut result) = new_command_channel_in(runtime);
+    dispatch(ControlCommand::GetDhcpState { if_id: None, reply });
+    assert_eq!(Pin::new(&mut result).poll(&mut cx), Poll::Ready(selected));
+    unregister_interface_runtime_in(runtime, first);
+    unregister_interface_runtime_in(runtime, primary);
+}
+
 #[cfg(test)]
 #[test]
 fn unregister_revokes_the_interface_and_releases_its_owner() {
