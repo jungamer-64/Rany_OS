@@ -61,12 +61,23 @@ impl<T, const N: usize> MpscRingBuffer<T, N> {
         self.committed.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
     }
 
-    /// 現在の要素数を取得
+    /// コミット済みの要素数を返す。2つの位置は別々に読むため、
+    /// 並行操作中は概算であり、空き容量の予約には使えない。
     #[inline]
     pub fn len(&self) -> usize {
         let committed = self.committed.load(Ordering::Acquire);
         let tail = self.tail.load(Ordering::Acquire);
-        committed.wrapping_sub(tail) % N
+        Self::committed_len(committed, tail)
+    }
+
+    #[inline]
+    fn committed_len(committed: usize, tail: usize) -> usize {
+        // Both cursors wrap at N, not at the machine word boundary.
+        if committed >= tail {
+            committed - tail
+        } else {
+            N - (tail - committed)
+        }
     }
 
     /// 要素をプッシュ（複数プロデューサー対応）
@@ -214,6 +225,26 @@ impl<T, const N: usize> Drop for MpscRingBuffer<T, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn committed_len_follows_the_ring_modulus() {
+        fn check<const N: usize>() {
+            // LOOP_PROOF: mode=bounded; reason=Each tail position in the fixed test ring is visited once.;
+            for tail in 0..N {
+                // LOOP_PROOF: mode=bounded; reason=Each occupancy up to the fixed ring capacity is visited once.;
+                for expected in 0..N {
+                    let committed = (tail + expected) % N;
+                    let actual = MpscRingBuffer::<u8, N>::committed_len(committed, tail);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+        check::<2>();
+        check::<8>();
+        check::<129>();
+        check::<257>();
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
