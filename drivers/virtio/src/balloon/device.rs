@@ -114,6 +114,12 @@ enum Phase {
     Closed,
 }
 
+impl Phase {
+    fn is_closed(&self) -> bool {
+        matches!(self, Self::Closed)
+    }
+}
+
 /// A memory service retains this function, physical page leases and code through
 /// every accepted command and incomplete stop. IOMMU-protected queue RAM is
 /// independent of guest physical pages supplied to the balloon protocol.
@@ -419,7 +425,7 @@ impl VirtioBalloonDevice {
     /// # Errors
     /// Hardware/timer/page/unmap failures retain all unfinished resource owners.
     pub async fn stop(&mut self) -> Result<(), BalloonError> {
-        if matches!(self.phase, Phase::Closed) {
+        if self.phase.is_closed() {
             return Ok(());
         }
         let timer = timer()?;
@@ -508,7 +514,8 @@ impl VirtioBalloonDevice {
             Phase::Closed => return Ok(true),
             _ => return Err(BalloonError::Protocol),
         };
-        Ok(false)
+        // Once the zero report succeeds, no further timer wait is needed.
+        Ok(self.phase.is_closed())
     }
 }
 
@@ -640,6 +647,17 @@ fn deadline(now: u64) -> KapiResult<u64> {
 mod tests {
     use super::*;
     use exorust_sync::Mutex;
+
+    #[test]
+    fn stop_acknowledges_only_closed() {
+        let recovered = Phase::RecoveringPages { slot: PAGE_LIMIT };
+        assert!(!recovered.is_closed());
+        assert!(!Phase::RetiringInflate.is_closed());
+        assert!(!Phase::RetiringDeflate.is_closed());
+        assert!(!Phase::ReportingZero.is_closed());
+        assert!(Phase::Closed.is_closed());
+    }
+
     struct Provider {
         stage: u8,
         acknowledgements: u32,
