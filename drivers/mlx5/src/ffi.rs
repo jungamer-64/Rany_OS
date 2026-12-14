@@ -375,6 +375,7 @@ struct Mlx5StandaloneState {
     poll_failure: Option<kernel_api::service::time::TimerError>,
     interrupts_enabled: bool,
     next_sq: AtomicU32,
+    next_rq: usize,
     last_link_up: bool,
     tx_packets: u64,
     rx_packets: u64,
@@ -550,6 +551,17 @@ fn post_runtime_receive(
     runtime: AbiNetPortRuntime,
     rq_index: usize,
 ) -> Result<(), AbiError> {
+    // Never acquire a packet for a full ring or overwrite an owner retained
+    // after a failed completion. The same lock protects both cursor reads.
+    let slot = match state.device.rqs[rq_index].next_post_slot() {
+        Ok(slot) => usize::from(slot),
+        Err(Mlx5Error::NoResources) => return Err(AbiError::DeviceBusy),
+        Err(_) => return Err(AbiError::IoError),
+    };
+    if !matches!(state.rx_slots[rq_index].get(slot), Some(None)) {
+        state.device.state = crate::device::DeviceState::Error;
+        return Err(AbiError::IoError);
+    }
     let buffer = lease_runtime_rx_buffer(runtime)?;
     let region = buffer.device_region();
     let size = u32::try_from(region.writable_len).map_err(|_| AbiError::InvalidParam)?;
@@ -589,25 +601,33 @@ fn post_runtime_receive(
 fn refill_rx_ring(state: &mut Mlx5StandaloneState) -> Result<(), AbiError> {
     let runtime = state.runtime.ok_or(AbiError::NotInitialized)?;
     for rq_index in 0..state.rx_slots.len() {
-        for slot in 0..MLX5_WQ_DEPTH as usize {
-            if state.rx_slots[rq_index][slot].is_some() {
-                continue;
-            }
-            match post_runtime_receive(state, runtime, rq_index) {
-                Ok(()) => {}
-                Err(AbiError::DeviceBusy) => break,
-                Err(cause) => return Err(cause),
-            }
+        for _ in 0..state.rx_slots[rq_index].len() {
+            post_runtime_receive(state, runtime, rq_index)?;
         }
     }
     Ok(())
 }
 
-fn replenish_rx_slot(state: &mut Mlx5StandaloneState, runtime: AbiNetPortRuntime, rq_index: usize) {
-    if let Err(cause) = post_runtime_receive(state, runtime, rq_index) {
-        state.rx_errors = state.rx_errors.saturating_add(1);
-        log::warn!(target: "mlx5", "RX repost deferred at rq={rq_index}: {cause:?}");
+/// Replace up to one completion batch per queue plus one older deficit
+/// even under sustained load. The periodic poll retries without a new CQE.
+/// A scarce lease goes to a different first queue on each turn.
+fn refill_rx_turn(
+    count: usize,
+    first: usize,
+    mut post: impl FnMut(usize) -> Result<(), AbiError>,
+) -> Result<(), AbiError> {
+    for rq in (first..count).chain(0..first) {
+        for _ in 0..=MLX5_POLL_BATCH {
+            match post(rq) {
+                Ok(()) => {}
+                Err(AbiError::DeviceBusy | AbiError::ResourceExhausted | AbiError::OutOfMemory) => {
+                    break;
+                }
+                Err(cause) => return Err(cause),
+            }
+        }
     }
+    Ok(())
 }
 
 fn poll_rx_locked(state: &mut Mlx5StandaloneState, scratch: &mut Vec<crate::cq::CqeInfo>) {
@@ -665,7 +685,6 @@ fn poll_rx_locked(state: &mut Mlx5StandaloneState, scratch: &mut Vec<crate::cq::
                 // RQ counter and ended DMA; no initialized payload is claimed.
                 drop(unsafe { buffer.quiesce() });
                 state.rx_errors = state.rx_errors.saturating_add(1);
-                replenish_rx_slot(state, runtime, rq_index);
                 continue;
             }
             // SAFETY: CQ parsing acquired device writes and validated RQ/CQ,
@@ -682,7 +701,6 @@ fn poll_rx_locked(state: &mut Mlx5StandaloneState, scratch: &mut Vec<crate::cq::
             };
             let Some(layout) = AbiNetRxFrameLayout::whole_payload(completed.bytes().len()) else {
                 state.rx_errors = state.rx_errors.saturating_add(1);
-                replenish_rx_slot(state, runtime, rq_index);
                 continue;
             };
             let mut flags = 0;
@@ -698,8 +716,30 @@ fn poll_rx_locked(state: &mut Mlx5StandaloneState, scratch: &mut Vec<crate::cq::
             } else {
                 state.rx_errors = state.rx_errors.saturating_add(1);
             }
-            replenish_rx_slot(state, runtime, rq_index);
         }
+    }
+    let count = state.rx_slots.len();
+    if count == 0
+        || !matches!(
+            state.device.state,
+            crate::device::DeviceState::Active | crate::device::DeviceState::QueuesReady
+        )
+    {
+        return;
+    }
+    let first = state.next_rq;
+    state.next_rq = (first + 1) % count;
+    if let Err(cause) = refill_rx_turn(count, first, |rq| post_runtime_receive(state, runtime, rq))
+    {
+        if cause == AbiError::DeviceNotFound {
+            // The host closed lease admission during shutdown.
+            return;
+        }
+        // A hard posting failure must not be retried by the periodic worker.
+        // Retain outstanding descriptors for acknowledged device teardown.
+        state.device.state = crate::device::DeviceState::Error;
+        state.rx_errors = state.rx_errors.saturating_add(1);
+        log::error!(target: "mlx5", "RX refill stopped: {cause:?}");
     }
 }
 /// Completion delivery can fail after hardware completion. Retain the exact
@@ -813,19 +853,24 @@ fn poll_tx_locked(state: &mut Mlx5StandaloneState, scratch: &mut Vec<crate::cq::
 }
 
 fn poll_device_locked(state: &mut Mlx5StandaloneState) {
-    if let Err(cause) = state.device.process_events() {
-        log::error!(target: "mlx5", "event processing failed; resources retained: {cause:?}");
+    // Terminal failures retain all outstanding owners for stop. Keep the
+    // link notification retryable without re-entering the failed device.
+    if state.device.state != crate::device::DeviceState::Error {
+        if let Err(cause) = state.device.process_events() {
+            log::error!(target: "mlx5", "event processing failed; resources retained: {cause:?}");
+        }
+        let mut scratch = core::mem::take(&mut state.poll_scratch);
+        if state.device.state != crate::device::DeviceState::Error {
+            poll_rx_locked(state, &mut scratch);
+        }
+        if state.device.state != crate::device::DeviceState::Error {
+            poll_tx_locked(state, &mut scratch);
+        }
+        state.poll_scratch = scratch;
     }
-    let mut scratch = core::mem::take(&mut state.poll_scratch);
-    poll_rx_locked(state, &mut scratch);
-    poll_tx_locked(state, &mut scratch);
-    state.poll_scratch = scratch;
 
-    let link_up = state
-        .device
-        .port(0)
-        .map(|port| port.is_link_up())
-        .unwrap_or(false);
+    let link_up =
+        state.device.is_active() && state.device.port(0).is_some_and(|port| port.is_link_up());
     if link_up != state.last_link_up {
         if let Some(runtime) = state.runtime {
             // SAFETY: the owned runtime remains live through this callback.
@@ -1384,6 +1429,7 @@ impl AsyncDriver for Mlx5AsyncDriver {
                     poll_failure: None,
                     interrupts_enabled: true,
                     next_sq: AtomicU32::new(0),
+                    next_rq: 0,
                     last_link_up: false,
                     tx_packets: 0,
                     rx_packets: 0,
@@ -1401,7 +1447,11 @@ impl AsyncDriver for Mlx5AsyncDriver {
             let mut tx_slots = Vec::with_capacity(device.num_sqs());
             tx_slots.resize_with(device.num_sqs(), init_slot_ring::<TxLeaseRecord>);
             let mut rx_slots = Vec::with_capacity(device.num_rqs());
-            rx_slots.resize_with(device.num_rqs(), init_slot_ring::<RxLeaseRecord>);
+            for rq in &device.rqs {
+                let mut slots = Vec::with_capacity(rq.depth());
+                slots.resize_with(rq.depth(), || None);
+                rx_slots.push(slots);
+            }
 
             let last_link_up = device
                 .port(0)
@@ -1418,6 +1468,7 @@ impl AsyncDriver for Mlx5AsyncDriver {
                 poll_failure: None,
                 interrupts_enabled: true,
                 next_sq: AtomicU32::new(0),
+                next_rq: 0,
                 last_link_up,
                 tx_packets: 0,
                 rx_packets: 0,
@@ -1555,6 +1606,45 @@ mod tests {
     use super::*;
     use kernel_api::abi::driver::{AbiNetTxSegment, AbiNetTxSegments};
     use kernel_api::resource::net::PacketByteCount;
+
+    #[test]
+    fn deferred_refill_recovers_on_idle_polls_and_shares_scarce_leases() {
+        let mut holes = [2usize, 2, 2];
+        for turn in 0..3 {
+            let mut available = 1;
+            refill_rx_turn(holes.len(), turn, |rq| {
+                if available == 0 {
+                    return Err(AbiError::ResourceExhausted);
+                }
+                available -= 1;
+                holes[rq] -= 1;
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(holes, [1, 1, 1]);
+        // No new completions; only the previous deficits are outstanding.
+        refill_rx_turn(holes.len(), 0, |rq| {
+            holes[rq] = holes[rq].checked_sub(1).ok_or(AbiError::DeviceBusy)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(holes, [0, 0, 0]);
+    }
+
+    #[test]
+    fn refill_is_bounded_and_hard_errors_stop_publication() {
+        let mut posted = [0u32; 3];
+        let result = refill_rx_turn(posted.len(), 2, |rq| {
+            if rq == 0 {
+                return Err(AbiError::IoError);
+            }
+            posted[rq] += 1;
+            Ok(())
+        });
+        assert_eq!(result, Err(AbiError::IoError));
+        assert_eq!(posted, [0, 0, MLX5_POLL_BATCH + 1]);
+    }
 
     fn checked_segment(bytes: &[u8]) -> AbiNetTxSegment {
         AbiNetTxSegment::from_checked_parts(

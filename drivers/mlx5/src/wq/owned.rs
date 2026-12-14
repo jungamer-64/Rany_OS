@@ -363,6 +363,20 @@ impl ReceiveQueue {
             .prepare([ring, record, ring, record], |_, bytes| bytes.fill(0))
     }
 
+    /// The next legal producer slot, not just any hole in the owner table.
+    /// The caller keeps the device lock through lease acquisition and posting.
+    pub(crate) fn next_post_slot(&self) -> Mlx5Result<u16> {
+        let layout = self.layout.ok_or(Mlx5Error::DeviceNotReady)?;
+        let slot = match layout.wq_mode {
+            RxWqMode::Cyclic => (u32::from(self.producer) % self.depth) as u16,
+            RxWqMode::LinkedList => *self.free.front().ok_or(Mlx5Error::NoResources)?,
+        };
+        if self.pending[slot as usize].is_some() {
+            return Err(Mlx5Error::NoResources);
+        }
+        Ok(slot)
+    }
+
     pub(crate) fn post_recv(
         &mut self,
         address: u64,
@@ -378,16 +392,9 @@ impl ReceiveQueue {
             ));
         }
         let counter = self.producer;
-        let slot = match layout.wq_mode {
-            RxWqMode::Cyclic => (u32::from(counter) % self.depth) as u16,
-            RxWqMode::LinkedList => *self
-                .free
-                .front()
-                .ok_or(WorkSubmissionError::NotPublished(Mlx5Error::NoResources))?,
-        };
-        if self.pending[slot as usize].is_some() {
-            return Err(WorkSubmissionError::NotPublished(Mlx5Error::NoResources));
-        }
+        let slot = self
+            .next_post_slot()
+            .map_err(WorkSubmissionError::NotPublished)?;
         let region = if layout.rmpn.is_some() { 2 } else { 0 };
         let mut descriptor = [0; 64];
         if layout.has_next_segment {
