@@ -451,10 +451,15 @@ fn port_flags(device: &Mlx5Device) -> u32 {
     {
         flags |= NETDEV_FLAG_LINK_UP;
     }
-    if device.hca_caps().is_some_and(|caps| caps.csum_cap) {
-        flags |= NETDEV_FLAG_TX_CSUM_OFFLOAD | NETDEV_FLAG_RX_CSUM_OFFLOAD;
+    flags | checksum_offload_flags(device.hca_caps())
+}
+
+fn checksum_offload_flags(caps: Option<&crate::defs::HcaCaps>) -> u32 {
+    if caps.is_some_and(|caps| caps.csum_cap) {
+        NETDEV_FLAG_TX_CSUM_OFFLOAD | NETDEV_FLAG_RX_CSUM_OFFLOAD
+    } else {
+        0
     }
-    flags
 }
 
 fn tx_options_for_metadata(
@@ -1749,6 +1754,18 @@ mod tests {
     }
 
     #[test]
+    fn checksum_publication_requires_offload_support() {
+        let mut caps = crate::defs::HcaCaps::default();
+        assert_eq!(checksum_offload_flags(None), 0);
+        assert_eq!(checksum_offload_flags(Some(&caps)), 0);
+        caps.csum_cap = true;
+        assert_eq!(
+            checksum_offload_flags(Some(&caps)),
+            NETDEV_FLAG_TX_CSUM_OFFLOAD | NETDEV_FLAG_RX_CSUM_OFFLOAD
+        );
+    }
+
+    #[test]
     fn checksum_metadata_maps_ipv4_l3_and_l4_offload() {
         let mut bytes = [0u8; 64];
         bytes[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
@@ -1761,6 +1778,14 @@ mod tests {
             checksum_offset: 16,
             ..AbiNetTxMeta::default()
         };
+
+        assert!(matches!(
+            tx_options_for_metadata(segments, meta, false, bytes.len()),
+            Err(AbiError::NotSupported)
+        ));
+        let plain = tx_options_for_metadata(segments, AbiNetTxMeta::default(), false, bytes.len())
+            .expect("software-checksummed packet needs no hardware assist");
+        assert!(!plain.l3_cs && !plain.l4_cs);
 
         let options = tx_options_for_metadata(segments, meta, true, bytes.len())
             .expect("IPv4 checksum metadata should be accepted");

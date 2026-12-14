@@ -546,6 +546,29 @@ mod tests {
         assert_eq!(bytes[16 + wqe::eth::CS_FLAGS], 0x40);
         Ok(())
     }
+
+    #[test]
+    fn send_checksum_flags_distinguish_plain_and_offloaded_packets() -> Mlx5Result<()> {
+        let segments = [DmaSegment {
+            device_addr: 0x1000,
+            virt_addr: 0,
+            len: 64,
+        }];
+        let offload = TxOptions {
+            l3_cs: true,
+            l4_cs: true,
+            ..TxOptions::default()
+        };
+        // Linux v6.12 mlx5/qp.h: 16-byte control segment + eth.cs_flags at 4.
+        for capable in [false, true] {
+            let plain = encode_send(1, 0, 1, capable, &segments, TxOptions::default())?;
+            assert_eq!(plain[20], 0);
+        }
+        let assisted = encode_send(1, 0, 1, true, &segments, offload)?;
+        assert_eq!(assisted[20], 0xc0);
+        Ok(())
+    }
+
     #[test]
     fn send_validation_rejects_unrepresentable_device_extent_before_publication() {
         let segment = DmaSegment {

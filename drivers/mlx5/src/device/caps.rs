@@ -143,10 +143,15 @@ impl Mlx5Device {
     /// Returns an error if the request is invalid or the required device state cannot be read.
     pub unsafe fn query_and_set_hca_cap(&mut self) -> Mlx5Result<()> {
         log::info!(target: "mlx5", "Querying HCA Capabilities...");
+        // A post-INIT_HCA refresh is best effort. Even an early GENERAL
+        // failure must not carry pre-INIT checksum permission into new SQs.
+        Self::update_ethernet_caps(self.hca_caps.as_mut(), None);
         let general = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Current)?;
         let general_max = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Maximum)?;
         let cap_view = crate::structs::caps::HcaCapLayout::new(&general);
         let max_view = crate::structs::caps::HcaCapLayout::new(&general_max);
+        // GENERAL.eth_net_offloads advertises the page, not checksum support.
+        // Leave csum_cap at its disabled default until Ethernet Current succeeds.
         let mut caps = HcaCaps::default();
 
         log_hca_cap_page("QUERY_HCA_CAP(CUR)", &general);
@@ -174,7 +179,6 @@ impl Mlx5Device {
         caps.driver_version_cap = cap_view.driver_version();
         caps.vhca_state_cap = cap_view.vhca_state();
         caps.vport_group_manager = cap_view.vport_group_manager();
-        caps.csum_cap = cap_view.eth_net_offloads();
         caps.cqe_compression = cap_view.cqe_compression();
         caps.mkey_by_name = cap_view.mkey_by_name();
         caps.roce = cap_view.roce();
@@ -295,6 +299,7 @@ impl Mlx5Device {
     ///
     /// Returns an error if the request is invalid or the required device state cannot be read.
     pub unsafe fn query_hca_cap_ethernet(&mut self) -> Mlx5Result<()> {
+        Self::update_ethernet_caps(self.hca_caps.as_mut(), None);
         self.cmd.as_ref().ok_or(Mlx5Error::DeviceNotReady)?;
         let mut command_input = CmdMailbox::zeroed();
         let in_mbox = &mut command_input;
@@ -307,7 +312,19 @@ impl Mlx5Device {
         );
         self.execute_command(CmdOpcode::QueryHcaCap, in_mbox, 16, HCA_CAP_CMD_LEN)?;
 
-        let out_mbox = &*self.cmd_output;
+        Self::update_ethernet_caps(self.hca_caps.as_mut(), Some(&self.cmd_output));
+        Ok(())
+    }
+
+    fn update_ethernet_caps(caps: Option<&mut HcaCaps>, current: Option<&CmdMailbox>) {
+        let Some(out_mbox) = current else {
+            // Invalidate only checksum admission. Other cached limits retain
+            // their existing fallback policy if a refresh cannot complete.
+            if let Some(caps) = caps {
+                caps.csum_cap = false;
+            }
+            return;
+        };
         let cap_view = crate::structs::caps::EthOffloadsCapLayout::new(&out_mbox.data[0x10..]);
         let rss_en = cap_view.rss_ind_tbl_cap() != 0;
         let lro_en = cap_view.lro_cap();
@@ -323,14 +340,12 @@ impl Mlx5Device {
             cap_view.reg_umr_sq(),
         );
 
-        if let Some(caps) = self.hca_caps.as_mut() {
+        if let Some(caps) = caps {
             caps.rss_en = rss_en;
             caps.lro_en = lro_en;
             caps.csum_cap = csum_cap;
             caps.wqe_inline_mode = wqe_inline_mode;
         }
-
-        Ok(())
     }
 
     /// HCA Capabilities (MAX) の照会
@@ -371,6 +386,7 @@ impl Mlx5Device {
             );
         }
         self.query_hca_cap_ethernet()?;
+        // A later FLOW_TABLE failure does not undo a current Ethernet reply.
         self.query_hca_cap_flow_table()
     }
 
@@ -680,5 +696,37 @@ impl Mlx5Device {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_refresh_requires_a_fresh_ethernet_reply() {
+        let mut caps = HcaCaps {
+            csum_cap: true,
+            max_sq: 128,
+            wqe_inline_mode: 2,
+            ..HcaCaps::default()
+        };
+        // No accepted Current reply, even if the prior sweep succeeded.
+        Mlx5Device::update_ethernet_caps(Some(&mut caps), None);
+        assert!(!caps.csum_cap);
+        assert_eq!((caps.max_sq, caps.wqe_inline_mode), (128, 2));
+
+        // Linux v6.12 mlx5_ifc_query_hca_cap_out_bits: payload at 0x10;
+        // per_protocol_networking_offload_caps starts with csum, ..., lro.
+        let mut reply = CmdMailbox::zeroed();
+        reply.data[0x10] = 0x80;
+        Mlx5Device::update_ethernet_caps(Some(&mut caps), Some(&reply));
+        assert!(caps.csum_cap);
+        assert!(!caps.lro_en);
+
+        reply.data[0x10] = 0x20;
+        Mlx5Device::update_ethernet_caps(Some(&mut caps), Some(&reply));
+        assert!(!caps.csum_cap);
+        assert!(caps.lro_en);
     }
 }
