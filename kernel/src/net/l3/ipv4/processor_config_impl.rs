@@ -38,6 +38,11 @@ impl Ipv4Processor {
         self.config = config;
     }
 
+    /// A new link cannot inherit the previous path's MTU estimates.
+    pub(crate) fn reset_path_mtu(&mut self) {
+        self.pmtu_cache.entries.clear();
+    }
+
     /// Get Path MTU for a destination
     pub fn get_pmtu(&mut self, dst: Ipv4Address, current_time: u64) -> u16 {
         self.pmtu_cache.get(dst, current_time)

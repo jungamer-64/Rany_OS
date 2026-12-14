@@ -677,8 +677,10 @@ impl NetworkStack {
                 && state.link_epoch != entry.link_epoch
             {
                 // A down/up can coalesce into one active snapshot. Treat old
-                // reports, neighbors and queued datagrams as on actual down,
-                // before a changed address can issue a new ARP request.
+                // reports, path estimates, neighbors and queued datagrams as
+                // on actual down, before an address change can trigger ARP.
+                state.ipv4.reset_path_mtu();
+                state.ipv6_pmtu_cache = Ipv6PmtuCache::new(Ipv6PmtuCache::DEFAULT_MAX_ENTRIES);
                 state.igmp = IgmpProcessor::new(entry.config.ipv4.address);
                 state.arp = ArpProcessor::new(entry.config.mac, entry.config.ipv4.address);
                 state.arp_pending_queue = ArpPendingQueue::new();
@@ -1097,6 +1099,64 @@ impl NetworkStack {
             state.arp_pending_queue.expire(current_time);
         }
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn path_mtu_estimates_follow_the_link_epoch_of_each_interface() {
+    use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let activate = |name, suffix| {
+        let id = manager::register_interface_in(runtime, name, PrimaryPreference::Auto).unwrap();
+        let mut config = NetworkConfig {
+            mac: MacAddress::new([2, 0, 0, 0, 0, suffix]),
+            ipv6: Some(Ipv6Config::default()),
+            ..NetworkConfig::default()
+        };
+        config.ipv4.address = Ipv4Address::new([10, 0, suffix, 1]);
+        manager::set_interface_config_in(runtime, id, config).unwrap();
+        manager::set_interface_link_state_in(runtime, id, LinkState::Up).unwrap();
+        (id, config)
+    };
+    let (first, mut config) = activate("path-a", 1);
+    let (second, _) = activate("path-b", 2);
+    let mut stack = NetworkStack::new_in(runtime);
+    stack.refresh_interface_topology();
+    let original = stack.interfaces[&first].link_epoch;
+    let v4 = Ipv4Address::new([192, 0, 2, 5]);
+    let v6 = Ipv6Address::parse_text("2001:db8::5").unwrap();
+    let learn = |stack: &mut NetworkStack, id, mtu4, mtu6| {
+        let state = stack.interfaces.get_mut(&id).unwrap();
+        state.ipv4.update_pmtu(v4, mtu4, 100);
+        state.ipv6_pmtu_cache.update(v6, mtu6, 100);
+    };
+    let estimates = |stack: &mut NetworkStack, id| {
+        let mtu4 = stack.effective_ipv4_pmtu(id, v4, 100);
+        let state = stack.interfaces.get_mut(&id).unwrap();
+        (mtu4, state.ipv6_pmtu_cache.get(&v6, 100))
+    };
+    learn(&mut stack, first, 1200, 1300);
+    learn(&mut stack, second, 1150, 1350);
+    config.ipv4.dns = Some(Ipv4Address::new([10, 0, 1, 53]));
+    manager::set_interface_config_in(runtime, first, config).unwrap();
+    stack.refresh_interface_topology();
+    assert_eq!(stack.interfaces[&first].config.ipv4.dns, config.ipv4.dns);
+    assert_eq!(stack.interfaces[&first].link_epoch, original);
+    // A higher estimate must not replace a current path on the same link.
+    learn(&mut stack, first, 1400, 1450);
+    assert_eq!(estimates(&mut stack, first), (1200, 1300));
+
+    // The worker sees just one active snapshot, with no time for TTL expiry.
+    manager::set_interface_link_state_in(runtime, first, LinkState::Down).unwrap();
+    manager::set_interface_link_state_in(runtime, first, LinkState::Up).unwrap();
+    stack.refresh_interface_topology();
+    assert_ne!(stack.interfaces[&first].link_epoch, original);
+    assert_eq!(estimates(&mut stack, first), (1500, 1500));
+    assert_eq!(estimates(&mut stack, second), (1150, 1350));
+    learn(&mut stack, first, 1400, 1450);
+    assert_eq!(estimates(&mut stack, first), (1400, 1450));
 }
 
 #[cfg(feature = "qemu-test-export")]
