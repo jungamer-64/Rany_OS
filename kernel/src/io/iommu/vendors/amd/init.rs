@@ -245,6 +245,19 @@ fn select_ivhd_units(ivhds: &[IvhdInfo]) -> Result<Vec<&IvhdInfo>, IommuError> {
     Ok(selected)
 }
 
+fn copy_ivhd_device_entries(
+    entries: &[IvhdDeviceEntry],
+) -> Result<Vec<IvhdDeviceEntry>, IommuError> {
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(entries.len())
+        .map_err(|_| IommuError::OutOfMemory)?;
+    for entry in entries {
+        owned.push(entry.clone());
+    }
+    Ok(owned)
+}
+
 /// Collect AmdIommuUnit entries from parsed IVRS IVHD structures.
 fn collect_ivhd_units(
     ivrs_info: &acpi_driver::ivrs::IvrsInfo,
@@ -261,6 +274,7 @@ fn collect_ivhd_units(
         let max_addr_bits = super::registers::max_addr_bits(registers.extended_features());
         let registers =
             alloc::sync::Arc::try_new(registers).map_err(|_| IommuError::OutOfMemory)?;
+        let device_entries = copy_ivhd_device_entries(&ivhd.device_entries)?;
         units.push(AmdIommuUnit {
             segment: ivhd.pci_segment,
             base_addr: ivhd.iommu_base,
@@ -270,7 +284,7 @@ fn collect_ivhd_units(
             device_id: ivhd.device_id,
             iommu_info: ivhd.iommu_info,
             iommu_feature: ivhd.iommu_feature,
-            device_entries: ivhd.device_entries.clone(),
+            device_entries,
             max_addr_bits,
         });
     }
@@ -351,6 +365,32 @@ pub fn init_iommu_from_ivrs(ivrs: &[u8], _config: IommuConfig) -> Result<(), Iom
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn ivhd_device_copy_preserves_requester_order_and_aliases() {
+        let entries = [
+            IvhdDeviceEntry::Select {
+                devid: 0x0100,
+                flags: 1,
+            },
+            IvhdDeviceEntry::AliasRange {
+                start: 0x0110,
+                end: 0x0117,
+                alias: 0x0100,
+                flags: 2,
+            },
+            IvhdDeviceEntry::Range {
+                start: 0x0120,
+                end: 0x0127,
+                flags: 4,
+            },
+        ];
+        let owned = copy_ivhd_device_entries(&entries).unwrap();
+        assert_eq!(owned.as_slice(), &entries);
+        assert_ne!(owned.as_ptr(), entries.as_ptr());
+        assert!(copy_ivhd_device_entries(&[]).unwrap().is_empty());
+    }
 
     fn ivhd(block_type: u8, device_id: u16, iommu_base: u64) -> IvhdInfo {
         IvhdInfo {
