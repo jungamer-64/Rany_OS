@@ -846,12 +846,13 @@ extern "C" fn runtime_release_rx_buffer(runtime_cookie: u64, lease: *mut AbiRxLe
         return AbiErrorCode::InvalidParam as i32;
     };
     cookie.with_state(|state| {
-        match state
+        // Release the lease table lock before the buffer can return to its pool.
+        let claimed = state
             .rx_leases
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .claim(lease_id)
-        {
+            .claim(lease_id);
+        match claimed {
             Some(_) => AbiErrorCode::Success as i32,
             None => AbiErrorCode::InvalidParam as i32,
         }
