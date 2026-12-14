@@ -1122,6 +1122,17 @@ pub fn set_primary_interface_in(
     })
 }
 
+/// Read availability and link identity together, even if the stack replica
+/// has not yet applied a down/up cycle.
+pub(crate) fn operational_link_epoch_in(runtime: NetRuntimeHandle, if_id: NetIfId) -> Option<u64> {
+    with_manager_in(runtime, |manager| {
+        let iface = manager.get_interface(if_id)?;
+        iface.is_operational().then_some(iface.link_epoch)
+    })
+    .ok()
+    .flatten()
+}
+
 pub fn is_interface_operational_in(runtime: NetRuntimeHandle, if_id: NetIfId) -> bool {
     with_manager_in(runtime, |manager| {
         manager

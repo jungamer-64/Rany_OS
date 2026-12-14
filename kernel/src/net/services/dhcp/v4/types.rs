@@ -234,6 +234,8 @@ pub struct DhcpClient {
     pub(crate) xid: AtomicU32,
     pub(crate) lease: PoisonLock<Option<DhcpLease>>,
     pub(crate) offered_lease: PoisonLock<Option<DhcpLease>>,
+    // Valid with a current offer. Read and replace under the state lock.
+    pub(super) offered_link_epoch: AtomicU64,
     pub(crate) offered_probe_at: AtomicU64,
     pub(crate) last_declined: AtomicU32,
     pub(crate) last_released: AtomicU32,

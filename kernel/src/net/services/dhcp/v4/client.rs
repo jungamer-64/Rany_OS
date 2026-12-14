@@ -34,6 +34,7 @@ impl DhcpClient {
             xid: AtomicU32::new(0),
             lease: PoisonLock::new(None),
             offered_lease: PoisonLock::new(None),
+            offered_link_epoch: AtomicU64::new(0),
             offered_probe_at: AtomicU64::new(0),
             last_declined: AtomicU32::new(0),
             last_released: AtomicU32::new(0),
