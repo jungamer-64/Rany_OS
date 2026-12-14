@@ -193,6 +193,9 @@ impl IgmpProcessor {
 
     /// Leave a multicast group
     pub fn leave_group(&mut self, group_addr: Ipv4Address) -> Result<(), IgmpError> {
+        if group_addr == ALL_HOSTS_GROUP {
+            return Ok(()); // A socket may unsubscribe, but the interface cannot.
+        }
         // Find and remove the group
         let pos = self.groups.iter().position(|g| g.address == group_addr);
         match pos {
@@ -201,18 +204,15 @@ impl IgmpProcessor {
                 // Neither a pending join nor a query reply describes this group now.
                 self.pending_reports
                     .retain(|entry| entry.group_addr != group_addr);
-                // Send leave message (only if not all-hosts group)
-                if group_addr != ALL_HOSTS_GROUP {
-                    // Wire notification is best effort; local release must
-                    // not depend on allocating another report slot.
-                    let _ = queue_report(
-                        &mut self.pending_reports,
-                        PendingIgmpReportEntry::new(
-                            group_addr,
-                            PendingIgmpReportKind::LeaveStateChange,
-                        ),
-                    );
-                }
+                // Wire notification is best effort; local release must
+                // not depend on allocating another report slot.
+                let _ = queue_report(
+                    &mut self.pending_reports,
+                    PendingIgmpReportEntry::new(
+                        group_addr,
+                        PendingIgmpReportKind::LeaveStateChange,
+                    ),
+                );
                 Ok(())
             }
             None => Err(IgmpError::NotMember),
@@ -221,7 +221,9 @@ impl IgmpProcessor {
 
     /// Check if we are a member of a group
     pub fn is_member(&self, group_addr: Ipv4Address) -> bool {
-        self.groups.iter().any(|g| g.address == group_addr)
+        // RFC 2236 §6 / RFC 9776 §5: all-systems membership is permanent.
+        // Keep it out of the reportable groups and their query/retry timers.
+        group_addr == ALL_HOSTS_GROUP || self.groups.iter().any(|g| g.address == group_addr)
     }
 
     pub fn report_version(&self) -> IgmpReportVersion {
@@ -313,7 +315,9 @@ impl IgmpProcessor {
                 self.handle_report(group_addr, src_ip)
             }
             Some(IgmpType::LeaveGroup) => IgmpResult::Ignored,
-            Some(IgmpType::V3MembershipReport) => self.handle_v3_membership_report(data, src_ip),
+            Some(IgmpType::V3MembershipReport) => {
+                Self::parse_v3_membership_report(data).unwrap_or(IgmpResult::InvalidPacket)
+            }
             None => IgmpResult::UnknownType(msg_type),
         }
     }
@@ -328,7 +332,7 @@ impl IgmpProcessor {
         }
     }
 
-    fn decode_max_resp_code_ms(max_resp_code: u8) -> u64 {
+    fn decode_v3_max_resp_code_ms(max_resp_code: u8) -> u64 {
         (Self::decode_floating_code(max_resp_code) as u64) * 100
     }
 
@@ -340,15 +344,17 @@ impl IgmpProcessor {
         if data.total_len() == IGMP_HEADER_LEN {
             let group_addr = Ipv4Address::new(data.read_array::<4>(4)?);
             let max_resp = data.byte_at(1)?;
-            let delay_ms = if max_resp == 0 {
-                (DEFAULT_QUERY_RESPONSE_INTERVAL as u64) * 100
+            // RFC 9776 §7.2.1: an eight-byte query uses linear tenths
+            // across the entire v2 octet. Zero denotes the v1 default.
+            let tenths = if max_resp == 0 {
+                DEFAULT_QUERY_RESPONSE_INTERVAL
             } else {
-                Self::decode_max_resp_code_ms(max_resp)
+                max_resp
             };
             return Some(ParsedIgmpQuery {
                 group_addr,
                 max_resp_code: max_resp,
-                max_resp_delay_ms: delay_ms,
+                max_resp_delay_ms: u64::from(tenths) * 100,
                 version: IgmpReportVersion::V2,
                 num_sources: 0,
                 qrv: None,
@@ -380,7 +386,7 @@ impl IgmpProcessor {
         Some(ParsedIgmpQuery {
             group_addr,
             max_resp_code: max_resp,
-            max_resp_delay_ms: Self::decode_max_resp_code_ms(max_resp),
+            max_resp_delay_ms: Self::decode_v3_max_resp_code_ms(max_resp),
             version: IgmpReportVersion::V3,
             num_sources,
             qrv: (qrv != 0).then_some(qrv),
@@ -388,52 +394,35 @@ impl IgmpProcessor {
         })
     }
 
-    fn parse_v3_membership_report(data: PayloadSpanRef<'_>) -> Option<Vec<IgmpV3GroupRecord>> {
+    // RFC 9776 §5 and Appendix A.2: another member's v3 report must
+    // not suppress this host's reply. Validate every record but retain
+    // only the first group for the receive result, not a router's state.
+    fn parse_v3_membership_report(data: PayloadSpanRef<'_>) -> Option<IgmpResult> {
         if data.total_len() < IGMP_HEADER_LEN {
             return None;
         }
 
         let group_records = data.read_u16_be(6)? as usize;
         let mut offset = IGMP_HEADER_LEN;
-        let mut records = Vec::with_capacity(group_records.min(16));
+        let mut result = IgmpResult::Ignored;
 
-        for _ in 0..group_records {
-            if offset + 8 > data.total_len() {
-                return None;
-            }
-
-            let record_type = IgmpV3GroupRecordType::from_u8(data.byte_at(offset)?)?;
+        for index in 0..group_records {
+            IgmpV3GroupRecordType::from_u8(data.byte_at(offset)?)?;
             let aux_words = data.byte_at(offset + 1)? as usize;
             let num_sources = data.read_u16_be(offset + 2)? as usize;
-            let multicast_group = Ipv4Address::new(data.read_array::<4>(offset + 4)?);
-
-            let source_bytes = num_sources.checked_mul(4)?;
-            let aux_bytes = aux_words.checked_mul(4)?;
-            let record_len = 8usize.checked_add(source_bytes)?.checked_add(aux_bytes)?;
-            let sources_start = offset + 8;
-            let sources_end = sources_start.checked_add(source_bytes)?;
-            let next_offset = offset.checked_add(record_len)?;
-            if next_offset > data.total_len() || sources_end > data.total_len() {
+            if index == 0 {
+                result = IgmpResult::ReportReceived {
+                    group: Ipv4Address::new(data.read_array::<4>(offset + 4)?),
+                };
+            }
+            let words = num_sources.checked_add(aux_words)?;
+            offset = offset.checked_add(8)?.checked_add(words.checked_mul(4)?)?;
+            if offset > data.total_len() {
                 return None;
             }
-
-            let mut source_addresses = Vec::with_capacity(num_sources);
-            let mut src_offset = sources_start;
-            // LOOP_PROOF: mode=bounded; reason=Each source address advances src_offset by four bytes within the validated source range;
-            while src_offset < sources_end {
-                source_addresses.push(Ipv4Address::new(data.read_array::<4>(src_offset)?));
-                src_offset += 4;
-            }
-
-            records.push(IgmpV3GroupRecord {
-                record_type,
-                multicast_group,
-                source_addresses,
-            });
-            offset = next_offset;
         }
 
-        (offset == data.total_len()).then_some(records)
+        (offset == data.total_len()).then_some(result)
     }
 
     /// Handle a Membership Query
@@ -523,34 +512,11 @@ impl IgmpProcessor {
         }
     }
 
-    fn handle_v3_membership_report(
-        &mut self,
-        data: PayloadSpanRef<'_>,
-        _src_ip: Ipv4Address,
-    ) -> IgmpResult {
-        let Some(records) = Self::parse_v3_membership_report(data) else {
-            return IgmpResult::InvalidPacket;
-        };
-
-        for record in &records {
-            if record.record_type.indicates_active_membership() {
-                self.suppress_query_response_for_group(record.multicast_group);
-            }
-            let _ = record.source_addresses.len();
-        }
-
-        if let Some(first) = records.first() {
-            IgmpResult::ReportReceived {
-                group: first.multicast_group,
-            }
-        } else {
-            IgmpResult::Ignored
-        }
-    }
-
-    /// Handle a Membership Report from another host
+    /// Suppress duplicate legacy reports only in v2 compatibility mode.
     fn handle_report(&mut self, group_addr: Ipv4Address, _src_ip: Ipv4Address) -> IgmpResult {
-        self.suppress_query_response_for_group(group_addr);
+        if self.report_version == IgmpReportVersion::V2 {
+            self.suppress_query_response_for_group(group_addr);
+        }
         IgmpResult::ReportReceived { group: group_addr }
     }
 
@@ -653,5 +619,44 @@ impl IgmpProcessor {
         buffer[3] = (checksum & 0xff) as u8;
 
         Some(total_len)
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use kernel_api::resource::net::PacketPayload;
+
+    #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+    #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+    fn query_wire_version_selects_max_response_interval() {
+        // Check the decoded window itself, before the host samples a delay.
+        let window_ms = |len: usize, code| {
+            let mut query = [0; 12];
+            IgmpProcessor::build_message(
+                IgmpType::MembershipQuery,
+                code,
+                Ipv4Address::ANY,
+                &mut query,
+            )
+            .unwrap();
+            let payload =
+                PacketPayload::try_single(packet_fixture_with_data(&query[..len])).unwrap();
+            IgmpProcessor::parse_membership_query(PayloadSpanRef::from_payload(&payload))
+                .unwrap()
+                .max_resp_delay_ms
+        };
+        assert_eq!(window_ms(8, 0), 10_000); // v1
+        for (code, v2, v3) in [
+            (0x01, 100, 100),
+            (0x7f, 12_700, 12_700),
+            (0x80, 12_800, 12_800),
+            (0x81, 12_900, 13_600),
+            (0xff, 25_500, 3_174_400),
+        ] {
+            assert_eq!(window_ms(8, code), v2);
+            assert_eq!(window_ms(12, code), v3);
+        }
     }
 }

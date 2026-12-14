@@ -713,11 +713,16 @@ mod datagram_tests {
         assert!(other.try_recv().is_none());
         assert!(control.join_multicast_group_on(any.socket.socket_id(), a, mdns, 2));
         assert_eq!(ingress(b, mdns, 5354, false), rejected);
-        assert_eq!(
-            ingress(a, Ipv4Address::new([224, 0, 0, 1]), 5354, true),
-            rejected
-        );
+        let all_hosts = crate::net::l3::igmp::ALL_HOSTS_GROUP;
+        assert_eq!(ingress(a, all_hosts, 5354, true), rejected);
         assert!(any.try_recv().is_none());
+        let any_owner = any.socket.socket_id();
+        assert!(control.join_multicast_group_on(any_owner, a, all_hosts, 3));
+        assert_eq!(ingress(a, all_hosts, 5354, true), Ok(()));
+        assert!(matches!(any.try_recv(), Some((_, _, _, UdpPayload::Empty))));
+        assert_eq!(ingress(a, all_hosts, 5353, true), rejected);
+        assert!(control.leave_multicast_group(any_owner, all_hosts));
+        assert_eq!(ingress(a, all_hosts, 5354, true), rejected);
         assert_eq!(ingress(a, mdns, 5353, false), Ok(()));
         assert!(control.leave_multicast_group(owner, mdns));
         assert_eq!(ingress(a, mdns, 5353, false), rejected);

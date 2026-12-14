@@ -113,18 +113,6 @@ impl IgmpV3GroupRecordType {
             _ => None,
         }
     }
-
-    fn indicates_active_membership(self) -> bool {
-        matches!(
-            self,
-            Self::ModeIsInclude
-                | Self::ModeIsExclude
-                | Self::ChangeToIncludeMode
-                | Self::ChangeToExcludeMode
-                | Self::AllowNewSources
-                | Self::BlockOldSources
-        )
-    }
 }
 
 // ============================================================================
@@ -199,13 +187,6 @@ struct ParsedIgmpQuery {
     num_sources: u16,
     qrv: Option<u8>,
     qqic: Option<u8>,
-}
-
-#[derive(Debug)]
-struct IgmpV3GroupRecord {
-    record_type: IgmpV3GroupRecordType,
-    multicast_group: Ipv4Address,
-    source_addresses: Vec<Ipv4Address>,
 }
 
 // ============================================================================
@@ -341,8 +322,13 @@ pub(crate) mod tests {
     use crate::net::payload::GeneratedPacketWriter;
     #[cfg(feature = "qemu-test-export")]
     use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
-    #[cfg(feature = "qemu-test-export")]
     use kernel_api::resource::net::PacketPayload;
+
+    #[cfg(not(feature = "qemu-test-export"))]
+    fn test_payload(data: &[u8]) -> PacketPayload {
+        use crate::net::l4::test_support::packet_fixture_with_data;
+        PacketPayload::try_single(packet_fixture_with_data(data)).expect("nonempty IGMP fixture")
+    }
 
     #[cfg(feature = "qemu-test-export")]
     fn test_payload(data: &[u8]) -> PacketPayload {
@@ -378,6 +364,31 @@ pub(crate) mod tests {
     pub fn test_join_group() {
         let mut processor = IgmpProcessor::new(Ipv4Address::new([192, 168, 1, 100]));
         let group = Ipv4Address::new([224, 1, 2, 3]);
+
+        // 224.0.0.1 is already joined. Explicit subscriptions, queries
+        // and timer ticks must never generate IGMP traffic for this group.
+        assert!(processor.is_member(ALL_HOSTS_GROUP));
+        processor.join_group(ALL_HOSTS_GROUP).unwrap();
+        assert!(processor.take_pending_report_entries().is_empty());
+        let router = Ipv4Address::new([192, 168, 1, 1]);
+        for target in [Ipv4Address::ANY, ALL_HOSTS_GROUP] {
+            let mut query = [0; IGMP_HEADER_LEN];
+            IgmpProcessor::build_message(IgmpType::MembershipQuery, 1, target, &mut query).unwrap();
+            let result = processor.process_payload(&test_payload(&query), router);
+            if target == Ipv4Address::ANY {
+                assert_eq!(
+                    result,
+                    IgmpResult::GeneralQueryReceived { max_resp_time: 1 }
+                );
+            } else {
+                assert_eq!(result, IgmpResult::Ignored);
+            }
+        }
+        processor.update_time(UNSOLICITED_REPORT_INTERVAL);
+        assert!(processor.take_pending_report_entries().is_empty());
+        processor.leave_group(ALL_HOSTS_GROUP).unwrap();
+        assert!(processor.is_member(ALL_HOSTS_GROUP));
+        assert!(processor.take_pending_report_entries().is_empty());
 
         // Join should succeed
         assert!(processor.join_group(group).is_ok());
@@ -611,36 +622,72 @@ pub(crate) mod tests {
         test_v3_query_with_source_list_sets_delaying_member();
     }
 
-    #[cfg(feature = "qemu-test-export")]
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     pub fn test_report_suppression() {
-        let mut processor = IgmpProcessor::new(Ipv4Address::new([192, 168, 1, 100]));
+        use IgmpReportVersion::{V2, V3};
         let group = Ipv4Address::new([224, 1, 2, 3]);
-        processor.join_group(group).unwrap();
-        processor.take_pending_report_entries();
-
-        // Set up delaying state with timer
-        processor.groups[0].state = GroupState::DelayingMember;
-        processor.groups[0].timer = 5000;
-        processor.pending_reports.push(PendingIgmpReportEntry::new(
-            group,
-            PendingIgmpReportKind::QueryResponseCurrentState,
-        ));
-
-        // Receive report from another host
-        let mut report = [0u8; 8];
-        IgmpProcessor::build_report(group, &mut report);
-
-        let result =
-            processor.process_payload(&test_payload(&report), Ipv4Address::new([192, 168, 1, 200]));
-        assert!(matches!(result, IgmpResult::ReportReceived { .. }));
-
-        // Timer should be cancelled
-        assert_eq!(processor.groups[0].timer, 0);
-        assert_eq!(processor.groups[0].state, GroupState::IdleMember);
-
-        // Pending report should be removed
-        assert!(processor.pending_reports.is_empty());
-        test_v3_report_suppression_cancels_query_response();
+        let router = Ipv4Address::new([192, 168, 1, 1]);
+        let peer = Ipv4Address::new([192, 168, 1, 200]);
+        // Only a legacy report in legacy mode suppresses the host's reply.
+        for (mode, other, reply) in [
+            (V2, V2, false),
+            (V2, V3, true),
+            (V3, V3, true),
+            (V3, V2, true),
+        ] {
+            let mut processor = IgmpProcessor::new(Ipv4Address::new([192, 168, 1, 100]));
+            processor.join_group(group).unwrap();
+            processor.take_pending_report_entries();
+            // The v3 general query extends the v2 header with four zero bytes.
+            let mut query = [0; 12];
+            IgmpProcessor::build_message(
+                IgmpType::MembershipQuery,
+                1,
+                Ipv4Address::ANY,
+                &mut query,
+            )
+            .unwrap();
+            let len = if mode == V2 {
+                IGMP_HEADER_LEN
+            } else {
+                query.len()
+            };
+            assert_eq!(
+                processor.process_payload(&test_payload(&query[..len]), router),
+                IgmpResult::GeneralQueryReceived { max_resp_time: 1 }
+            );
+            assert_eq!(processor.report_version(), mode);
+            let mut report = [0; 16];
+            let len = match other {
+                V2 => IgmpProcessor::build_report(group, &mut report),
+                V3 => IgmpProcessor::build_v3_single_record_report(
+                    IgmpV3GroupRecordType::ModeIsExclude,
+                    group,
+                    &[],
+                    &mut report,
+                ),
+            }
+            .unwrap();
+            assert_eq!(
+                processor.process_payload(&test_payload(&report[..len]), peer),
+                IgmpResult::ReportReceived { group }
+            );
+            // Past every possible random delay, before the unsolicited retry.
+            processor.update_time(100);
+            let reports = processor.take_pending_report_entries();
+            if reply {
+                assert_eq!(
+                    reports,
+                    [PendingIgmpReportEntry::new(
+                        group,
+                        PendingIgmpReportKind::QueryResponseCurrentState
+                    )]
+                );
+            } else {
+                assert!(reports.is_empty());
+            }
+        }
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -677,7 +724,8 @@ pub(crate) mod tests {
         assert_eq!(processor.groups[0].unsolicited_reports_remaining, 0);
     }
 
-    #[cfg(feature = "qemu-test-export")]
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     pub fn test_v3_report_minimal_layout_accepted() {
         let mut processor = IgmpProcessor::new(Ipv4Address::new([192, 168, 1, 100]));
         let src = Ipv4Address::new([192, 168, 1, 1]);
@@ -697,7 +745,8 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg(feature = "qemu-test-export")]
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     pub fn test_v3_report_invalid_layout_rejected() {
         let mut processor = IgmpProcessor::new(Ipv4Address::new([192, 168, 1, 100]));
         let src = Ipv4Address::new([192, 168, 1, 1]);
@@ -717,6 +766,29 @@ pub(crate) mod tests {
             IgmpResult::InvalidPacket
         );
         test_v3_report_unknown_record_type_rejected();
+
+        // Walk past a source and an auxiliary word to validate the second
+        // record, even though only the first group is returned to the stack.
+        let mut report = [
+            0x22, 0, 0, 0, 0, 0, 0, 2, 1, 1, 0, 1, 239, 1, 2, 3, 192, 0, 2, 1, 0, 0, 0, 0, 2, 0, 0,
+            0, 239, 1, 2, 4,
+        ];
+        let checksum = compute_igmp_checksum(&report);
+        report[2..4].copy_from_slice(&checksum.to_be_bytes());
+        assert_eq!(
+            processor.process_payload(&test_payload(&report), src),
+            IgmpResult::ReportReceived {
+                group: Ipv4Address::new([239, 1, 2, 3])
+            }
+        );
+        report[27] = 1; // second record now promises one more source
+        report[2..4].fill(0);
+        let checksum = compute_igmp_checksum(&report);
+        report[2..4].copy_from_slice(&checksum.to_be_bytes());
+        assert_eq!(
+            processor.process_payload(&test_payload(&report), src),
+            IgmpResult::InvalidPacket
+        );
     }
 
     #[cfg(feature = "qemu-test-export")]
@@ -808,40 +880,6 @@ pub(crate) mod tests {
         assert_eq!(compute_igmp_checksum(&report[..len]), 0);
     }
 
-    #[cfg(feature = "qemu-test-export")]
-    fn test_v3_report_suppression_cancels_query_response() {
-        let mut processor = IgmpProcessor::new(Ipv4Address::new([192, 168, 1, 100]));
-        let group = Ipv4Address::new([224, 1, 2, 3]);
-        processor.join_group(group).unwrap();
-        processor.take_pending_report_entries();
-
-        processor.groups[0].state = GroupState::DelayingMember;
-        processor.groups[0].timer = 5000;
-        processor.pending_reports.push(PendingIgmpReportEntry::new(
-            group,
-            PendingIgmpReportKind::QueryResponseCurrentState,
-        ));
-
-        let mut report = [0u8; 32];
-        let len = IgmpProcessor::build_v3_single_record_report(
-            IgmpV3GroupRecordType::ModeIsExclude,
-            group,
-            &[],
-            &mut report,
-        )
-        .unwrap();
-
-        let result = processor.process_payload(
-            &test_payload(&report[..len]),
-            Ipv4Address::new([192, 168, 1, 200]),
-        );
-        assert!(matches!(result, IgmpResult::ReportReceived { .. }));
-        assert_eq!(processor.groups[0].timer, 0);
-        assert_eq!(processor.groups[0].state, GroupState::IdleMember);
-        assert!(processor.pending_reports.is_empty());
-    }
-
-    #[cfg(feature = "qemu-test-export")]
     fn test_v3_report_unknown_record_type_rejected() {
         let mut processor = IgmpProcessor::new(Ipv4Address::new([192, 168, 1, 100]));
         let src = Ipv4Address::new([192, 168, 1, 1]);
