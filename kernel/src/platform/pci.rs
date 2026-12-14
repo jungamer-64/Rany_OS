@@ -55,7 +55,34 @@ fn convert_bar_to_native(bar: Bar) -> crate::drivers::pci::Bar {
     }
 }
 
-pub fn from_native_device(dev: crate::drivers::pci::PciDeviceInfo) -> PciDeviceInfo {
+fn convert_capability((id, offset): (crate::drivers::pci::bus::CapabilityId, u8)) -> (u8, u8) {
+    (id as u8, offset)
+}
+
+pub fn from_native_device(mut dev: crate::drivers::pci::PciDeviceInfo) -> PciDeviceInfo {
+    let capabilities = core::mem::take(&mut dev.capabilities)
+        .into_iter()
+        .map(convert_capability)
+        .collect();
+    device_snapshot(&dev, capabilities)
+}
+
+/// Copy a retained function's metadata without consuming the pin's capability list.
+pub(crate) fn try_from_native_device(
+    dev: &crate::drivers::pci::PciDeviceInfo,
+) -> Result<PciDeviceInfo, alloc::collections::TryReserveError> {
+    let mut capabilities = Vec::new();
+    capabilities.try_reserve_exact(dev.capabilities.len())?;
+    for &capability in &dev.capabilities {
+        capabilities.push(convert_capability(capability));
+    }
+    Ok(device_snapshot(dev, capabilities))
+}
+
+fn device_snapshot(
+    dev: &crate::drivers::pci::PciDeviceInfo,
+    capabilities: Vec<(u8, u8)>,
+) -> PciDeviceInfo {
     PciDeviceInfo {
         segment: dev.segment,
         bdf: BdfAddress::new(dev.bdf.bus(), dev.bdf.device(), dev.bdf.function()),
@@ -73,11 +100,7 @@ pub fn from_native_device(dev: crate::drivers::pci::PciDeviceInfo) -> PciDeviceI
         interrupt_line: dev.interrupt_line,
         interrupt_pin: dev.interrupt_pin,
         bars: dev.bars.map(|bar| bar.map(convert_bar)),
-        capabilities: dev
-            .capabilities
-            .into_iter()
-            .map(|(cap, offset)| (cap as u8, offset))
-            .collect(),
+        capabilities,
         msi_cap_offset: dev.msi_cap_offset,
         msix_cap_offset: dev.msix_cap_offset,
         pcie_cap_offset: dev.pcie_cap_offset,
@@ -221,6 +244,47 @@ pub fn disable_intx(device: &PciDeviceInfo) -> kernel_api::KapiResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn borrowed_pci_snapshot_preserves_metadata_and_capability_order() {
+        let expected = PciDeviceInfo {
+            segment: 0,
+            bdf: BdfAddress::new(2, 1, 0),
+            vendor_id: VendorId(0x8086),
+            device_id: DeviceId(0x2668),
+            revision_id: 3,
+            class_code: ClassCode::new(0x04, 0x03, 0),
+            header_type: 0x80,
+            subsystem_vendor_id: 0x8086,
+            subsystem_id: 0x1234,
+            interrupt_line: 10,
+            interrupt_pin: 1,
+            bars: [
+                Some(Bar::Memory64 {
+                    base: 0x1_2000_0000,
+                    size: 0x2000,
+                    prefetchable: false,
+                }),
+                None,
+                Some(Bar::Io {
+                    base: 0x1000,
+                    size: 0x100,
+                }),
+                None,
+                None,
+                None,
+            ],
+            capabilities: alloc::vec![(0x10, 0x80), (0x05, 0x50), (0x11, 0x70)],
+            msi_cap_offset: Some(0x50),
+            msix_cap_offset: Some(0x70),
+            pcie_cap_offset: Some(0x80),
+            iommu_domain_id: Some(7),
+        };
+        let native = to_native_device(&expected);
+        assert_eq!(try_from_native_device(&native).unwrap(), expected);
+        assert_eq!(from_native_device(native), expected);
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]

@@ -80,7 +80,8 @@ fn acquire(domain: DomainId, request: PciMmioRequest) -> Result<Acquired, MmioAc
             MmioAcquireError::ResourceExhausted
         }
     })?;
-    let snapshot = crate::platform::pci::from_native_device(function.info().clone());
+    let snapshot = crate::platform::pci::try_from_native_device(function.info())
+        .map_err(|_| MmioAcquireError::OutOfMemory)?;
     let geometry = request
         .resolve(&snapshot)
         .map_err(MmioAcquireError::Request)?;
