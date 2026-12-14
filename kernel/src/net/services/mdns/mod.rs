@@ -108,13 +108,38 @@ pub struct MdnsResolvedHost {
     pub expiry_time: u64,
 }
 
-type PrimaryBinding = (NetIfId, Ipv4Address);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrimaryBinding {
+    if_id: NetIfId,
+    address: Ipv4Address,
+    link_epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponderBinding {
+    Primary(PrimaryBinding),
+    Explicit(Ipv4Address),
+}
+
+impl ResponderBinding {
+    fn scope(self) -> InterfaceScope {
+        match self {
+            Self::Primary(link) => InterfaceScope::Pinned(link.if_id),
+            Self::Explicit(_) => InterfaceScope::Any,
+        }
+    }
+}
+
 type CacheOrigin = (PrimaryBinding, u64);
 
 fn primary_binding(runtime: NetRuntimeHandle) -> Option<PrimaryBinding> {
     let link =
         crate::net::runtime::manager::primary_services_in(runtime, crate::task::current_tick())?;
-    (!link.ipv4.address.is_any()).then_some((link.if_id, link.ipv4.address))
+    (!link.ipv4.address.is_any()).then_some(PrimaryBinding {
+        if_id: link.if_id,
+        address: link.ipv4.address,
+        link_epoch: link.link_epoch,
+    })
 }
 
 // The responder owns one socket at a time. Keep a single bounded table,
@@ -198,7 +223,7 @@ impl MdnsService {
             };
             let socket = match crate::net::l4::udp::UdpEndpoint::bind_in(
                 self.runtime,
-                binding.0,
+                binding.scope(),
                 MDNS_PORT,
                 None,
             ) {
@@ -220,7 +245,7 @@ impl MdnsService {
             let result = self.serve(&socket, binding).await;
             // The socket owns the original join even when the route changed.
             if !socket.leave_multicast_group(MDNS_MULTICAST_GROUP).await
-                && !matches!(binding.0, InterfaceScope::Pinned(id) if matches!(
+                && !matches!(binding.scope(), InterfaceScope::Pinned(id) if matches!(
                     crate::net::runtime::manager::get_interface_in(self.runtime, id), Ok(None)
                 ))
             {
@@ -230,16 +255,15 @@ impl MdnsService {
         }
     }
 
-    fn binding(&mut self) -> Option<(InterfaceScope, Ipv4Address)> {
-        let scope = if self.follow_primary {
+    fn binding(&mut self) -> Option<ResponderBinding> {
+        if self.follow_primary {
             self.local_ip = Ipv4Address::ANY;
-            let (if_id, address) = primary_binding(self.runtime)?;
-            self.local_ip = address;
-            InterfaceScope::Pinned(if_id)
+            let link = primary_binding(self.runtime)?;
+            self.local_ip = link.address;
+            Some(ResponderBinding::Primary(link))
         } else {
-            InterfaceScope::Any
-        };
-        (!self.local_ip.is_any()).then_some((scope, self.local_ip))
+            (!self.local_ip.is_any()).then_some(ResponderBinding::Explicit(self.local_ip))
+        }
     }
 
     /// Responder loop over the joined socket; returns when the socket or the
@@ -247,7 +271,7 @@ impl MdnsService {
     async fn serve(
         &mut self,
         socket: &crate::net::l4::udp::UdpEndpoint,
-        binding: (InterfaceScope, Ipv4Address),
+        binding: ResponderBinding,
     ) -> Result<(), &'static str> {
         // LOOP_PROOF: mode=event; reason=The retained responder awaits datagrams with a timer and returns when the socket or timer can no longer provide service.;
         loop {
@@ -274,17 +298,20 @@ impl MdnsService {
                     .send(crate::net::l4::udp::UdpPayload::Data(payload), dst)
                     .await;
             }
-            // パケット受信を待機
-            let revision = self
-                .follow_primary
-                .then(|| dns_revision_in(self.runtime))
-                .flatten();
+            // Queued packets belong to the link that owned the socket, even
+            // after a down/up cycle with the same interface ID and address.
+            let origin = match binding {
+                ResponderBinding::Primary(link) => {
+                    dns_revision_in(self.runtime).map(|revision| (link, revision))
+                }
+                ResponderBinding::Explicit(_) => None,
+            };
             match crate::task::with_timeout(socket.recv(), 100).await {
                 crate::task::TimeoutResult::Completed(Ok((if_id, src, ttl, packet))) => {
                     if self.binding() != Some(binding) {
                         return Ok(());
                     }
-                    if matches!(binding.0, InterfaceScope::Pinned(id) if id != if_id) {
+                    if !binding.scope().matches_if(if_id) {
                         continue;
                     }
                     let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
@@ -308,7 +335,6 @@ impl MdnsService {
                     }
 
                     // 受信パケットを処理
-                    let origin = revision.map(|revision| ((if_id, binding.1), revision));
                     let result = self.process_packet_on(packet, origin, now);
 
                     match result {
@@ -1098,6 +1124,87 @@ fn goodbye_retires_only_its_address_in_either_order() {
 
 #[cfg(test)]
 #[test]
+fn primary_socket_retires_queued_replies_on_link_epoch_not_dns_change() {
+    use crate::net::l4::socket::find_udp_by_port_in;
+    use crate::net::l4::types::EndpointAddr;
+    use crate::net::l4::udp::{UdpEndpoint, UdpPayload};
+    use crate::net::runtime::{
+        manager as m,
+        stack::{NetworkConfig, NetworkStack},
+    };
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    use kernel_api::resource::net::PacketByteCount;
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    m::init_network_manager_in(runtime);
+    let id = m::register_interface_in(runtime, "first", m::PrimaryPreference::Auto).unwrap();
+    let mut config = NetworkConfig::default();
+    config.ipv4.address = Ipv4Address::new([192, 0, 2, 8]);
+    m::set_interface_config_in(runtime, id, config).unwrap();
+    m::set_interface_link_state_in(runtime, id, m::LinkState::Up).unwrap();
+    init_primary_in(runtime, "fixture".into());
+    let mut service = take_service_for_task_in(runtime).unwrap();
+    let old = service.binding().unwrap();
+    let endpoint = UdpEndpoint::bind_in(runtime, old.scope(), MDNS_PORT, None).unwrap();
+    let socket = find_udp_by_port_in(runtime, MDNS_PORT, id).unwrap();
+    let mut stack = NetworkStack::new_in(runtime);
+    stack.refresh_interface_topology();
+    assert!(stack.join_multicast_group_on(socket.socket_id(), id, MDNS_MULTICAST_GROUP, 1));
+
+    // Resolver policy ages the cache, but leaves this socket and join intact.
+    let answer = |host| aggregate_fixture(&[(host, 120, &[192, 0, 2, 42])], true);
+    let now = crate::task::current_tick() / 1000;
+    let _ = service.process_packet_on(answer(b'z'), current_origin(runtime), now);
+    assert_eq!(hosts_in(runtime).len(), 1);
+    config.ipv4.dns = Some(Ipv4Address::new([192, 0, 2, 53]));
+    m::set_interface_config_in(runtime, id, config).unwrap();
+    assert_eq!(service.binding(), Some(old));
+    assert!(hosts_in(runtime).is_empty());
+
+    let peer = EndpointAddr::new([192, 0, 2, 42], MDNS_PORT);
+    let backing = [b'x', b'y'].map(|host| {
+        let packet = answer(host);
+        let lease = packet.segments()[0]
+            .dma_region(0, PacketByteCount::new(1).unwrap())
+            .unwrap()
+            .backing_lease();
+        socket
+            .deliver_udp_payload(
+                id,
+                Some(MDNS_MULTICAST_GROUP),
+                peer,
+                255,
+                UdpPayload::Data(packet),
+            )
+            .unwrap();
+        lease
+    });
+    m::set_interface_link_state_in(runtime, id, m::LinkState::Down).unwrap();
+    m::set_interface_link_state_in(runtime, id, m::LinkState::Up).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        core::pin::pin!(service.serve(&endpoint, old))
+            .as_mut()
+            .poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(hosts_in(runtime).is_empty());
+    assert!(backing.iter().all(|lease| !lease.is_sole_retention()));
+    assert!(stack.leave_multicast_group(socket.socket_id(), MDNS_MULTICAST_GROUP));
+    drop(endpoint);
+    assert!(backing.iter().all(|lease| lease.is_sole_retention()));
+    assert!(find_udp_by_port_in(runtime, MDNS_PORT, id).is_none());
+
+    let fresh = service.binding().unwrap();
+    assert_eq!(fresh.scope(), old.scope());
+    assert_ne!(fresh, old);
+    let replacement = UdpEndpoint::bind_in(runtime, fresh.scope(), MDNS_PORT, None).unwrap();
+    assert!(replacement.try_recv().is_none());
+}
+
+#[cfg(test)]
+#[test]
 fn primary_responder_rebinds_on_failover_and_stops_without_an_address() {
     use crate::net::l4::test_support::packet_fixture_with_data;
     use crate::net::runtime::{manager as m, stack::NetworkConfig};
@@ -1126,7 +1233,11 @@ fn primary_responder_rebinds_on_failover_and_stops_without_an_address() {
     let b = add("second");
     crate::net::services::initialize_for_runtime(runtime);
     let mut service = take_service_for_task_in(runtime).unwrap();
-    assert_eq!(service.binding(), Some((InterfaceScope::Pinned(a), ip)));
+    assert_eq!(
+        service.binding().unwrap().scope(),
+        InterfaceScope::Pinned(a)
+    );
+    assert_eq!(service.local_ip, ip);
     let first = current_origin(runtime);
     assert!(matches!(
         service.process_packet_on(answer(120), first, now),
@@ -1138,7 +1249,11 @@ fn primary_responder_rebinds_on_failover_and_stops_without_an_address() {
     // The two links even share an address. Do not wait for the responder to rebind.
     assert_eq!(lookup_host_in(runtime, &name), None);
     assert!(hosts_in(runtime).is_empty());
-    assert_eq!(service.binding(), Some((InterfaceScope::Pinned(b), ip)));
+    assert_eq!(
+        service.binding().unwrap().scope(),
+        InterfaceScope::Pinned(b)
+    );
+    assert_eq!(service.local_ip, ip);
     let second = current_origin(runtime);
     assert!(matches!(
         service.process_packet_on(answer(120), second, now),
@@ -1148,7 +1263,11 @@ fn primary_responder_rebinds_on_failover_and_stops_without_an_address() {
     assert_eq!(lookup_host_in(runtime, &name), Some(peer));
     m::set_interface_link_state_in(runtime, b, m::LinkState::Down).unwrap();
     m::set_interface_link_state_in(runtime, b, m::LinkState::Up).unwrap();
-    assert_eq!(service.binding(), Some((InterfaceScope::Pinned(b), ip)));
+    assert_eq!(
+        service.binding().unwrap().scope(),
+        InterfaceScope::Pinned(b)
+    );
+    assert_eq!(service.local_ip, ip);
     assert_eq!(lookup_host_in(runtime, &name), None);
     let _ = service.process_packet_on(answer(120), second, now);
     assert_eq!(lookup_host_in(runtime, &name), None);
@@ -1162,7 +1281,7 @@ fn primary_responder_rebinds_on_failover_and_stops_without_an_address() {
     assert_eq!(service.binding(), None);
     set_local_ip_in(runtime, ip);
     service.drain_runtime_commands();
-    assert_eq!(service.binding(), Some((InterfaceScope::Any, ip)));
+    assert_eq!(service.binding(), Some(ResponderBinding::Explicit(ip)));
     let _ = service.process_packet_payload(answer(120), peer, 255, now);
     assert_eq!(lookup_host_in(runtime, &name), Some(peer));
     let _ = service.process_packet_payload(answer(0), peer, 255, now);

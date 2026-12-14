@@ -151,6 +151,7 @@ struct DhcpV4Settings {
 
 pub(crate) struct PrimaryServices {
     pub if_id: NetIfId,
+    pub link_epoch: u64,
     pub ipv4: Ipv4Config,
     pub v4: Option<Arc<LeaseDns<Ipv4Address>>>,
     pub v6: Option<Arc<LeaseDns<Ipv6Address>>>,
@@ -981,6 +982,7 @@ pub(crate) fn primary_services_in(runtime: NetRuntimeHandle, now: u64) -> Option
             .filter(|iface| iface.is_operational())?;
         Some(PrimaryServices {
             if_id: iface.if_id,
+            link_epoch: iface.link_epoch,
             ipv4: iface.config?.ipv4,
             v4: iface.dhcp_v4.as_ref().map(|lease| lease.dns.clone()),
             v6: iface.ipv6_discovery.lease_dns(now),
