@@ -22,13 +22,8 @@ pub struct DhcpV6Client {
     phase: PoisonLock<Phase>,
 }
 
-struct Server {
-    id: ServerId,
-    address: Ipv6Address,
-}
-
 struct Binding {
-    server: Server,
+    server: ServerId,
     lease: DhcpV6Lease,
     owner: manager::DhcpV6LeaseOwner,
 }
@@ -74,7 +69,7 @@ enum Phase {
     Soliciting(Exchange),
     Requesting {
         exchange: Exchange,
-        server: Server,
+        server: ServerId,
         offered: Ipv6Address,
     },
     Bound(Binding),
@@ -123,7 +118,7 @@ impl Phase {
                     },
                 ),
                 DhcpV6MessageType::Reply,
-            ) => exchange.xid == xid && expected.id.as_bytes() == server.as_bytes(),
+            ) => exchange.xid == xid && expected.as_bytes() == server.as_bytes(),
             _ => false,
         }
     }
@@ -131,7 +126,7 @@ impl Phase {
 
 enum ClientMessage<'a> {
     Solicit,
-    Request(&'a Server, Ipv6Address),
+    Request(&'a ServerId, Ipv6Address),
     Renew(&'a Binding),
     Rebind(&'a Binding),
     Release(&'a Binding),
@@ -148,7 +143,7 @@ impl ClientMessage<'_> {
         }
     }
 
-    fn server(&self) -> Option<&Server> {
+    fn server(&self) -> Option<&ServerId> {
         match self {
             Self::Request(server, _) => Some(server),
             Self::Renew(binding) | Self::Release(binding) => Some(&binding.server),
@@ -172,7 +167,7 @@ impl DhcpV6Client {
 
     #[inline]
     fn all_dhcp_servers_multicast() -> Ipv6Address {
-        // RFC 8415: All_DHCP_Relay_Agents_and_Servers = ff02::1:2
+        // RFC 9915 §7.1: All_DHCP_Relay_Agents_and_Servers = ff02::1:2
         Ipv6Address::new([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2])
     }
 
@@ -246,7 +241,7 @@ impl DhcpV6Client {
         }
         option(bytes, &mut offset, 1, &self.duid);
         if let Some(server) = request.server() {
-            option(bytes, &mut offset, 2, server.id.as_bytes());
+            option(bytes, &mut offset, 2, server.as_bytes());
         }
         let mut ia = [0; 40];
         ia[..4].copy_from_slice(&self.iaid.to_be_bytes());
@@ -273,15 +268,26 @@ impl DhcpV6Client {
         offset
     }
 
+    fn prepare_send(
+        &self,
+        bytes: &mut [u8; 256],
+        exchange: &Exchange,
+        request: &ClientMessage<'_>,
+    ) -> (Ipv6Address, usize) {
+        // RFC 9915 §§14, 21.12: use link multicast even for one selected
+        // server. Option 2 carries its DUID; the responder may be a relay.
+        (
+            Self::all_dhcp_servers_multicast(),
+            self.encode(bytes, exchange, request),
+        )
+    }
+
     fn send(&self, exchange: &Exchange, request: ClientMessage<'_>) -> Result<(), &'static str> {
         let src = self
             .get_link_local()
             .ok_or("No assigned link-local address")?;
-        let dst = request
-            .server()
-            .map_or_else(Self::all_dhcp_servers_multicast, |server| server.address);
         let mut bytes = [0; 256];
-        let len = self.encode(&mut bytes, exchange, &request);
+        let (dst, len) = self.prepare_send(&mut bytes, exchange, &request);
         let mut packet = alloc_packet_with_headroom_in(self.runtime, len, DEFAULT_PACKET_HEADROOM)
             .ok_or("Failed to allocate DHCPv6 payload")?;
         packet.data_mut().copy_from_slice(&bytes[..len]);
@@ -294,7 +300,7 @@ impl DhcpV6Client {
     pub(crate) fn receive(
         &self,
         payload: PacketPayload,
-        src: Ipv6Address,
+        _src: Ipv6Address,
         now: u64,
     ) -> Result<(), ResponseError> {
         let response = Response::parse(&payload, &self.duid, self.iaid, now)?;
@@ -309,10 +315,6 @@ impl DhcpV6Client {
             Response::Advertise {
                 server, address, ..
             } => {
-                let server = Server {
-                    id: server,
-                    address: src,
-                };
                 let exchange = Exchange::begin(now).map_err(ResponseError::PrepareRequest)?;
                 self.send(&exchange, ClientMessage::Request(&server, address))
                     .map_err(ResponseError::PrepareRequest)?;
@@ -342,10 +344,7 @@ impl DhcpV6Client {
                 )
                 .map_err(ResponseError::ApplyLease)?;
                 *phase = Phase::Bound(Binding {
-                    server: Server {
-                        id: server,
-                        address: src,
-                    },
+                    server,
                     lease,
                     owner,
                 });
@@ -567,14 +566,11 @@ pub(crate) mod tests {
         bytes
     }
 
-    fn server(id: &[u8]) -> Server {
-        Server {
-            id: ServerId::parse(crate::net::payload::PayloadSpanRef::from_payload(&payload(
-                id,
-            )))
-            .unwrap(),
-            address: SERVER,
-        }
+    fn server(id: &[u8]) -> ServerId {
+        ServerId::parse(crate::net::payload::PayloadSpanRef::from_payload(&payload(
+            id,
+        )))
+        .unwrap()
     }
 
     fn phase(client: &DhcpV6Client) -> crate::sync::poison_lock::PoisonLockGuard<'_, Phase> {
@@ -1063,7 +1059,7 @@ pub(crate) mod tests {
         *phase(&client) = Phase::Rebinding(exchange(), binding);
         client.receive(payload(&other), SERVER, 1002).unwrap();
         let phase = phase(&client);
-        assert_eq!(phase.binding().unwrap().server.id.as_bytes(), OTHER_ID);
+        assert_eq!(phase.binding().unwrap().server.as_bytes(), OTHER_ID);
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -1140,6 +1136,45 @@ pub(crate) mod tests {
         failed_lease_application_preserves_the_exchange();
     }
 
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    #[test]
+    fn client_multicasts_all_five_messages_and_selects_a_server_only_by_duid() {
+        let client = interface();
+        bind_with_dns(&client);
+        let phase = phase(&client);
+        let binding = phase.binding().unwrap();
+        let offered_by = server(&OTHER_ID);
+        for (message, kind, expected_id, size) in [
+            (ClientMessage::Solicit, 1, None, 50),
+            (
+                ClientMessage::Request(&offered_by, ADDRESS),
+                3,
+                Some(OTHER_ID),
+                88,
+            ),
+            (ClientMessage::Renew(binding), 5, Some(SERVER_ID), 88),
+            (ClientMessage::Rebind(binding), 6, None, 78),
+            (ClientMessage::Release(binding), 8, Some(SERVER_ID), 78),
+        ] {
+            let mut bytes = [0; 256];
+            let (dst, len) = client.prepare_send(&mut bytes, &exchange(), &message);
+            assert_eq!(
+                dst.octets(),
+                [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2]
+            );
+            assert_eq!((bytes[0], len), (kind, size));
+            if let Some(id) = expected_id {
+                assert_eq!(&bytes[18..22], &[0, 2, 0, 6]);
+                assert_eq!(&bytes[22..28], &id);
+            } else {
+                // IA_NA follows Client ID immediately; there is no Server ID.
+                assert_eq!(&bytes[18..20], &[0, 3]);
+            }
+        }
+    }
+
+    // Retain the registered guest case name. The selected server's DUID,
+    // not its source IP, identifies the destination of a Renew.
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     pub fn test_renew_uses_known_server_address_for_dst() {
         let client = interface();
@@ -1148,10 +1183,14 @@ pub(crate) mod tests {
         let binding = phase.binding().unwrap();
         let renew = ClientMessage::Renew(binding);
         let rebind = ClientMessage::Rebind(binding);
-        assert_eq!(renew.server().unwrap().address, SERVER);
+        assert_eq!(renew.server().unwrap().as_bytes(), &SERVER_ID);
         assert!(rebind.server().is_none());
         let mut bytes = [0; 256];
-        let len = client.encode(&mut bytes, &exchange(), &renew);
+        let (dst, len) = client.prepare_send(&mut bytes, &exchange(), &renew);
+        assert_eq!(
+            dst.octets(),
+            [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2]
+        );
         assert_eq!(bytes[0], 5);
         assert_eq!(&bytes[22..28], &SERVER_ID);
         assert_initial_options(&bytes[72..len]);
