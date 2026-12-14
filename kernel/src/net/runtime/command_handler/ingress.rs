@@ -415,7 +415,8 @@ impl RuntimeCommandHandler {
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 #[test]
-fn reassembled_ipv6_rechecks_the_destination_after_address_expiry() {
+fn direct_and_reassembled_ipv6_recheck_the_destination_after_address_expiry() {
+    use crate::net::l2::ethernet::{EtherType, EthernetFrameMut, EthernetHeader};
     use crate::net::l3::ipv6::{
         Ipv6Address, Ipv6Config, Ipv6PacketMut, address_state::AddressLifetimes,
     };
@@ -430,6 +431,7 @@ fn reassembled_ipv6_rechecks_the_destination_after_address_expiry() {
         FirewallAction, FirewallDirection, set_default_policy_in,
     };
     use crate::net::types::InterfaceScope;
+    use core::sync::atomic::Ordering;
     use kernel_api::service::netdev::TxDeviceOutcome;
 
     let runtime = crate::net::runtime::context::tests::runtime_fixture();
@@ -445,16 +447,19 @@ fn reassembled_ipv6_rechecks_the_destination_after_address_expiry() {
     set_default_policy_in(runtime, FirewallDirection::Ingress, FirewallAction::Allow).unwrap();
     let local = Ipv6Address::parse_text("2001:db8::1").unwrap();
     let peer = Ipv6Address::parse_text("2001:db8::2").unwrap();
-    let lifetimes = AddressLifetimes::new(0, 2, 3).unwrap();
-    manager::stage_dhcp_ipv6_in(runtime, if_id, local, lifetimes, 0, &[], &[]).unwrap();
-    let (receipt, reporter) = TxReceipt::reserve().unwrap();
-    let event = DadEvent::Reserve {
-        nonce: [1; 6],
-        receipt,
+    let assign = |now| {
+        let lifetimes = AddressLifetimes::new(now, 2, 3).unwrap();
+        manager::stage_dhcp_ipv6_in(runtime, if_id, local, lifetimes, now, &[], &[]).unwrap();
+        let (receipt, reporter) = TxReceipt::reserve().unwrap();
+        let event = DadEvent::Reserve {
+            nonce: [1; 6],
+            receipt,
+        };
+        assert!(manager::update_ipv6_dad_in(runtime, if_id, local, event).unwrap());
+        reporter.finish(TxDeviceOutcome::Transmitted, now);
+        manager::maintain_ipv6_in(runtime, now + 1000).unwrap();
     };
-    assert!(manager::update_ipv6_dad_in(runtime, if_id, local, event).unwrap());
-    reporter.finish(TxDeviceOutcome::Transmitted, 0);
-    manager::maintain_ipv6_in(runtime, 1000).unwrap();
+    assign(0);
 
     let mut stack = NetworkStack::new_in(runtime);
     let socket = UdpEndpoint::bind_in(runtime, InterfaceScope::Pinned(if_id), 8080, None).unwrap();
@@ -471,6 +476,18 @@ fn reassembled_ipv6_rechecks_the_destination_after_address_expiry() {
         .payload_mut()
         .copy_from_slice(b"\x30\x39\x1f\x90\x00\x10\xa8\xe8rejoined");
     packet.finalize(16);
+    let mut frame = [0; EthernetHeader::SIZE + 56];
+    EthernetFrameMut::new(&mut frame)
+        .unwrap()
+        .set_destination(config.mac)
+        .set_source(MacAddress::new([2, 0, 0, 0, 0, 2]))
+        .set_ether_type(EtherType::Ipv6)
+        .payload_mut()
+        .copy_from_slice(&bytes);
+    let direct = |stack: &mut NetworkStack| {
+        handler.receive_frame(runtime, if_id, packet_fixture_with_data(&frame), stack);
+        socket.try_recv()
+    };
     for now in [1000, 2000, 3000] {
         let payload = PacketPayload::try_pair(
             packet_fixture_with_data(&bytes[..48]),
@@ -480,8 +497,28 @@ fn reassembled_ipv6_rechecks_the_destination_after_address_expiry() {
         let queued = RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 { if_id, payload });
         manager::maintain_ipv6_in(runtime, now).unwrap();
         if now == 3000 {
-            // Even an unreconciled stack must not accept the old address.
+            // The manager published the withdrawal after dispatch's refresh.
+            // The unreconciled replica still contains the deprecated address.
+            assert!(
+                stack
+                    .interface_config(if_id)
+                    .unwrap()
+                    .ipv6
+                    .unwrap()
+                    .addresses
+                    .for_destination(local)
+            );
             assert!(!stack.accepts_reassembled_ipv6(if_id, local));
+            let drops = |stack: &NetworkStack| {
+                stack
+                    .interface_stats(if_id)
+                    .unwrap()
+                    .rx_dropped
+                    .load(Ordering::Relaxed)
+            };
+            let before = drops(&stack);
+            assert!(direct(&mut stack).is_none());
+            assert_eq!(drops(&stack), before + 1);
         }
         let _ = handler.dispatch(runtime, queued, Some(&mut stack));
         if now < 3000 {
@@ -496,9 +533,15 @@ fn reassembled_ipv6_rechecks_the_destination_after_address_expiry() {
                 PacketPayloadView::new(&body).read_array::<8>(0),
                 Some(*b"rejoined")
             );
+            assert!(
+                matches!(direct(&mut stack), Some((id, _, 64, UdpPayload::Data(_))) if id == if_id)
+            );
         } else {
             assert!(is_interface_operational_in(runtime, if_id));
             assert!(socket.try_recv().is_none(), "expired destination");
         }
     }
+    assign(3000);
+    stack.refresh_interface_topology();
+    assert!(matches!(direct(&mut stack), Some((id, _, 64, UdpPayload::Data(_))) if id == if_id));
 }

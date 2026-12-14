@@ -215,16 +215,21 @@ impl NetworkStack {
         }
     }
 
-    /// A queued datagram can outlive its address. If topology refresh could
-    /// not obtain a current snapshot, do not rely on the prior assignment.
+    /// Dispatch tries to refresh the stack before each command. If the manager
+    /// was busy or published a newer snapshot, reject the stale view.
+    fn ipv6_ingress_topology_ready(&self) -> bool {
+        let revision =
+            crate::net::runtime::manager::current_interface_topology_revision_in(self.runtime);
+        !self.needs_interface_topology_revision(revision)
+    }
+
+    /// A queued datagram can outlive its address.
     pub(crate) fn accepts_reassembled_ipv6(
         &self,
         if_id: NetIfId,
         destination: Ipv6Address,
     ) -> bool {
-        let revision =
-            crate::net::runtime::manager::current_interface_topology_revision_in(self.runtime);
-        !self.needs_interface_topology_revision(revision)
+        self.ipv6_ingress_topology_ready()
             && self
                 .interfaces
                 .get(&if_id)
@@ -285,6 +290,10 @@ impl NetworkStack {
         src_mac: MacAddress,
         packet: Ipv6IngressPacket,
     ) {
+        if !self.ipv6_ingress_topology_ready() {
+            self.record_dropped_on(ingress_if_id);
+            return;
+        }
         let Some(ipv6) = self
             .interfaces
             .get_mut(&ingress_if_id)
