@@ -42,11 +42,21 @@ pub fn build_set_issi_input(in_mbox: &mut CmdMailbox, current_issi: u16) {
     layout.set_function_id(current_issi);
 }
 
+/// QUERY_HCA_CAP op_mod bit 0, not part of the SET_HCA_CAP selector.
+/// Linux v6.12: include/linux/mlx5/device.h:1155–1156 and
+/// drivers/net/ethernet/mellanox/mlx5/core/main.c:344–402.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum HcaCapQuery {
+    Maximum = 0,
+    Current = 1,
+}
+
 /// QUERY_HCA_CAP コマンド入力の構築
-pub fn build_query_hca_cap_input(in_mbox: &mut CmdMailbox, cap_type: u16) {
+pub fn build_query_hca_cap_input(in_mbox: &mut CmdMailbox, cap_type: u16, mode: HcaCapQuery) {
     *in_mbox = CmdMailbox::zeroed();
     let mut layout = QueryHcaCapInputLayout::new(&mut in_mbox.data[..]);
-    layout.set_op_mod(cap_type << 1);
+    layout.set_op_mod((cap_type << 1) | mode as u16);
 }
 
 /// SET_HCA_CAP コマンド入力の構築
@@ -666,6 +676,26 @@ mod tests {
         assert_eq!(counters.tx_multicast_bytes, 1200);
         assert_eq!(counters.rx_dropped, 0);
         assert_eq!(counters.tx_dropped, 0);
+    }
+
+    #[test]
+    fn hca_query_opmods_select_current_and_maximum_independently_of_set() {
+        // Raw bytes per Linux v6.12 mlx5_ifc.h:5911–5915 (op_mod)
+        // and device.h:1155–1184 (capability IDs and query mode).
+        let mut input = CmdMailbox::zeroed();
+        for (capability, mode, expected) in [
+            (MLX5_CAP_GENERAL, HcaCapQuery::Current, 0x01u8),
+            (MLX5_CAP_GENERAL, HcaCapQuery::Maximum, 0x00),
+            (MLX5_CAP_ETHERNET_OFFLOADS, HcaCapQuery::Current, 0x03),
+            (MLX5_CAP_FLOW_TABLE, HcaCapQuery::Current, 0x0f),
+            (MLX5_CAP_PORT_SELECTION, HcaCapQuery::Maximum, 0x4a),
+            (MLX5_CAP_PORT_SELECTION, HcaCapQuery::Current, 0x4b),
+        ] {
+            build_query_hca_cap_input(&mut input, capability, mode);
+            assert_eq!(&input.data[6..8], &[0, expected]);
+        }
+        build_set_hca_cap_input(&mut input, MLX5_CAP_PORT_SELECTION, &[]);
+        assert_eq!(&input.data[6..8], &[0, 0x4a]);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 // ============================================================================
 
 use crate::cmd::CmdMailbox;
+use crate::cmd::hca::{self, HcaCapQuery};
 use crate::defs::{CmdOpcode, ConnectXVariant, HcaCaps};
 use crate::device::Mlx5Device;
 use crate::error::{Mlx5Error, Mlx5Result};
@@ -110,17 +111,13 @@ impl Mlx5Device {
     unsafe fn query_hca_cap_page(
         &mut self,
         cap_type: u16,
-        get_max: bool,
+        mode: HcaCapQuery,
     ) -> Mlx5Result<[u8; HCA_CAP_PAGE_LEN]> {
         self.cmd.as_ref().ok_or(Mlx5Error::DeviceNotReady)?;
         let mut command_input = CmdMailbox::zeroed();
         let in_mbox = &mut command_input;
 
-        *in_mbox = CmdMailbox::zeroed();
-        crate::cmd::hca::build_query_hca_cap_input(in_mbox, cap_type);
-        if get_max {
-            in_mbox.write_be16(0x06, (cap_type << 1) | 1);
-        }
+        hca::build_query_hca_cap_input(in_mbox, cap_type, mode);
         self.execute_command(CmdOpcode::QueryHcaCap, in_mbox, 16, HCA_CAP_CMD_LEN)?;
 
         let out_mbox = &*self.cmd_output;
@@ -146,8 +143,8 @@ impl Mlx5Device {
     /// Returns an error if the request is invalid or the required device state cannot be read.
     pub unsafe fn query_and_set_hca_cap(&mut self) -> Mlx5Result<()> {
         log::info!(target: "mlx5", "Querying HCA Capabilities...");
-        let general = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL, false)?;
-        let general_max = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL, true)?;
+        let general = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Current)?;
+        let general_max = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Maximum)?;
         let cap_view = crate::structs::caps::HcaCapLayout::new(&general);
         let max_view = crate::structs::caps::HcaCapLayout::new(&general_max);
         let mut caps = HcaCaps::default();
@@ -224,7 +221,7 @@ impl Mlx5Device {
         }
 
         if caps.hca_cap_2 {
-            match self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL_2, true) {
+            match self.query_hca_cap_page(hca::MLX5_CAP_GENERAL_2, HcaCapQuery::Maximum) {
                 Ok(general_2_max) => {
                     let general_2_view = crate::structs::caps::HcaCap2Layout::new(&general_2_max);
                     caps.sw_vhca_id_valid_cap = general_2_view.sw_vhca_id_valid();
@@ -303,10 +300,10 @@ impl Mlx5Device {
         let in_mbox = &mut command_input;
 
         log::info!(target: "mlx5", "Querying ETHERNET_OFFLOADS Capabilities...");
-        *in_mbox = CmdMailbox::zeroed();
-        crate::cmd::hca::build_query_hca_cap_input(
+        hca::build_query_hca_cap_input(
             in_mbox,
-            crate::cmd::hca::MLX5_CAP_ETHERNET_OFFLOADS,
+            hca::MLX5_CAP_ETHERNET_OFFLOADS,
+            HcaCapQuery::Current,
         );
         self.execute_command(CmdOpcode::QueryHcaCap, in_mbox, 16, HCA_CAP_CMD_LEN)?;
 
@@ -342,7 +339,7 @@ impl Mlx5Device {
     /// Returns an error if the request is invalid or the required device state cannot be read.
     pub unsafe fn query_hca_cap_max(&mut self) -> Mlx5Result<()> {
         log::info!(target: "mlx5", "Querying HCA Capabilities (MAX)...");
-        let general = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL, true)?;
+        let general = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Maximum)?;
         let cap_view = crate::structs::caps::HcaCapLayout::new(&general);
 
         log_hca_cap_page("QUERY_HCA_CAP(MAX,standalone)", &general);
@@ -383,8 +380,8 @@ impl Mlx5Device {
     /// Returns an error if the requested state transition is invalid or rejected by the device.
     pub unsafe fn set_hca_cap_general(&mut self) -> Mlx5Result<()> {
         log::info!(target: "mlx5", "Querying current HCA Capabilities for modification...");
-        let general = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL, false)?;
-        let general_max = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL, true)?;
+        let general = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Current)?;
+        let general_max = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Maximum)?;
         let general_view = crate::structs::caps::HcaCapLayout::new(&general);
         let general_max_view = crate::structs::caps::HcaCapLayout::new(&general_max);
         let mut caps_payload = [0u8; HCA_CAP_PAYLOAD_LEN];
@@ -426,8 +423,8 @@ impl Mlx5Device {
     ///
     /// Returns an error if the requested state transition is invalid or rejected by the device.
     pub unsafe fn set_hca_cap_roce(&mut self) -> Mlx5Result<()> {
-        let general = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL, false)?;
-        let general_max = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL, true)?;
+        let general = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Current)?;
+        let general_max = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Maximum)?;
         let general_view = crate::structs::caps::HcaCapLayout::new(&general);
         let general_max_view = crate::structs::caps::HcaCapLayout::new(&general_max);
 
@@ -435,8 +432,8 @@ impl Mlx5Device {
             return Ok(());
         }
 
-        let roce_cur = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_ROCE, false)?;
-        let roce_max = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_ROCE, true)?;
+        let roce_cur = self.query_hca_cap_page(hca::MLX5_CAP_ROCE, HcaCapQuery::Current)?;
+        let roce_max = self.query_hca_cap_page(hca::MLX5_CAP_ROCE, HcaCapQuery::Maximum)?;
         let roce_cur_view = crate::structs::caps::RoceCapLayout::new(&roce_cur);
         let roce_max_view = crate::structs::caps::RoceCapLayout::new(&roce_max);
 
@@ -467,13 +464,13 @@ impl Mlx5Device {
     ///
     /// Returns an error if the requested state transition is invalid or rejected by the device.
     pub unsafe fn set_hca_cap_atomic(&mut self) -> Mlx5Result<()> {
-        let general = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL, false)?;
+        let general = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Current)?;
         let general_view = crate::structs::caps::HcaCapLayout::new(&general);
         if !general_view.atomic() {
             return Ok(());
         }
 
-        let atomic = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_ATOMIC, false)?;
+        let atomic = self.query_hca_cap_page(hca::MLX5_CAP_ATOMIC, HcaCapQuery::Current)?;
         let atomic_view = crate::structs::caps::AtomicCapLayout::new(&atomic);
         if !atomic_view.supported_atomic_req_8b_endianness_mode_1()
             || atomic_view.atomic_req_8b_endianness_mode() == MLX5_ATOMIC_REQ_MODE_HOST_ENDIANNESS
@@ -501,14 +498,14 @@ impl Mlx5Device {
     ///
     /// Returns an error if the requested state transition is invalid or rejected by the device.
     pub unsafe fn set_hca_cap_odp(&mut self) -> Mlx5Result<()> {
-        let general = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL, false)?;
+        let general = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Current)?;
         let general_view = crate::structs::caps::HcaCapLayout::new(&general);
         if !general_view.pg() {
             return Ok(());
         }
 
-        let odp = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_ODP, false)?;
-        let odp_max = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_ODP, true)?;
+        let odp = self.query_hca_cap_page(hca::MLX5_CAP_ODP, HcaCapQuery::Current)?;
+        let odp_max = self.query_hca_cap_page(hca::MLX5_CAP_ODP, HcaCapQuery::Maximum)?;
         let odp_max_view = crate::structs::caps::OdpCapLayout::new(&odp_max);
         let mut caps_payload = [0u8; HCA_CAP_PAYLOAD_LEN];
         caps_payload[..HCA_CAP_PAGE_LEN].copy_from_slice(&odp);
@@ -599,16 +596,16 @@ impl Mlx5Device {
     ///
     /// Returns an error if the requested state transition is invalid or rejected by the device.
     pub unsafe fn set_hca_cap_port_selection(&mut self) -> Mlx5Result<()> {
-        let general = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL, false)?;
+        let general = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL, HcaCapQuery::Current)?;
         let general_view = crate::structs::caps::HcaCapLayout::new(&general);
         if !general_view.port_selection_cap() {
             return Ok(());
         }
 
         let port_sel_cur =
-            self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_PORT_SELECTION, false)?;
+            self.query_hca_cap_page(hca::MLX5_CAP_PORT_SELECTION, HcaCapQuery::Current)?;
         let port_sel_max =
-            self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_PORT_SELECTION, true)?;
+            self.query_hca_cap_page(hca::MLX5_CAP_PORT_SELECTION, HcaCapQuery::Maximum)?;
         let port_sel_cur_view = crate::structs::caps::PortSelectionCapLayout::new(&port_sel_cur);
         let port_sel_max_view = crate::structs::caps::PortSelectionCapLayout::new(&port_sel_max);
 
@@ -648,7 +645,7 @@ impl Mlx5Device {
             "Setting GENERAL_2 HCA Capabilities (sw_vhca_id={:#x})...",
             self.sw_vhca_id
         );
-        let general_2 = self.query_hca_cap_page(crate::cmd::hca::MLX5_CAP_GENERAL_2, false)?;
+        let general_2 = self.query_hca_cap_page(hca::MLX5_CAP_GENERAL_2, HcaCapQuery::Current)?;
         let mut caps_payload = [0u8; HCA_CAP_PAYLOAD_LEN];
         caps_payload[..HCA_CAP_PAGE_LEN].copy_from_slice(&general_2);
         {
@@ -670,8 +667,7 @@ impl Mlx5Device {
         let in_mbox = &mut command_input;
 
         log::info!(target: "mlx5", "Querying FLOW_TABLE Capabilities...");
-        *in_mbox = CmdMailbox::zeroed();
-        crate::cmd::hca::build_query_hca_cap_input(in_mbox, crate::cmd::hca::MLX5_CAP_FLOW_TABLE);
+        hca::build_query_hca_cap_input(in_mbox, hca::MLX5_CAP_FLOW_TABLE, HcaCapQuery::Current);
         self.execute_command(CmdOpcode::QueryHcaCap, in_mbox, 16, HCA_CAP_CMD_LEN)?;
 
         let out_mbox = &*self.cmd_output;
