@@ -28,6 +28,19 @@ impl RuntimeCommandHandler {
                 EventHandleResult::Success
             }),
             RuntimeCommand::Control(
+                crate::net::runtime::command::ControlCommand::CheckArpConflict {
+                    if_id,
+                    target_ip,
+                    reply,
+                },
+            ) => {
+                let ip = crate::net::l3::ipv4::Ipv4Address::new(target_ip);
+                finish_command(
+                    reply,
+                    stack.and_then(|stack| stack.has_resolved_arp_on(if_id, ip)),
+                )
+            }
+            RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::GetPrimaryInterfaceConfig { reply },
             ) => {
                 let result =

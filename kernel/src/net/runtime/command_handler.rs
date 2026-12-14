@@ -133,6 +133,7 @@ impl RuntimeCommandHandler {
             ) => self.handle_query_event(runtime, event),
             RuntimeCommand::Control(
                 ControlCommand::ArpProbe { .. }
+                | ControlCommand::CheckArpConflict { .. }
                 | ControlCommand::GetPrimaryInterfaceConfig { .. }
                 | ControlCommand::GetInterfaceConfig { .. }
                 | ControlCommand::ListInterfaceConfigs { .. }

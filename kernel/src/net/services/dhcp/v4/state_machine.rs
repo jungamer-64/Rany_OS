@@ -10,6 +10,9 @@ use super::{
 use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l4::udp::UdpPorts;
 use crate::net::payload::GeneratedPacketWriter;
+use crate::net::runtime::command::{
+    CommandFuture, ControlCommand, RuntimeCommand, new_command_channel_in, send_command_in,
+};
 use crate::net::runtime::manager::NetIfId;
 use core::sync::atomic::Ordering;
 use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};
@@ -42,6 +45,13 @@ pub(super) fn dhcpv4_generated_payload(bytes: &[u8]) -> Result<PacketPayload, &'
         .write_generated_bytes(bytes)
         .ok_or("Failed to write DHCPv4 payload")?;
     writer.finish().ok_or("Incomplete DHCPv4 payload")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArpProbeDecision {
+    Defer,
+    Request,
+    Decline,
 }
 
 pub(super) struct LeaseRequest {
@@ -95,12 +105,10 @@ impl DhcpClient {
         // Best-effort: ARP probe をイベントキュー経由で送信（デッドロック回避）
         let _ = crate::net::runtime::command::try_enqueue_command_in(
             self.runtime,
-            crate::net::runtime::command::RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ArpProbe {
-                    if_id: self.if_id,
-                    target_ip: *address.as_bytes(),
-                },
-            ),
+            RuntimeCommand::Control(ControlCommand::ArpProbe {
+                if_id: self.if_id,
+                target_ip: *address.as_bytes(),
+            }),
         );
     }
 
@@ -762,51 +770,50 @@ impl DhcpClient {
         false
     }
 
-    // --- check_timeout helper: check ARP cache for address conflict ---
-    async fn check_arp_conflict(&self, offered_ip: Ipv4Address) -> bool {
-        // ARP解決結果を非同期で取得（RFC 2131 Section 2.2 / RFC 5227）
-        // get_arp_cache_in(self.runtime) は現在のARPキャッシュスナップショットを返す
-        let entries = crate::net::api::connections::get_arp_cache_in(self.runtime).await;
-        for entry in entries {
-            // offered_ip に対する解決済みエントリが存在すれば、他者がそのIPを使用中と判断
-            if entry.ip == offered_ip.octets() && entry.complete {
-                log::warn!(
-                    "[NET-DHCP] ARP conflict detected for offered IP {}",
-                    offered_ip
-                );
-                return true;
-            }
-        }
-
-        false
+    fn arp_conflict_query(
+        &self,
+        offered_ip: Ipv4Address,
+    ) -> (RuntimeCommand, CommandFuture<Option<bool>>) {
+        let (reply, result) = new_command_channel_in(self.runtime);
+        let command = RuntimeCommand::Control(ControlCommand::CheckArpConflict {
+            if_id: self.if_id,
+            target_ip: offered_ip.octets(),
+            reply,
+        });
+        (command, result)
     }
 
     // The asynchronous ARP lookup can finish after a restart or a new offer.
-    fn finish_arp_probe(&self, xid: u32, offer: DhcpLease, probe_at: u64, conflict: bool) -> bool {
+    fn finish_arp_probe(
+        &self,
+        xid: u32,
+        offer: DhcpLease,
+        probe_at: u64,
+        conflict: Option<bool>,
+    ) -> ArpProbeDecision {
+        // An unavailable stack, interface or cache means retry next drive;
+        // only confirmed absence permits requesting this address.
+        let Some(conflict) = conflict else {
+            return ArpProbeDecision::Defer;
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return ArpProbeDecision::Defer;
+        };
+        if *state != DhcpState::Selecting
+            || self.xid.load(Ordering::SeqCst) != xid
+            || self.offered_lease() != Some(offer)
+            || self.offered_probe_at.load(Ordering::SeqCst) != probe_at
         {
-            let Ok(mut state) = self.state.lock() else {
-                return false;
-            };
-            if *state != DhcpState::Selecting
-                || self.xid.load(Ordering::SeqCst) != xid
-                || self.offered_lease() != Some(offer)
-                || self.offered_probe_at.load(Ordering::SeqCst) != probe_at
-            {
-                return false;
-            }
-            if conflict {
-                self.clear_offer();
-            } else {
-                *state = DhcpState::Requesting;
-                self.retry_count.store(0, Ordering::SeqCst);
-            }
+            return ArpProbeDecision::Defer;
         }
         if conflict {
-            let _ = self.send_decline(offer.ip_address, Some(offer.server_ip));
+            self.clear_offer();
+            ArpProbeDecision::Decline
         } else {
-            self.queue_arp_probe(offer.ip_address);
+            *state = DhcpState::Requesting;
+            self.retry_count.store(0, Ordering::SeqCst);
+            ArpProbeDecision::Request
         }
-        true
     }
 
     async fn handle_selecting_timeout(
@@ -845,8 +852,23 @@ impl DhcpClient {
         if current_tick.saturating_sub(probe_at) / tick_rate < Self::PROBE_WAIT_SECS {
             return false;
         }
-        let conflict = self.check_arp_conflict(offer.ip_address).await;
-        self.finish_arp_probe(xid, offer, probe_at, conflict)
+        let (command, result) = self.arp_conflict_query(offer.ip_address);
+        if send_command_in(self.runtime, command).await.is_err() {
+            return false;
+        }
+        match self.finish_arp_probe(xid, offer, probe_at, result.await) {
+            ArpProbeDecision::Defer => return false,
+            ArpProbeDecision::Decline => {
+                log::warn!(
+                    "[NET-DHCP] ARP conflict on if{} for offered IP {}",
+                    self.if_id.0,
+                    offer.ip_address
+                );
+                let _ = self.send_decline(offer.ip_address, Some(offer.server_ip));
+            }
+            ArpProbeDecision::Request => self.queue_arp_probe(offer.ip_address),
+        }
+        true
     }
 
     fn handle_lease_timeout(
@@ -963,6 +985,85 @@ mod tests {
     use crate::net::runtime::context::tests::runtime_fixture;
 
     #[test]
+    fn offer_conflicts_require_a_live_arp_entry_on_the_offered_link() {
+        use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
+        use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+        use crate::net::runtime::stack::{NetworkConfig, NetworkStack};
+        use core::task::{Context, Poll, Waker};
+
+        let runtime = runtime_fixture();
+        manager::init_network_manager_in(runtime);
+        let add = |name| {
+            let id =
+                manager::register_interface_in(runtime, name, PrimaryPreference::Auto).unwrap();
+            manager::set_interface_config_in(runtime, id, NetworkConfig::default()).unwrap();
+            manager::set_interface_link_state_in(runtime, id, LinkState::Up).unwrap();
+            DhcpClient::new(runtime, id, MacAddress::ZERO)
+        };
+        let first = add("first");
+        let second = add("second");
+        let mut stack = NetworkStack::new_in(runtime);
+        stack.refresh_interface_topology();
+        stack.update_time(5_000);
+        let offer = DhcpLease {
+            ip_address: Ipv4Address::new([10, 0, 0, 8]),
+            subnet_mask: Ipv4Address::new([255, 255, 255, 0]),
+            gateway: None,
+            server_ip: Ipv4Address::new([10, 0, 0, 1]),
+            lease_time: 3600,
+            t1: 1800,
+            t2: 3150,
+            obtained_at: 1_000,
+        };
+        for client in [&first, &second] {
+            *client.state.lock().unwrap() = DhcpState::Selecting;
+            client.apply_offer(0, offer, 1_000).unwrap();
+        }
+        stack.arp_cache_insert_on(
+            first.if_id,
+            offer.ip_address,
+            MacAddress::new([2, 0, 0, 0, 0, 8]),
+            2_000,
+        );
+        let query = |client: &DhcpClient, stack: Option<&mut NetworkStack>| {
+            let (command, mut answer) = client.arp_conflict_query(offer.ip_address);
+            assert!(matches!(
+                RuntimeCommandHandler::new().dispatch(runtime, command, stack),
+                EventHandleResult::Success
+            ));
+            let Poll::Ready(result) =
+                core::pin::Pin::new(&mut answer).poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("ARP conflict query must complete even without a stack");
+            };
+            result
+        };
+
+        let missing = DhcpClient::new(runtime, NetIfId(u16::MAX), MacAddress::ZERO);
+        assert_eq!(query(&missing, Some(&mut stack)), None);
+        assert_eq!(
+            second.finish_arp_probe(0, offer, 1_000, query(&second, None)),
+            ArpProbeDecision::Defer
+        );
+        assert_eq!(second.state(), DhcpState::Selecting);
+        assert_eq!(second.offered_lease(), Some(offer));
+        assert_eq!(
+            second.finish_arp_probe(0, offer, 1_000, query(&second, Some(&mut stack))),
+            ArpProbeDecision::Request
+        );
+        assert_eq!(second.state(), DhcpState::Requesting);
+        assert_eq!(
+            first.finish_arp_probe(0, offer, 1_000, query(&first, Some(&mut stack))),
+            ArpProbeDecision::Decline
+        );
+        assert_eq!(first.state(), DhcpState::Selecting);
+        assert!(first.offered_lease().is_none());
+
+        stack.update_time(2_000_000);
+        assert_eq!(query(&first, Some(&mut stack)), Some(false));
+    }
+
+    #[test]
     fn exhausted_requests_release_the_offer_for_a_new_discovery() {
         use crate::net::l4::test_support::packet_fixture_with_data;
         use core::task::{Context, Poll, Waker};
@@ -1009,7 +1110,10 @@ mod tests {
             .process_response_payload(response(11, 1, 10), 2)
             .unwrap();
         let old = client.offered_lease().unwrap();
-        assert!(client.finish_arp_probe(11, old, 2, false));
+        assert_eq!(
+            client.finish_arp_probe(11, old, 2, Some(false)),
+            ArpProbeDecision::Request
+        );
         assert!(
             client
                 .process_response_payload(response(11, 1, 12), 3)
@@ -1037,9 +1141,15 @@ mod tests {
         client
             .process_response_payload(response(22, 2, 20), now + 2)
             .unwrap();
-        assert!(!client.finish_arp_probe(11, old, 2, true));
+        assert_eq!(
+            client.finish_arp_probe(11, old, 2, Some(true)),
+            ArpProbeDecision::Defer
+        );
         let fresh = client.offered_lease().unwrap();
-        assert!(client.finish_arp_probe(22, fresh, now + 2, false));
+        assert_eq!(
+            client.finish_arp_probe(22, fresh, now + 2, Some(false)),
+            ArpProbeDecision::Request
+        );
         assert!(
             client
                 .apply_nak(DhcpState::Requesting, 11, fresh.server_ip)

@@ -231,6 +231,11 @@ pub(crate) enum ControlCommand {
         if_id: NetIfId,
         target_ip: [u8; 4],
     },
+    CheckArpConflict {
+        if_id: NetIfId,
+        target_ip: [u8; 4],
+        reply: CommandReplyTicket<Option<bool>>,
+    },
     NeighborResolvedV4 {
         if_id: NetIfId,
         ip: [u8; 4],
@@ -876,9 +881,9 @@ pub(crate) fn command_resources_for_cpu_in(
     runtime_context_for(runtime).cpu_resources(cpu_id)
 }
 
-// IGMP state and global timers live on the bootstrap stack. Classify by
-// the fixed IPv4 protocol field, present even on non-initial fragments.
-// This is only queue selection: ingress still validates the entire frame.
+// Keep DHCP probes, replies and conflict queries on the same stack even
+// when the DHCP task migrates. IGMP uses the fixed IPv4 protocol field,
+// present even on non-initial fragments. Ingress still validates each frame.
 fn uses_bootstrap_stack(command: &RuntimeCommand) -> bool {
     use crate::net::l2::ethernet::{EtherType, EthernetFrame};
     use crate::net::l3::ipv4::{IpProtocol, Ipv4Header};
@@ -887,18 +892,22 @@ fn uses_bootstrap_stack(command: &RuntimeCommand) -> bool {
         RuntimeCommand::Control(
             ControlCommand::MulticastJoin { .. }
             | ControlCommand::MulticastLeave { .. }
+            | ControlCommand::ArpProbe { .. }
+            | ControlCommand::CheckArpConflict { .. }
             | ControlCommand::ProcessGlobalTimeouts,
         ) => true,
         RuntimeCommand::Ingress(IngressCommand::Packet { packet, .. }) => {
             let Some(frame) = EthernetFrame::parse(packet.data()) else {
                 return false;
             };
-            let Some((EtherType::Ipv4, ip)) = frame.network_payload() else {
-                return false;
-            };
-            crate::util::get_ref::<Ipv4Header>(ip, 0).is_some_and(|header| {
-                header.version() == 4 && header.protocol() == IpProtocol::Igmp
-            })
+            match frame.network_payload() {
+                Some((EtherType::Arp, _)) => true,
+                Some((EtherType::Ipv4, ip)) => crate::util::get_ref::<Ipv4Header>(ip, 0)
+                    .is_some_and(|header| {
+                        header.version() == 4 && header.protocol() == IpProtocol::Igmp
+                    }),
+                _ => false,
+            }
         }
         _ => false,
     }
@@ -1141,6 +1150,36 @@ impl CommandDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dhcp_probe_and_query_share_the_arp_ingress_stack() {
+        use crate::net::l4::test_support::packet_fixture_with_data;
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        let if_id = NetIfId(2);
+        let target_ip = [10, 0, 0, 8];
+        let (reply, _result) = new_command_channel_in(runtime);
+        for command in [
+            ControlCommand::ArpProbe { if_id, target_ip },
+            ControlCommand::CheckArpConflict {
+                if_id,
+                target_ip,
+                reply,
+            },
+        ] {
+            assert!(uses_bootstrap_stack(&RuntimeCommand::Control(command)));
+        }
+        for tagged in [false, true] {
+            let mut frame = [0u8; 60];
+            if tagged {
+                frame[12..18].copy_from_slice(&[0x81, 0, 0, 7, 8, 6]);
+            } else {
+                frame[12..14].copy_from_slice(&[8, 6]);
+            }
+            let packet = packet_fixture_with_data(&frame);
+            let command = RuntimeCommand::Ingress(IngressCommand::Packet { if_id, packet });
+            assert!(uses_bootstrap_stack(&command));
+        }
+    }
 
     #[test]
     fn igmp_membership_fragments_and_timer_share_one_stack() {

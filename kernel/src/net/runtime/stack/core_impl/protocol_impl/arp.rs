@@ -266,6 +266,19 @@ impl NetworkStack {
             .and_then(|state| state.arp.resolve(ip, current_time))
     }
 
+    /// Query only observed entries, not synthetic mappings such as broadcast.
+    pub(crate) fn has_resolved_arp_on(
+        &self,
+        if_id: super::NetIfId,
+        ip: Ipv4Address,
+    ) -> Option<bool> {
+        self.interfaces
+            .get(&if_id)?
+            .arp
+            .cache()
+            .has_resolved(ip, self.current_time())
+    }
+
     /// Insert an entry into a specific interface's ARP cache.
     pub fn arp_cache_insert_on(
         &mut self,

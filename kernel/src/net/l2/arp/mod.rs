@@ -325,6 +325,25 @@ impl ArpCache {
         entries_guard.iter().flatten().any(|e| e.ip == ip)
     }
 
+    fn resolved_entry(
+        entries: &[Option<ArpEntry>],
+        ip: Ipv4Address,
+        current_time: u64,
+    ) -> Option<MacAddress> {
+        entries.iter().flatten().find_map(|entry| {
+            (entry.ip == ip
+                && entry.state == ArpEntryState::Resolved
+                && !entry.is_expired(current_time, ARP_CACHE_TIMEOUT))
+            .then_some(entry.mac)
+        })
+    }
+
+    /// Passive observation: unavailable cache state is not evidence of absence.
+    pub(crate) fn has_resolved(&self, ip: Ipv4Address, current_time: u64) -> Option<bool> {
+        let entries = self.entries.lock().ok()?;
+        Some(Self::resolved_entry(&entries[..], ip, current_time).is_some())
+    }
+
     /// Look up a MAC address by IP
     pub fn lookup(&self, ip: Ipv4Address, current_time: u64) -> Option<MacAddress> {
         let entries_guard = match self.entries.lock() {
@@ -336,14 +355,9 @@ impl ArpCache {
             }
         };
 
-        for entry in entries_guard.iter().flatten() {
-            if entry.ip == ip
-                && entry.state == ArpEntryState::Resolved
-                && !entry.is_expired(current_time, ARP_CACHE_TIMEOUT)
-            {
-                self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(entry.mac);
-            }
+        if let Some(mac) = Self::resolved_entry(&entries_guard[..], ip, current_time) {
+            self.stats.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(mac);
         }
 
         self.stats.misses.fetch_add(1, Ordering::Relaxed);
