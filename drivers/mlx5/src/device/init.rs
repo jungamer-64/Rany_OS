@@ -8,7 +8,6 @@ use crate::cmd::hca::{
 };
 use crate::cmd::{CmdMailbox, CmdQueue};
 use crate::defs::CmdOpcode;
-use crate::defs::MLX5_CMD_MBOX_SIZE;
 use crate::device::{DeviceState, Mlx5Device};
 use crate::error::{CommandFailure, Mlx5Error, Mlx5Result};
 use alloc::vec; // bring `vec!` macro into scope for candidate lists
@@ -77,6 +76,16 @@ fn submit_self_hca_enable(
 ) -> Result<(), CommandFailure> {
     build_enable_hca_input(input, 0);
     execute(CmdOpcode::EnableHca, input, 0x10, 0x0c)
+}
+
+fn submit_query_adapter(
+    execute: impl FnOnce(CmdOpcode, &CmdMailbox, u32, u32) -> Result<(), CommandFailure>,
+) -> Result<(), CommandFailure> {
+    let mut input = CmdMailbox::zeroed();
+    crate::cmd::hca::build_query_adapter_input(&mut input);
+    // Linux adc218676eef mlx5_ifc_query_adapter_{in,out}_bits:
+    // the reply has an inline header followed by one 256-byte parameter block.
+    execute(CmdOpcode::QueryAdapter, &input, 0x10, 0x110)
 }
 
 impl Mlx5Device {
@@ -730,15 +739,9 @@ impl Mlx5Device {
 
         // Query adapter info (VSD)
         log::info!(target: "mlx5", "Querying Adapter info...");
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        crate::cmd::hca::build_query_adapter_input(in_mbox);
-        if let Ok(()) = self.execute_command(
-            CmdOpcode::QueryAdapter,
-            in_mbox,
-            16,
-            MLX5_CMD_MBOX_SIZE as u32,
-        ) {
+        if let Ok(()) = submit_query_adapter(|opcode, input, in_len, out_len| {
+            self.execute_command(opcode, input, in_len, out_len)
+        }) {
             let out_mbox = &*self.cmd_output;
             let vsd = crate::cmd::hca::parse_query_adapter_vsd(out_mbox);
             if let Ok(vsd_str) = core::str::from_utf8(&vsd) {
@@ -1289,6 +1292,26 @@ mod tests {
                 completion
             });
             assert!(submitted);
+            assert_eq!(result, completion);
+        }
+    }
+
+    #[test]
+    fn query_adapter_submits_exact_mailboxes_and_preserves_outcomes() {
+        use super::{CmdQueue, CommandFailure, submit_query_adapter};
+
+        for completion in [
+            Ok(()),
+            Err(CommandFailure::Rejected(3)),
+            Err(CommandFailure::NotPublished(Mlx5Error::DeviceNotReady)),
+            Err(CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout)),
+        ] {
+            let result = submit_query_adapter(|opcode, input, in_len, out_len| {
+                assert_eq!((opcode as u16, in_len, out_len), (0x101, 16, 272));
+                assert!(!CmdQueue::opcode_uses_uid(opcode));
+                assert_eq!(&input.data[..16], &[0; 16]);
+                completion
+            });
             assert_eq!(result, completion);
         }
     }

@@ -126,8 +126,10 @@ pub fn build_query_adapter_input(in_mbox: &mut CmdMailbox) {
 /// QUERY_ADAPTER 出力の解析 (VSD = Vendor Specific Data)
 pub fn parse_query_adapter_vsd(out_mbox: &CmdMailbox) -> [u8; 208] {
     let mut vsd = [0u8; 208];
-    // VSD starts at offset 0x10 in the mailbox
-    vsd.copy_from_slice(&out_mbox.data[0x10..0x10 + 208]);
+    // Linux adc218676eef mlx5_ifc_query_adapter_out_bits: parameter block
+    // at 0x10, then mlx5_ifc_query_adapter_param_block_bits.vsd at +0x20.
+    // The separate vsd_contd_psid field starts at 0x100.
+    vsd.copy_from_slice(&out_mbox.data[0x30..0x100]);
     vsd
 }
 
@@ -494,6 +496,16 @@ mod tests {
     use super::*;
     use crate::defs::CmdOpcode;
     use crate::structs::{get_bits_u32, set_bits_u32};
+
+    #[test]
+    fn query_adapter_vsd_excludes_the_parameter_prefix_and_psid() {
+        let mut reply = CmdMailbox::zeroed();
+        reply.data[0x10..0x30].fill(0xfe);
+        reply.data[0x100..0x110].fill(0xff);
+        let expected: [u8; 208] = core::array::from_fn(|index| index as u8);
+        reply.data[0x30..0x100].copy_from_slice(&expected);
+        assert_eq!(parse_query_adapter_vsd(&reply), expected);
+    }
 
     #[test]
     fn query_nic_vport_context_mac_decode_uses_padded_layout() {
