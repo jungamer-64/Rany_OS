@@ -84,6 +84,15 @@ pub(super) struct BlockCell {
     registration: Option<u64>,
 }
 
+fn registration_queue(phase: &Phase) -> KapiResult<&BlockQueue> {
+    match phase {
+        Phase::Ready(queue) => Ok(queue),
+        // Only a fresh probe can build the queue retired by stop.
+        Phase::Closed => Err(KapiError::NotSupported),
+        _ => Err(KapiError::Busy),
+    }
+}
+
 impl BlockCell {
     pub(super) const fn new() -> Self {
         Self {
@@ -129,9 +138,7 @@ impl BlockCell {
         let runtime = self.runtime.as_ref().ok_or(KapiError::NotFound)?;
         let registration = {
             let phase = runtime.phase.lock();
-            let Phase::Ready(queue) = &*phase else {
-                return Err(KapiError::Busy);
-            };
+            let queue = registration_queue(&phase)?;
             let geometry = queue.geometry();
             AbiBlockDeviceRegistration {
                 abi_size: core::mem::size_of::<AbiBlockDeviceRegistration>() as u64,
@@ -807,6 +814,17 @@ unsafe extern "C" fn stop(opaque: u64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_block_queue_cannot_be_registered_again() {
+        assert_eq!(
+            registration_queue(&Phase::Closed).err(),
+            Some(KapiError::NotSupported)
+        );
+        for phase in [Phase::Negotiating, Phase::Transitioning] {
+            assert_eq!(registration_queue(&phase).err(), Some(KapiError::Busy));
+        }
+    }
 
     #[test]
     fn queue_admission_respects_non_power_of_two_device_capacity() {

@@ -48,11 +48,18 @@ fn visit_rx<T>(
     Ok(result)
 }
 
+fn registration_network(phase: &Phase) -> KapiResult<&Network> {
+    match phase {
+        Phase::Configured(network) => Ok(network),
+        // Only a fresh probe can build the queues retired by stop.
+        Phase::Closed => Err(KapiError::NotSupported),
+        _ => Err(KapiError::Busy),
+    }
+}
+
 pub(super) fn registration(runtime: &Arc<Runtime>) -> KapiResult<AbiNetPortRegistration> {
     let phase = runtime.phase.read();
-    let Phase::Configured(network) = &*phase else {
-        return Err(KapiError::Busy);
-    };
+    let network = registration_network(&phase)?;
     let posted_rx_slots = network
         .rx
         .iter()
@@ -542,6 +549,17 @@ unsafe extern "C" fn set_interrupts_enabled(opaque: u64, enabled: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_network_cannot_be_registered_again() {
+        assert_eq!(
+            registration_network(&Phase::Closed).err(),
+            Some(KapiError::NotSupported)
+        );
+        for phase in [Phase::Negotiating, Phase::Transitioning] {
+            assert_eq!(registration_network(&phase).err(), Some(KapiError::Busy));
+        }
+    }
 
     #[test]
     fn deferred_refill_visits_every_queue_and_rotates_priority() {
