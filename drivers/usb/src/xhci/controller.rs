@@ -119,6 +119,43 @@ pub(super) struct TransferCompletionResult {
     pub memory: Option<CpuDmaLease>,
 }
 
+/// Reserve the fixed owner tables before acquiring the first shared DMA region.
+struct ControllerTables {
+    scratchpads: Vec<SharedRegion>,
+    device_contexts: Vec<Option<SharedRegion>>,
+    transfer_rings: Vec<Vec<Option<Box<EndpointQueue>>>>,
+    command_requests: Vec<CommandRequest>,
+}
+
+impl ControllerTables {
+    fn prepare(scratchpad_pages: u16) -> UsbResult<Self> {
+        fn reserved<T>(capacity: usize) -> UsbResult<Vec<T>> {
+            let mut entries = Vec::new();
+            entries
+                .try_reserve_exact(capacity)
+                .map_err(|_| UsbError::NoResources)?;
+            Ok(entries)
+        }
+
+        let scratchpads = reserved(usize::from(scratchpad_pages) + 1)?;
+        let mut device_contexts = reserved(MAX_SLOTS)?;
+        device_contexts.resize_with(MAX_SLOTS, || None);
+        let mut transfer_rings = reserved(MAX_SLOTS)?;
+        // LOOP_PROOF: mode=bounded; reason=One endpoint row per slot, including slot zero.;
+        for _ in 0..MAX_SLOTS {
+            let mut endpoints = reserved(MAX_ENDPOINTS)?;
+            endpoints.resize_with(MAX_ENDPOINTS, || None);
+            transfer_rings.push(endpoints);
+        }
+        Ok(Self {
+            scratchpads,
+            device_contexts,
+            transfer_rings,
+            command_requests: reserved(COMMAND_RING_SIZE - 1)?,
+        })
+    }
+}
+
 impl XhciController {
     /// 新しいxHCIコントローラを作成
     /// # Errors
@@ -134,6 +171,7 @@ impl XhciController {
 
         let command_identity = queue_identity(pci_locator, 0)?;
         let event_identity = queue_identity(pci_locator, 1)?;
+        let tables = ControllerTables::prepare(registers.limits.scratchpad_pages)?;
         let command_ring = PreparedProducerRing::prepare(
             allocate_dma(pci_locator, COMMAND_RING_SIZE * 16, DmaDirection::ToDevice)?,
             command_identity,
@@ -156,10 +194,7 @@ impl XhciController {
                 bytes[8..12].copy_from_slice(&(EVENT_RING_SIZE as u32).to_le_bytes());
             },
         )?;
-        let mut scratchpads = Vec::new();
-        scratchpads
-            .try_reserve_exact(usize::from(registers.limits.scratchpad_pages) + 1)
-            .map_err(|_| UsbError::NoResources)?;
+        let mut scratchpads = tables.scratchpads;
         for _ in 0..registers.limits.scratchpad_pages {
             let page = SharedRegion::prepare(
                 allocate_dma(pci_locator, 4096, DmaDirection::Bidirectional)?,
@@ -203,13 +238,6 @@ impl XhciController {
         )?;
         let context_stride = registers.limits.context_stride;
 
-        // Device contextsの初期化
-        let device_contexts: Vec<Option<SharedRegion>> = (0..MAX_SLOTS).map(|_| None).collect();
-        // Transfer ringsの初期化
-        let transfer_rings: Vec<Vec<Option<Box<EndpointQueue>>>> = (0..MAX_SLOTS)
-            .map(|_| (0..MAX_ENDPOINTS).map(|_| None).collect())
-            .collect();
-
         let controller = Self {
             pci_locator,
             registers,
@@ -222,10 +250,10 @@ impl XhciController {
             dcbaa: Mutex::new(dcbaa),
             scratchpads: Mutex::new(scratchpads),
             context_stride,
-            command_requests: Mutex::new(Vec::with_capacity(COMMAND_RING_SIZE - 1)),
+            command_requests: Mutex::new(tables.command_requests),
             failed_inputs: Mutex::new(Vec::new()),
-            device_contexts: Mutex::new(device_contexts),
-            transfer_rings: Mutex::new(transfer_rings),
+            device_contexts: Mutex::new(tables.device_contexts),
+            transfer_rings: Mutex::new(tables.transfer_rings),
             retirement_failures: Mutex::new(Vec::new()),
             running: AtomicBool::new(false),
         };
@@ -921,5 +949,28 @@ impl CompletionWake {
             Self::Command(receipt) => receipt.notify(),
             Self::Transfer(receipt) => receipt.notify(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controller_tables_reserve_fixed_slots_before_dma() {
+        let tables = ControllerTables::prepare(3).expect("empty controller tables");
+        assert!(tables.scratchpads.is_empty());
+        assert!(tables.scratchpads.capacity() >= 4);
+        assert!(tables.command_requests.is_empty());
+        assert!(tables.command_requests.capacity() >= COMMAND_RING_SIZE - 1);
+        assert_eq!(tables.device_contexts.len(), MAX_SLOTS);
+        assert!(tables.device_contexts.iter().all(Option::is_none));
+        assert_eq!(tables.transfer_rings.len(), MAX_SLOTS);
+        assert!(
+            tables
+                .transfer_rings
+                .iter()
+                .all(|row| row.len() == MAX_ENDPOINTS && row.iter().all(Option::is_none))
+        );
     }
 }
