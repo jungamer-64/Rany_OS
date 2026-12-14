@@ -673,13 +673,19 @@ impl NetworkStack {
         self.interfaces.retain(|if_id, _| topology.contains(*if_id));
 
         for entry in topology.into_entries() {
-            self.register_interface_state(entry.if_id, entry.config);
             if let Some(state) = self.interfaces.get_mut(&entry.if_id)
-                && state.igmp_link_epoch != entry.link_epoch
+                && state.link_epoch != entry.link_epoch
             {
-                // Discard queued reports from a previous physical link.
+                // A down/up can coalesce into one active snapshot. Treat old
+                // reports, neighbors and queued datagrams as on actual down,
+                // before a changed address can issue a new ARP request.
                 state.igmp = IgmpProcessor::new(entry.config.ipv4.address);
-                state.igmp_link_epoch = entry.link_epoch;
+                state.arp = ArpProcessor::new(entry.config.mac, entry.config.ipv4.address);
+                state.arp_pending_queue = ArpPendingQueue::new();
+            }
+            self.register_interface_state(entry.if_id, entry.config);
+            if let Some(state) = self.interfaces.get_mut(&entry.if_id) {
+                state.link_epoch = entry.link_epoch;
             }
         }
         self.applied_topology_revision = revision;

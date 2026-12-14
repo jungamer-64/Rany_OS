@@ -186,13 +186,17 @@ impl RuntimeCommandHandler {
                 EventHandleResult::Success
             }),
             RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::NeighborResolvedV4 { if_id, ip, mac },
+                crate::net::runtime::command::ControlCommand::NeighborResolvedV4 {
+                    if_id,
+                    link_epoch,
+                    ip,
+                    mac,
+                },
             ) => with_stack(stack, |stack| {
                 let now = crate::time::get_uptime_ms();
                 let ipv4 = crate::net::l3::ipv4::Ipv4Address::new(ip);
                 let mac_addr = crate::net::l2::ethernet::MacAddress::new(mac);
-                stack.arp_cache_insert_on(if_id, ipv4, mac_addr, now);
-                stack.drain_arp_pending_on(if_id, &ipv4);
+                stack.apply_arp_resolution_on(if_id, link_epoch, ipv4, mac_addr, now);
                 EventHandleResult::Success
             }),
             RuntimeCommand::Control(

@@ -239,6 +239,7 @@ pub(crate) enum ControlCommand {
     },
     NeighborResolvedV4 {
         if_id: NetIfId,
+        link_epoch: u64,
         ip: [u8; 4],
         mac: [u8; 6],
     },

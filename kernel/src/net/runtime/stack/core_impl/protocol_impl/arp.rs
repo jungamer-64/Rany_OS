@@ -7,6 +7,17 @@ use super::*;
 use crate::net::runtime::NetRuntimeHandle;
 
 impl NetworkStack {
+    // Topology refresh is nonblocking. An unapplied revision cannot prove
+    // that a cached neighbor or a probe still belongs to the current link.
+    fn current_arp_state(&self, if_id: NetIfId) -> Option<&InterfaceStackState> {
+        let revision =
+            crate::net::runtime::manager::current_interface_topology_revision_in(self.runtime);
+        if self.needs_interface_topology_revision(revision) {
+            return None;
+        }
+        self.interfaces.get(&if_id)
+    }
+
     /// Process ARP packet
     pub fn process_arp(
         &mut self,
@@ -16,12 +27,11 @@ impl NetworkStack {
         current_time: u64,
         src_mac: MacAddress,
     ) {
-        let result = {
-            let Some(state) = self.interfaces.get_mut(&if_id) else {
-                return;
-            };
-            state.arp.process(data, current_time, src_mac)
+        let Some(state) = self.current_arp_state(if_id) else {
+            return;
         };
+        let link_epoch = state.link_epoch;
+        let result = state.arp.process(data, current_time, src_mac);
 
         match result {
             ArpResult::SendReply {
@@ -47,6 +57,7 @@ impl NetworkStack {
                     crate::net::runtime::command::RuntimeCommand::Control(
                         crate::net::runtime::command::ControlCommand::NeighborResolvedV4 {
                             if_id,
+                            link_epoch,
                             ip: ip_bytes,
                             mac: mac_bytes,
                         },
@@ -218,7 +229,7 @@ impl NetworkStack {
     /// Success means local TX admission and a pending reply in this cache,
     /// not completion by the NIC.
     pub fn send_arp_probe_on(&mut self, if_id: super::NetIfId, target_ip: Ipv4Address) -> bool {
-        let Some(state) = self.interfaces.get(&if_id) else {
+        let Some(state) = self.current_arp_state(if_id) else {
             return false;
         };
         let mut packet = match self.alloc_ethernet_frame_packet(60) {
@@ -273,11 +284,30 @@ impl NetworkStack {
         if_id: super::NetIfId,
         ip: Ipv4Address,
     ) -> Option<bool> {
-        self.interfaces
-            .get(&if_id)?
+        self.current_arp_state(if_id)?
             .arp
             .cache()
             .has_resolved(ip, self.current_time())
+    }
+
+    /// A delayed notification must neither revive an old mapping nor drain
+    /// datagrams waiting on the replacement link.
+    pub(crate) fn apply_arp_resolution_on(
+        &mut self,
+        if_id: NetIfId,
+        link_epoch: u64,
+        ip: Ipv4Address,
+        mac: MacAddress,
+        current_time: u64,
+    ) {
+        let Some(state) = self.current_arp_state(if_id) else {
+            return;
+        };
+        if state.link_epoch != link_epoch {
+            return;
+        }
+        state.arp.cache().insert(ip, mac, current_time);
+        self.drain_arp_pending_on(if_id, &ip);
     }
 
     /// Insert an entry into a specific interface's ARP cache.
@@ -368,4 +398,114 @@ impl NetworkStack {
 
         self.drain_arp_pending_queue(if_id, resolved_ip, pending);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn arp_link_epoch_retires_neighbors_pending_data_and_delayed_publications() {
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::runtime::command::{ControlCommand, RuntimeCommand};
+    use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
+    use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let if_id = manager::register_interface_in(runtime, "arp", PrimaryPreference::Auto).unwrap();
+    let mut config = NetworkConfig::default();
+    manager::set_interface_config_in(runtime, if_id, config).unwrap();
+    manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+    let mut stack = NetworkStack::new_in(runtime);
+    stack.refresh_interface_topology();
+    stack.update_time(100);
+    let old = stack.interfaces[&if_id].link_epoch;
+    let peer = Ipv4Address::new([10, 0, 0, 8]);
+    let waiting = Ipv4Address::new([10, 0, 0, 9]);
+    let mac = MacAddress::new([2, 0, 0, 0, 0, 8]);
+    let publish = |stack: &mut NetworkStack, link_epoch, ip: Ipv4Address| {
+        let command = RuntimeCommand::Control(ControlCommand::NeighborResolvedV4 {
+            if_id,
+            link_epoch,
+            ip: ip.octets(),
+            mac: *mac.as_bytes(),
+        });
+        assert!(matches!(
+            RuntimeCommandHandler::new().dispatch(runtime, command, Some(stack)),
+            EventHandleResult::Success
+        ));
+    };
+    let enqueue = |stack: &mut NetworkStack| {
+        let state = stack.interfaces.get_mut(&if_id).unwrap();
+        state.arp.request_sent(waiting, 100);
+        let packet = PacketPayload::try_single(packet_fixture_with_data(b"pending")).unwrap();
+        assert!(
+            state
+                .arp_pending_queue
+                .try_enqueue(PendingIpv4Packet {
+                    next_hop: waiting,
+                    dst: waiting,
+                    src: Ipv4Address::ANY,
+                    payload: PendingIpv4Payload::Udp {
+                        src_port: 30000,
+                        dst_port: 30001,
+                        ttl: 64,
+                        data: crate::net::l4::udp::UdpPayload::Data(packet),
+                    },
+                    queued_at: 100,
+                })
+                .is_ok()
+        );
+    };
+    publish(&mut stack, old, peer);
+    enqueue(&mut stack);
+    config.ipv4.dns = Some(Ipv4Address::new([10, 0, 0, 53]));
+    manager::set_interface_config_in(runtime, if_id, config).unwrap();
+    stack.refresh_interface_topology();
+    assert_eq!(stack.has_resolved_arp_on(if_id, peer), Some(true));
+    assert!(
+        stack.interfaces[&if_id]
+            .arp
+            .cache()
+            .is_pending(waiting, 100)
+    );
+    assert_eq!(stack.interfaces[&if_id].arp_pending_queue.packets.len(), 1);
+
+    // No worker saw the down snapshot. A missed nonblocking refresh must
+    // still prevent both a stale conflict decision and a new probe.
+    manager::set_interface_link_state_in(runtime, if_id, LinkState::Down).unwrap();
+    manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+    let guard = runtime.context().manager.lock().ok().expect("manager");
+    stack.refresh_interface_topology();
+    assert_eq!(stack.has_resolved_arp_on(if_id, peer), None);
+    drop(guard);
+    assert!(!stack.send_arp_probe_on(if_id, peer));
+
+    stack.refresh_interface_topology();
+    let fresh = stack.interfaces[&if_id].link_epoch;
+    assert_ne!(fresh, old);
+    assert_eq!(stack.has_resolved_arp_on(if_id, peer), Some(false));
+    assert!(
+        !stack.interfaces[&if_id]
+            .arp
+            .cache()
+            .is_pending(waiting, 100)
+    );
+    assert!(
+        stack.interfaces[&if_id]
+            .arp_pending_queue
+            .packets
+            .is_empty()
+    );
+    enqueue(&mut stack);
+    publish(&mut stack, old, waiting);
+    assert!(
+        stack.interfaces[&if_id]
+            .arp
+            .cache()
+            .is_pending(waiting, 100)
+    );
+    assert_eq!(stack.interfaces[&if_id].arp_pending_queue.packets.len(), 1);
+    publish(&mut stack, old, peer);
+    assert_eq!(stack.has_resolved_arp_on(if_id, peer), Some(false));
+    publish(&mut stack, fresh, peer);
+    assert_eq!(stack.arp_resolve_on(if_id, peer, 100), Some(mac));
 }
