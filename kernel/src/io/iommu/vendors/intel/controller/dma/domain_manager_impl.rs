@@ -6,6 +6,23 @@ use super::*;
 use crate::io::iommu::common::domain::IommuDomain;
 use crate::io::iommu::vendors::intel::controller::init::CapabilityManager;
 use alloc::vec::Vec;
+use hashbrown::hash_map::Entry;
+
+/// Reuse the admitted bucket: removing and reinserting can require growth
+/// after publication. A rejected state is still removed before reporting
+/// the invariant failure, while a missing entry stays absent.
+fn finish_publication<K, V, S>(
+    entry: Entry<'_, K, V, S>,
+    promote: impl FnOnce(V) -> Option<V>,
+) -> bool {
+    let Entry::Occupied(slot) = entry else {
+        return false;
+    };
+    matches!(
+        slot.replace_entry_with(|_, state| promote(state)),
+        Entry::Occupied(_)
+    )
+}
 
 impl IommuController {
     pub(in crate::io::iommu) fn create_domain_on_all<'a>(
@@ -219,10 +236,13 @@ impl DomainManager for IommuController {
 
         let flush_domain = (self.cap & (1 << 7) == 0).then_some(domain_id);
         self.invalidate_context_translations(flush_domain)?;
-        let Some(DeviceBinding::Publishing(context)) = bindings.remove(&device) else {
+        let attached = finish_publication(bindings.entry(device), |state| match state {
+            DeviceBinding::Publishing(context) => Some(DeviceBinding::Attached(context)),
+            _ => None,
+        });
+        if !attached {
             unreachable!("the binding lock protects publication");
-        };
-        bindings.insert(device, DeviceBinding::Attached(context));
+        }
         Ok(())
     }
 
@@ -253,5 +273,40 @@ impl DomainManager for IommuController {
                 .map(|_| 0)
                 .map_err(|_| ()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finish_publication;
+
+    #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+    #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+    fn publication_moves_pending_owner_and_preserves_rejection_semantics() {
+        struct Owner(u16);
+        enum State {
+            Pending(Owner),
+            Ready(Owner),
+        }
+        fn promote(state: State) -> Option<State> {
+            match state {
+                State::Pending(owner) => Some(State::Ready(owner)),
+                State::Ready(_) => None,
+            }
+        }
+
+        let mut slots = hashbrown::HashMap::new();
+        slots.insert(1u8, State::Pending(Owner(19)));
+        let capacity = slots.capacity();
+        assert!(finish_publication(slots.entry(1), promote));
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots.capacity(), capacity);
+        assert!(matches!(slots.get(&1), Some(State::Ready(Owner(19)))));
+
+        // Rejecting a ready owner removes it; a later vacant lookup stays vacant.
+        assert!(!finish_publication(slots.entry(1), promote));
+        assert!(slots.is_empty());
+        assert!(!finish_publication(slots.entry(1), Some));
+        assert!(slots.is_empty());
     }
 }
