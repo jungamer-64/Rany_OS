@@ -649,24 +649,26 @@ impl DhcpClient {
 
     /// DHCPINFORM を開始する（即時送信 + Informing 遷移）
     pub fn inform(&self, current_tick: u64) -> Result<bool, &'static str> {
-        self.inform_bound(current_tick)
+        self.begin_inform(current_tick)?;
+        self.send_inform_packet_on(current_tick)
     }
 
-    fn inform_bound(&self, current_tick: u64) -> Result<bool, &'static str> {
-        // INFORM は既存アドレスを前提にする
-        {
-            let active = self.lease.lock().map_err(|_| "DHCP lease lock poisoned")?;
-            if active.is_none() {
-                return Err("No active lease available");
-            }
-            let mut state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
-            *state = DhcpState::Informing;
-            self.renew_requested.store(false, Ordering::SeqCst);
-            self.state_time.store(current_tick, Ordering::SeqCst);
-            self.retry_count.store(0, Ordering::SeqCst);
+    fn begin_inform(&self, current_tick: u64) -> Result<(), &'static str> {
+        let active = self.lease.lock().map_err(|_| "DHCP lease lock poisoned")?;
+        if active.is_none() {
+            return Err("No active lease available");
         }
-
-        self.send_inform_packet_on(current_tick)
+        let mut state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
+        // A live lease can also have an exchange in progress. Do not replace
+        // its XID or retry schedule with a manual configuration refresh.
+        if *state != DhcpState::Bound {
+            return Err("DHCP transaction already in progress");
+        }
+        *state = DhcpState::Informing;
+        self.renew_requested.store(false, Ordering::SeqCst);
+        self.state_time.store(current_tick, Ordering::SeqCst);
+        self.retry_count.store(0, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Drive DHCP state machine and emit outbound packets when state changes
@@ -1175,6 +1177,51 @@ mod tests {
 
     fn current_probe(client: &DhcpClient) -> OfferProbe {
         client.offer_probe(&client.state.lock().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn manual_inform_requires_an_idle_bound_lease() {
+        let client = managed_client(runtime_fixture(), "inform");
+        assert_eq!(client.inform(1_000), Err("No active lease available"));
+        assert_eq!(client.state(), DhcpState::Init);
+
+        let lease = test_offer();
+        *client.lease.lock().unwrap() = Some(lease);
+        *client.state.lock().unwrap() = DhcpState::Bound;
+        client.begin_inform(2_000).unwrap();
+        assert_eq!(client.state(), DhcpState::Informing);
+        assert_eq!(client.lease(), Some(lease));
+        assert_eq!(client.state_time.load(Ordering::SeqCst), 2_000);
+        assert_eq!(client.retry_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn manual_inform_preserves_an_active_exchange_and_its_retry_schedule() {
+        let client = managed_client(runtime_fixture(), "busy-inform");
+        let lease = test_offer();
+        *client.lease.lock().unwrap() = Some(lease);
+        for state in [
+            DhcpState::Renewing,
+            DhcpState::Rebinding,
+            DhcpState::Informing,
+        ] {
+            *client.state.lock().unwrap() = state;
+            let forced = state == DhcpState::Renewing;
+            client.renew_requested.store(forced, Ordering::SeqCst);
+            client.state_time.store(2_000, Ordering::SeqCst);
+            client.retry_count.store(2, Ordering::SeqCst);
+            client.xid.store(0x1234, Ordering::SeqCst);
+            assert_eq!(
+                client.inform(3_000),
+                Err("DHCP transaction already in progress")
+            );
+            assert_eq!(client.state(), state);
+            assert_eq!(client.lease(), Some(lease));
+            assert_eq!(client.xid.load(Ordering::SeqCst), 0x1234);
+            assert_eq!(client.state_time.load(Ordering::SeqCst), 2_000);
+            assert_eq!(client.retry_count.load(Ordering::SeqCst), 2);
+            assert_eq!(client.renew_requested.load(Ordering::SeqCst), forced);
+        }
     }
 
     #[test]
