@@ -538,7 +538,9 @@ pub fn stop(id: DriverDomainId) -> Result<(), DriverDomainError> {
     Ok(())
 }
 
-fn handle_snapshot(source: &[DriverHandle]) -> Result<Vec<DriverHandle>, DriverDomainError> {
+pub(super) fn handle_snapshot(
+    source: &[DriverHandle],
+) -> Result<Vec<DriverHandle>, DriverDomainError> {
     let mut handles = Vec::new();
     handles
         .try_reserve_exact(source.len())

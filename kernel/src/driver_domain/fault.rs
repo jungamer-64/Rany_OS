@@ -423,7 +423,9 @@ fn attempt_restart(id: DriverDomainId) -> Result<(), DriverDomainError> {
             ));
         }
         let registry = crate::driver_registry::driver_registry();
-        let handles = manager.with_cell(id, |cell| cell.driver_handles.clone())?;
+        let handles = manager.with_cell(id, |cell| {
+            super::lifecycle::handle_snapshot(&cell.driver_handles)
+        })??;
         // LOOP_PROOF: mode=bounded; reason=The finite retained handle snapshot is visited once and Busy returns with the remaining owners registered.;
         for handle in handles {
             if !matches!(
