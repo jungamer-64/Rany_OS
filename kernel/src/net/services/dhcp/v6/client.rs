@@ -253,6 +253,11 @@ impl DhcpV6Client {
             12
         };
         option(bytes, &mut offset, 3, &ia[..ia_len]);
+        if !matches!(request, ClientMessage::Release(_)) {
+            // RFC 9915 §§18.2, 21.7 and RFC 3646: request recursive DNS
+            // servers, the search list and SOL_MAX_RT in a single top-level ORO.
+            option(bytes, &mut offset, 6, &[0, 23, 0, 24, 0, 82]);
+        }
         offset
     }
 
@@ -456,6 +461,7 @@ pub(crate) mod tests {
     const SERVER_ID: [u8; 6] = [0, 3, 0, 1, 2, 3];
     const OTHER_ID: [u8; 6] = [0, 3, 0, 1, 2, 4];
     const XID: [u8; 3] = [1, 2, 3];
+    const ORO: [u8; 10] = [0, 6, 0, 6, 0, 23, 0, 24, 0, 82];
 
     fn payload(bytes: &[u8]) -> PacketPayload {
         #[cfg(all(test, any(feature = "std", target_os = "linux")))]
@@ -525,7 +531,7 @@ pub(crate) mod tests {
         bytes
     }
 
-    fn server(id: &[u8; 6]) -> Server {
+    fn server(id: &[u8]) -> Server {
         Server {
             id: ServerId::parse(crate::net::payload::PayloadSpanRef::from_payload(&payload(
                 id,
@@ -600,8 +606,9 @@ pub(crate) mod tests {
         let mut bytes = [0; 256];
         let len = client.encode(&mut bytes, &exchange(), &ClientMessage::Solicit);
         assert_eq!(&bytes[..4], &[1, 1, 2, 3]);
-        assert_eq!(len, 34);
+        assert_eq!(len, 44);
         assert_eq!(&bytes[22..26], &client.iaid.to_be_bytes());
+        assert_eq!(&bytes[34..len], &ORO);
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -647,7 +654,53 @@ pub(crate) mod tests {
         assert_eq!(&bytes[..4], &[3, 1, 2, 3]);
         assert_eq!(&bytes[18..28], &[0, 2, 0, 6, 0, 3, 0, 1, 2, 3]);
         assert_eq!(&bytes[48..64], ADDRESS.as_bytes());
-        assert_eq!(len, 72);
+        assert_eq!(len, 82);
+        assert_eq!(&bytes[72..len], &ORO);
+    }
+
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    #[test]
+    fn request_options_fit_after_the_longest_server_id() {
+        let client = interface();
+        let mut id = [0x42; 130];
+        id[..6].copy_from_slice(&[0, 2, 0, 0, 0, 1]);
+        let server = server(&id);
+        let mut bytes = [0; 256];
+        let len = client.encode(
+            &mut bytes,
+            &exchange(),
+            &ClientMessage::Request(&server, ADDRESS),
+        );
+        assert_eq!(len, 206);
+        assert_eq!(&bytes[22..152], &id);
+        assert_eq!(&bytes[196..len], &ORO);
+    }
+
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    #[test]
+    fn reply_publishes_requested_dns_on_the_client_interface() {
+        let client = interface();
+        set_up(&client);
+        *phase(&client) = requesting();
+        let dns = Ipv6Address::new([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53]);
+        let mut reply = response(
+            &client,
+            DhcpV6MessageType::Reply,
+            XID,
+            &SERVER_ID,
+            client.iaid,
+            60,
+            120,
+        );
+        option(&mut reply, 23, dns.as_bytes());
+        option(&mut reply, 24, b"\x03lab\x04test\0");
+        client.receive(payload(&reply), SERVER, 1000).unwrap();
+        let services = manager::primary_services_in(client.runtime, 1000).unwrap();
+        assert_eq!(services.if_id, client.if_id);
+        assert_eq!(services.servers_v6(), &[dns]);
+        let lease = services.v6.unwrap();
+        assert_eq!(lease.domains.len(), 1);
+        assert_eq!(lease.domains[0].as_str(), "lab.test");
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -898,11 +951,18 @@ pub(crate) mod tests {
         assert_eq!(renew.server().unwrap().address, SERVER);
         assert!(rebind.server().is_none());
         let mut bytes = [0; 256];
-        client.encode(&mut bytes, &exchange(), &renew);
+        let len = client.encode(&mut bytes, &exchange(), &renew);
         assert_eq!(bytes[0], 5);
         assert_eq!(&bytes[22..28], &SERVER_ID);
-        client.encode(&mut bytes, &exchange(), &rebind);
+        assert_eq!(&bytes[72..len], &ORO);
+        let len = client.encode(&mut bytes, &exchange(), &rebind);
         assert_eq!(bytes[0], 6);
         assert_eq!(&bytes[18..22], &[0, 3, 0, 40]);
+        assert_eq!(&bytes[62..len], &ORO);
+        let len = client.encode(&mut bytes, &exchange(), &ClientMessage::Release(&binding));
+        assert_eq!(bytes[0], 8);
+        assert_eq!(&bytes[22..28], &SERVER_ID);
+        assert_eq!(&bytes[48..64], ADDRESS.as_bytes());
+        assert_eq!(len, 72);
     }
 }
