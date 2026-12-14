@@ -81,7 +81,15 @@ fn prepare_command_state(unit: &AmdIommuUnit) -> Result<AmdCommandState, IommuEr
         core::ptr::write_bytes(virt_base.as_u64() as *mut u8, 0, cmd::CMD_BUFFER_BYTES);
     }
 
-    let sync_phys = alloc_contiguous_frames(1).map_err(|_| IommuError::OutOfMemory)?;
+    let sync_phys = match alloc_contiguous_frames(1) {
+        Ok(sync_phys) => sync_phys,
+        Err(_) => {
+            // Only this unit's private command RAM exists here. It has not
+            // been registered for protection or published to the controller.
+            crate::mm::phys::frame_allocator::dealloc_contiguous_frames(phys_base);
+            return Err(IommuError::OutOfMemory);
+        }
+    };
     let sync_virt = phys_to_virt(PhysAddr::new(sync_phys.as_u64()));
     let sync_ptr = NonNull::new(sync_virt.as_u64() as *mut u64).ok_or(IommuError::HardwareError)?;
     unsafe {
