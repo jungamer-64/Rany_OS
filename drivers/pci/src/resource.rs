@@ -102,6 +102,23 @@ pub enum FunctionResourceError {
     Exhausted,
 }
 
+// Replacing the previous snapshot for this BDF keeps LIVE from pinning a
+// second, obsolete slot when the function is retained again.
+fn select_pin_slot(
+    bdf: BdfAddress,
+    eligible: impl Iterator<Item = (usize, Option<BdfAddress>)>,
+) -> Result<usize, FunctionResourceError> {
+    let mut first = None;
+    // LOOP_PROOF: mode=bounded; reason=The locked pin table yields at most MAX_PINS candidates once.;
+    for (index, previous) in eligible {
+        if previous == Some(bdf) {
+            return Ok(index);
+        }
+        first.get_or_insert(index);
+    }
+    first.ok_or(FunctionResourceError::Exhausted)
+}
+
 /// Pins BAR assignments before granting register access. Enumeration reuses
 /// their extents while retained, so it never writes sizing masks into a live BAR.
 ///
@@ -121,13 +138,18 @@ pub fn retain(bdf: BdfAddress) -> Result<Arc<FunctionResources>, FunctionResourc
     if is_retained(bdf) {
         return Err(FunctionResourceError::Busy);
     }
-    let slot = pins
-        .iter_mut()
-        .find(|pin| {
-            pin.as_ref()
-                .is_none_or(|entry| entry.owner.strong_count() == 0 && !is_retained(entry.info.bdf))
-        })
-        .ok_or(FunctionResourceError::Exhausted)?;
+    let eligible = pins
+        .iter()
+        .enumerate()
+        .filter_map(|(index, pin)| match pin {
+            None => Some((index, None)),
+            Some(entry) if entry.owner.strong_count() == 0 && !is_retained(entry.info.bdf) => {
+                Some((index, Some(entry.info.bdf)))
+            }
+            Some(_) => None,
+        });
+    let index = select_pin_slot(bdf, eligible)?;
+    let slot = &mut pins[index];
     let scanner = PciBusScanner::new(crate::legacy::get_legacy_accessor());
     let info = scanner
         .read_unretained_device(bdf)
@@ -210,6 +232,26 @@ fn decode_bridge_buses(bus: u8, raw: u32) -> Result<BridgeBuses, BridgeBusError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_slot_prefers_the_same_function_then_the_first_eligible_index() {
+        let target = BdfAddress::new(0, 2, 1);
+        let other = BdfAddress::new(0, 2, 0);
+        let candidates = [(1, None), (3, Some(other)), (5, Some(target))];
+        assert_eq!(select_pin_slot(target, candidates.into_iter()), Ok(5));
+        assert_eq!(
+            select_pin_slot(target, candidates[..2].iter().copied()),
+            Ok(1)
+        );
+        assert_eq!(
+            select_pin_slot(target, [(3, Some(other)), (4, None)].into_iter()),
+            Ok(3)
+        );
+        assert_eq!(
+            select_pin_slot(target, core::iter::empty()),
+            Err(FunctionResourceError::Exhausted)
+        );
+    }
 
     #[test]
     fn bridge_bus_range_checks_primary_and_complete_downstream_extent() {
