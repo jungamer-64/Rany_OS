@@ -242,7 +242,8 @@ impl HierarchicalBitmap {
     /// Searches from 0 up to limit, ensuring the allocated index is specifically < limit.
     pub fn allocate_one_below(&self, limit_idx: usize) -> Option<usize> {
         // Linear scan from 0 to ensure finding first fit below limit
-        let l2_limit = (limit_idx + UNITS_PER_L2_BIT - 1) / UNITS_PER_L2_BIT;
+        let limit_idx = limit_idx.min(self.total_units);
+        let l2_limit = limit_idx.div_ceil(UNITS_PER_L2_BIT);
         let l2_scan_end = l2_limit.min(self.summary_l2.len());
 
         for l2_idx in 0..l2_scan_end {
@@ -714,6 +715,20 @@ impl core::fmt::Debug for HierarchicalBitmap {
             .field("free_count", &self.free_count())
             .finish()
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn bounded_bitmap_limit_is_exclusive_and_reuses_returned_units() {
+    let bitmap = HierarchicalBitmap::new(65);
+    assert_eq!(bitmap.allocate_one_below(0), None);
+    assert_eq!(bitmap.mark_allocated_range(0, 64), 64);
+    assert_eq!(bitmap.allocate_one_below(64), None);
+    assert_eq!(bitmap.allocate_one_below(65), Some(64));
+    assert_eq!(bitmap.allocate_one_below(68), None);
+    assert!(bitmap.mark_free(64));
+    assert_eq!(bitmap.allocate_one_below(68), Some(64));
+    assert_eq!(bitmap.free_count(), 0);
 }
 
 #[cfg(feature = "qemu-test-export")]
