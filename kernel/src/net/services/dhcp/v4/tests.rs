@@ -411,6 +411,7 @@ pub fn test_build_decline_and_build_release_contents() {
     let len = client
         .build_decline(&mut dbuf, declined_ip, server_ip, 0)
         .expect("build_decline failed");
+    assert_eq!(&dbuf[10..12], &[0, 0]);
     let opts = &dbuf[DhcpHeader::SIZE..len];
     // check MessageType Decline present
     assert!(

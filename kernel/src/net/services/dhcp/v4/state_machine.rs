@@ -253,7 +253,8 @@ impl DhcpClient {
         buffer[3] = 0; // hops
         buffer[4..8].copy_from_slice(&xid.to_be_bytes());
         buffer[8..10].copy_from_slice(&0u16.to_be_bytes()); // secs
-        buffer[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // flags: broadcast
+        // RFC 2131 Table 5: DECLINE is broadcast but requests no reply.
+        // Leave the BOOTP flags zero in the cleared header.
         buffer[28..34].copy_from_slice(self.mac_address.as_bytes());
 
         let mut offset = DhcpHeader::SIZE;
@@ -993,6 +994,27 @@ mod tests {
     use super::*;
     use crate::net::l2::ethernet::MacAddress;
     use crate::net::runtime::context::tests::runtime_fixture;
+
+    #[test]
+    fn decline_does_not_request_a_broadcast_reply() {
+        let client = DhcpClient::new(
+            runtime_fixture(),
+            NetIfId(1),
+            MacAddress::new([2, 0, 0, 0, 1, 1]),
+        );
+        client.xid.store(0xaabb_ccdd, Ordering::SeqCst);
+        let mut bytes = [0xff; DHCP_MAX_MESSAGE_SIZE];
+        let len = client
+            .build_decline(
+                &mut bytes,
+                Ipv4Address::new([192, 0, 2, 10]),
+                Some(Ipv4Address::new([192, 0, 2, 1])),
+                0,
+            )
+            .unwrap();
+        let header = DhcpHeader::decode_from(&bytes[..len]).unwrap();
+        assert_eq!(header.flags, [0; 2]);
+    }
 
     #[test]
     fn offer_conflicts_require_a_live_arp_entry_on_the_offered_link() {
