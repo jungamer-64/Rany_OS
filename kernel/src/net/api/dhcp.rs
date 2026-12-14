@@ -279,6 +279,14 @@ impl DhcpReleaseFuture {
             sent: false,
         }
     }
+
+    /// The worker reports whether it found a primary client, not release success.
+    pub(crate) async fn checked(mut self) -> Result<bool, &'static str> {
+        let found = (&mut self).await;
+        self.sent
+            .then_some(found)
+            .ok_or("network event dispatch failed")
+    }
 }
 
 impl Future for DhcpReleaseFuture {
@@ -529,6 +537,38 @@ impl Future for DhcpLastReleasedFuture {
 
 pub fn dhcp_last_released_in(runtime: NetRuntimeHandle) -> DhcpLastReleasedFuture {
     DhcpLastReleasedFuture::new(runtime)
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn checked_dhcp_release_distinguishes_dispatch_failure_from_client_presence() {
+    use crate::net::runtime::command::complete_command;
+    use core::pin::pin;
+    use core::task::Waker;
+
+    assert!(crate::cpu::try_runtime().is_none());
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut rejected = pin!(dhcp_release_in(runtime).checked());
+    assert_eq!(
+        rejected.as_mut().poll(&mut cx),
+        Poll::Ready(Err("network event dispatch failed"))
+    );
+    assert_eq!(
+        pin!(dhcp_release_in(runtime)).poll(&mut cx),
+        Poll::Ready(false)
+    );
+
+    // Supply worker replies on isolated tickets without running a release.
+    for found in [false, true] {
+        let mut request = dhcp_release_in(runtime);
+        request.sent = true;
+        let ticket = request.reply;
+        let mut checked = pin!(request.checked());
+        assert!(checked.as_mut().poll(&mut cx).is_pending());
+        complete_command(ticket, found);
+        assert_eq!(checked.as_mut().poll(&mut cx), Poll::Ready(Ok(found)));
+    }
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]

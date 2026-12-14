@@ -407,9 +407,13 @@ impl NetNamespace {
 
     /// DHCP release — 非同期版（推奨）
     pub async fn dhcp_release() -> ExoValue<'static> {
-        let released =
-            crate::net::api::dhcp::dhcp_release_in(crate::net::runtime::default_runtime()).await;
-        ExoValue::Bool(released)
+        match crate::net::api::dhcp::dhcp_release_in(crate::net::runtime::default_runtime())
+            .checked()
+            .await
+        {
+            Ok(found) => ExoValue::Bool(found),
+            Err(error) => ExoValue::Error(String::from(error)),
+        }
     }
 
     /// DHCP inform — 非同期版（推奨）
