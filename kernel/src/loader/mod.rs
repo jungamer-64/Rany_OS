@@ -582,6 +582,14 @@ fn validate_cell_requirements(name: &str, loader: &elf::ElfLoader<'_>) -> Result
     Ok(())
 }
 
+fn copy_loader_name(source: &str) -> Result<String, LoadError> {
+    let mut name = String::new();
+    name.try_reserve_exact(source.len())
+        .map_err(|_| LoadError::OutOfMemory)?;
+    name.push_str(source);
+    Ok(name)
+}
+
 fn prepare_import_names(imports: Vec<Cow<'_, str>>) -> Result<Vec<String>, LoadError> {
     let mut names = Vec::new();
     names
@@ -591,13 +599,7 @@ fn prepare_import_names(imports: Vec<Cow<'_, str>>) -> Result<Vec<String>, LoadE
     for import in imports {
         let name = match import {
             Cow::Owned(name) => name,
-            Cow::Borrowed(source) => {
-                let mut name = String::new();
-                name.try_reserve_exact(source.len())
-                    .map_err(|_| LoadError::OutOfMemory)?;
-                name.push_str(source);
-                name
-            }
+            Cow::Borrowed(source) => copy_loader_name(source)?,
         };
         names.push(name);
     }
@@ -630,6 +632,7 @@ fn load_cell_with_flags<'a>(
     // Mapping only needs the segment plan. Own the resolved names before
     // acquiring image resources or publishing anything in the registry.
     let imports = prepare_import_names(cell_info.imports)?;
+    let name = copy_loader_name(name)?;
     let cell_info = CellInfo {
         imports: Vec::new(),
         ..cell_info
@@ -650,7 +653,7 @@ fn load_cell_with_flags<'a>(
             id,
             code: generation,
             runtime: cell_runtime::CellRuntime::Uninitialized,
-            name: name.into(),
+            name,
             state: CellState::Loaded,
             load_address: loaded.base_address,
             load_size: loaded.size,
@@ -880,6 +883,17 @@ mod tests {
 
         assert_eq!(names, ["仮想NIC", "clock_ticks"]);
         assert_eq!(names[1].as_ptr(), storage);
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn loader_name_copy_preserves_utf8_prefix_and_empty_name() {
+        let source = String::from("update-仮想NIC");
+        let name = copy_loader_name(&source).expect("copy cell name");
+        drop(source);
+
+        assert_eq!(name, "update-仮想NIC");
+        assert_eq!(copy_loader_name("").expect("empty name"), "");
     }
 
     fn registry_snapshot() -> (usize, usize) {
