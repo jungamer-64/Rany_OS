@@ -9,6 +9,7 @@ use crate::net::l3::icmp::{IcmpBuilder, IcmpType};
 use crate::net::l3::ipv4::Ipv4Header;
 use crate::net::l4::tcp::EndpointAddr as TcpEndpointAddr;
 use crate::net::runtime::NetRuntimeHandle;
+use crate::net::runtime::icmp::{EchoOwner, icmp_runtime_in};
 use crate::net::runtime::transport::tcp_table_in;
 
 fn checksum_payload_span(span: crate::net::payload::PayloadSpanRef<'_>, initial: u32) -> u16 {
@@ -836,12 +837,13 @@ impl NetworkStack {
     }
 
     /// Send ICMP echo request (ping)
-    pub fn send_icmp_echo_request_on(
+    pub(crate) fn send_icmp_echo_request_on(
         &mut self,
         if_id: super::NetIfId,
         target: Ipv4Address,
         sequence: u16,
-    ) -> Result<u64, ()> {
+        owner: Option<EchoOwner>,
+    ) -> Result<(), ()> {
         let identifier = 0x1234u16; // Fixed identifier for now
 
         let (config, local_ip) = self.resolve_ipv4_egress_on(if_id, None).map_err(|_| ())?;
@@ -903,15 +905,22 @@ impl NetworkStack {
                         frame.set_payload_len(ip_len);
 
                         let total_len = frame.as_bytes().len();
-                        let send_time = self.current_time();
                         drop(frame);
 
                         if set_packet_visible_len(&mut packet, total_len).is_ok()
                             && let Ok(payload) =
                                 kernel_api::resource::net::PacketPayload::try_single(packet)
-                            && self
-                                .transmit_frame_on(if_id, TxFrame::whole(payload))
-                                .is_ok()
+                            && icmp_runtime_in(self.runtime).submit_echo(
+                                target.octets(),
+                                sequence,
+                                owner,
+                                || {
+                                    let frame = TxFrame::whole(payload);
+                                    let started_ns = crate::time::precise_time_nanos();
+                                    self.transmit_frame_on(if_id, frame).ok()?;
+                                    Some(started_ns)
+                                },
+                            )
                         {
                             log::info!(
                                 "[NET-PING] Sent ICMP echo to {}.{}.{}.{} seq={}",
@@ -921,7 +930,7 @@ impl NetworkStack {
                                 target.as_bytes()[3],
                                 sequence
                             );
-                            return Ok(send_time);
+                            return Ok(());
                         }
                     }
                 }

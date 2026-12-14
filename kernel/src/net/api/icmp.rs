@@ -9,7 +9,7 @@ use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::CommandDispatch;
 pub use crate::net::runtime::icmp::IcmpEchoResult;
-use crate::net::runtime::icmp::{EchoWaiter, icmp_runtime_in};
+use crate::net::runtime::icmp::{EchoOwner, EchoWaiter, icmp_runtime_in};
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
@@ -29,6 +29,7 @@ pub fn enqueue_icmp_echo_in(runtime: NetRuntimeHandle, target: [u8; 4], seq: u16
             crate::net::runtime::command::ControlCommand::IcmpEchoRequest {
                 target,
                 sequence: seq,
+                owner: None,
             },
         ),
     );
@@ -39,9 +40,9 @@ pub(crate) fn notify_icmp_echo_reply_in(
     runtime: NetRuntimeHandle,
     source: [u8; 4],
     sequence: u16,
-    rtt_us: u64,
+    received_ns: u64,
 ) {
-    crate::net::runtime::icmp::icmp_runtime_in(runtime).notify_echo_reply(source, sequence, rtt_us);
+    icmp_runtime_in(runtime).notify_echo_reply(source, sequence, received_ns);
 }
 
 pub struct IcmpEchoFuture {
@@ -62,7 +63,11 @@ impl ActiveEcho {
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
-        enqueue: impl FnOnce(&mut CommandDispatch, &mut Context<'_>) -> Poll<Result<(), EndpointError>>,
+        enqueue: impl FnOnce(
+            &mut CommandDispatch,
+            EchoOwner,
+            &mut Context<'_>,
+        ) -> Poll<Result<(), EndpointError>>,
     ) -> Poll<Result<IcmpEchoResult, EndpointError>> {
         // As with task::with_timeout, an already delivered reply wins a tie.
         if self.dispatch.is_none()
@@ -79,7 +84,7 @@ impl ActiveEcho {
             Poll::Pending => {}
         }
         if let Some(dispatch) = &mut self.dispatch {
-            ready!(enqueue(dispatch, cx))?;
+            ready!(enqueue(dispatch, self.waiter.owner(), cx))?;
             self.dispatch = None;
             return self.waiter.poll_result(cx.waker());
         }
@@ -111,7 +116,11 @@ impl IcmpEchoFuture {
         &mut self,
         cx: &mut Context<'_>,
         start_timer: impl FnOnce(u64) -> SleepFuture,
-        enqueue: impl FnOnce(&mut CommandDispatch, &mut Context<'_>) -> Poll<Result<(), EndpointError>>,
+        enqueue: impl FnOnce(
+            &mut CommandDispatch,
+            EchoOwner,
+            &mut Context<'_>,
+        ) -> Poll<Result<(), EndpointError>>,
     ) -> Poll<Result<IcmpEchoResult, EndpointError>> {
         if let Some(timeout_ms) = self.timeout_ms.take() {
             let waiter =
@@ -141,12 +150,13 @@ impl Future for IcmpEchoFuture {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let (target, sequence) = (this.target, this.sequence);
-        this.poll_with(cx, crate::task::sleep_ms, |dispatch, cx| {
+        this.poll_with(cx, crate::task::sleep_ms, |dispatch, owner, cx| {
             dispatch.poll(cx, || {
                 crate::net::runtime::command::RuntimeCommand::Control(
                     crate::net::runtime::command::ControlCommand::IcmpEchoRequest {
                         target,
                         sequence,
+                        owner: Some(owner),
                     },
                 )
             })
@@ -215,13 +225,13 @@ mod tests {
                 CLOCK.sleep_ms(delay)
             };
             assert!(
-                ping.poll_with(&mut cx, start, |_, _| Poll::Pending)
+                ping.poll_with(&mut cx, start, |_, _, _| Poll::Pending)
                     .is_pending()
             );
             CLOCK.tick();
             assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
             assert!(
-                ping.poll_with(&mut cx, start, |_, _| {
+                ping.poll_with(&mut cx, start, |_, _, _| {
                     if accept_on_retry {
                         Poll::Ready(Ok(()))
                     } else {
@@ -233,7 +243,7 @@ mod tests {
             CLOCK.tick();
             assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
             assert!(matches!(
-                ping.poll_with(&mut cx, start, |_, _| panic!("late enqueue")),
+                ping.poll_with(&mut cx, start, |_, _, _| panic!("late enqueue")),
                 Poll::Ready(Err(EndpointError::Timeout))
             ));
             assert_eq!(CLOCK.active_timers(), 0);
@@ -257,25 +267,31 @@ mod tests {
         let mut first = ping_in(runtime, PEER, 8);
         assert!(
             first
-                .poll_with(&mut cx, start, |_, _| Poll::Ready(Ok(())))
+                .poll_with(&mut cx, start, |_, owner, _| {
+                    assert!(
+                        icmp_runtime_in(runtime).submit_echo(PEER, 8, Some(owner), || Some(1_000))
+                    );
+                    Poll::Ready(Ok(()))
+                })
                 .is_pending()
         );
         let mut duplicate = ping_in(runtime, PEER, 8);
         assert!(matches!(
-            duplicate.poll_with(&mut cx, start, |_, _| panic!("duplicate enqueue")),
+            duplicate.poll_with(&mut cx, start, |_, _, _| panic!("duplicate enqueue")),
             Poll::Ready(Err(EndpointError::AddressInUse))
         ));
         drop(duplicate);
-        notify_icmp_echo_reply_in(runtime, PEER, 8, 123);
+        notify_icmp_echo_reply_in(runtime, PEER, 8, 124_999);
+        notify_icmp_echo_reply_in(runtime, PEER, 8, 200_000);
         assert!(matches!(
-            first.poll_with(&mut cx, start, |_, _| panic!("already sent")),
+            first.poll_with(&mut cx, start, |_, _, _| panic!("already sent")),
             Poll::Ready(Ok(IcmpEchoResult { rtt_us: 123, .. }))
         ));
         assert_eq!(CLOCK.active_timers(), 0);
 
         let mut next = ping_in(runtime, PEER, 8);
         assert!(
-            next.poll_with(&mut cx, start, |_, _| Poll::Pending)
+            next.poll_with(&mut cx, start, |_, _, _| Poll::Pending)
                 .is_pending()
         );
         drop(first);
@@ -302,7 +318,7 @@ mod tests {
             zero.poll_with(
                 &mut cx,
                 |delay| CLOCK.sleep_ms(delay),
-                |_, _| panic!("zero deadline")
+                |_, _, _| panic!("zero deadline")
             ),
             Poll::Ready(Err(EndpointError::Timeout))
         ));
@@ -311,7 +327,7 @@ mod tests {
             refused.poll_with(
                 &mut cx,
                 |delay| CLOCK.sleep_ms(delay),
-                |_, _| Poll::Ready(Err(EndpointError::NetworkUnreachable))
+                |_, _, _| Poll::Ready(Err(EndpointError::NetworkUnreachable))
             ),
             Poll::Ready(Err(EndpointError::NetworkUnreachable))
         ));
@@ -321,7 +337,7 @@ mod tests {
             failed.poll_with(
                 &mut cx,
                 |_| CLOCK.sleep_ms(u64::MAX),
-                |_, _| panic!("failed timer")
+                |_, _, _| panic!("failed timer")
             ),
             Poll::Ready(Err(EndpointError::Timer(TimerError::ClockExhausted)))
         ));
@@ -331,5 +347,63 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(CLOCK.active_timers(), 0);
+    }
+
+    #[test]
+    fn echo_rtt_waits_for_tx_admission_and_uses_the_first_reply() {
+        let runtime = runtime_fixture();
+        let registry = icmp_runtime_in(runtime);
+        for admitted in [false, true] {
+            let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&wakes));
+            let waiter = registry.register_echo_waiter(PEER, 10).unwrap();
+            assert!(waiter.poll_result(&waker).is_pending());
+            notify_icmp_echo_reply_in(runtime, PEER, 10, 1_000);
+            assert!(waiter.poll_result(&waker).is_pending());
+            let sent = registry.submit_echo(PEER, 10, Some(waiter.owner()), || {
+                notify_icmp_echo_reply_in(runtime, PEER, 10, 55_999);
+                notify_icmp_echo_reply_in(runtime, PEER, 10, 60_000);
+                assert!(waiter.poll_result(&waker).is_pending());
+                assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+                admitted.then_some(50_000)
+            });
+            assert_eq!(sent, admitted);
+            notify_icmp_echo_reply_in(runtime, PEER, 10, 100_000);
+            assert_eq!(wakes.0.load(Ordering::Relaxed), usize::from(admitted));
+            if admitted {
+                assert!(matches!(
+                    waiter.poll_result(&waker),
+                    Poll::Ready(Ok(IcmpEchoResult { rtt_us: 5, .. }))
+                ));
+            } else {
+                assert!(waiter.poll_result(&waker).is_pending());
+            }
+        }
+    }
+
+    #[test]
+    fn echo_tx_completion_cannot_arm_a_reused_registration() {
+        let runtime = runtime_fixture();
+        let registry = icmp_runtime_in(runtime);
+        let old = registry.register_echo_waiter(PEER, 11).unwrap();
+        let old_owner = old.owner();
+        let mut replacement = None;
+        assert!(registry.submit_echo(PEER, 11, Some(old_owner), || {
+            notify_icmp_echo_reply_in(runtime, PEER, 11, 12_000);
+            drop(old);
+            replacement = Some(registry.register_echo_waiter(PEER, 11).unwrap());
+            Some(10_000)
+        }));
+        let current = replacement.unwrap();
+        assert!(!registry.submit_echo(PEER, 11, Some(old_owner), || panic!("retired owner")));
+        assert!(registry.submit_echo(PEER, 11, None, || Some(15_000)));
+        notify_icmp_echo_reply_in(runtime, PEER, 11, 16_000);
+        assert!(current.poll_result(Waker::noop()).is_pending());
+        assert!(registry.submit_echo(PEER, 11, Some(current.owner()), || Some(20_000)));
+        notify_icmp_echo_reply_in(runtime, PEER, 11, 20_000);
+        assert!(matches!(
+            current.poll_result(Waker::noop()),
+            Poll::Ready(Ok(IcmpEchoResult { rtt_us: 0, .. }))
+        ));
     }
 }

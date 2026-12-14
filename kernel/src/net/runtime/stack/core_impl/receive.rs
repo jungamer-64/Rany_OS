@@ -72,12 +72,11 @@ impl NetworkStack {
             IcmpResult::EchoReplyReceived { sequence } => {
                 // The waiter is runtime-wide. A queued second delivery could
                 // complete a different ping after this key has been reused.
-                let rtt_us = 0;
                 crate::net::api::icmp::notify_icmp_echo_reply_in(
                     runtime,
                     *src_ip.as_bytes(),
                     sequence,
-                    rtt_us,
+                    crate::time::precise_time_nanos(),
                 );
             }
             IcmpResult::Error { icmp_type, code } => {
@@ -907,6 +906,11 @@ pub(super) fn assert_echo_reply_is_immediate(
     let source = *peer.as_bytes();
     let waiter = registry.register_echo_waiter(source, sequence).unwrap();
     assert!(waiter.poll_result(Waker::noop()).is_pending());
+    assert!(
+        registry.submit_echo(source, sequence, Some(waiter.owner()), || {
+            Some(crate::time::precise_time_nanos())
+        })
+    );
 
     let mut bytes = [0; IcmpEchoHeader::SIZE];
     let len = IcmpEchoBuilder::new(&mut bytes)

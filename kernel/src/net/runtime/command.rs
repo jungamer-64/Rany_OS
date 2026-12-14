@@ -197,6 +197,7 @@ pub(crate) enum ControlCommand {
     IcmpEchoRequest {
         target: [u8; 4],
         sequence: u16,
+        owner: Option<crate::net::runtime::icmp::EchoOwner>,
     },
     ArpResolveRequest {
         if_id: NetIfId,

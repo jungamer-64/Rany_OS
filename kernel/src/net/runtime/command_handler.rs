@@ -81,24 +81,24 @@ impl RuntimeCommandHandler {
             RuntimeCommand::Transport(TransportCommand::RawSend(command)) => {
                 self.handle_raw_send_command(runtime, stack, command)
             }
-            RuntimeCommand::Control(ControlCommand::IcmpEchoRequest { target, sequence }) => {
-                with_stack(stack, |stack| {
-                    let target_ip = crate::net::l3::ipv4::Ipv4Address::new(target);
-                    let Ok(if_id) = crate::net::runtime::manager::resolve_ipv4_interface_in(
-                        runtime,
-                        crate::net::types::InterfaceScope::Any,
-                        target_ip,
-                    ) else {
-                        return EventHandleResult::ProtocolError(EndpointError::NetworkUnreachable);
-                    };
-                    match stack.send_icmp_echo_request_on(if_id, target_ip, sequence) {
-                        Ok(_) => EventHandleResult::Success,
-                        Err(_) => {
-                            EventHandleResult::ProtocolError(EndpointError::ResourceExhausted)
-                        }
-                    }
-                })
-            }
+            RuntimeCommand::Control(ControlCommand::IcmpEchoRequest {
+                target,
+                sequence,
+                owner,
+            }) => with_stack(stack, |stack| {
+                let target_ip = crate::net::l3::ipv4::Ipv4Address::new(target);
+                let Ok(if_id) = crate::net::runtime::manager::resolve_ipv4_interface_in(
+                    runtime,
+                    crate::net::types::InterfaceScope::Any,
+                    target_ip,
+                ) else {
+                    return EventHandleResult::ProtocolError(EndpointError::NetworkUnreachable);
+                };
+                match stack.send_icmp_echo_request_on(if_id, target_ip, sequence, owner) {
+                    Ok(()) => EventHandleResult::Success,
+                    Err(_) => EventHandleResult::ProtocolError(EndpointError::ResourceExhausted),
+                }
+            }),
             RuntimeCommand::Control(ControlCommand::DhcpRelease { reply }) => {
                 self.handle_dhcp_release(runtime, reply, stack)
             }

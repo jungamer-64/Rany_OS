@@ -14,15 +14,39 @@ extern crate alloc;
 pub struct IcmpEchoResult {
     pub source: [u8; 4],
     pub sequence: u16,
+    /// Elapsed microseconds from software TX submission to RX processing.
+    /// Excludes the command queue wait; this is not a NIC wire timestamp.
     pub rtt_us: u64,
 }
 
 type EchoKey = (u32, u16);
 
+/// Local command identity, not the ICMP identifier on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EchoOwner(u64);
+
+#[derive(Clone, Copy)]
+enum EchoPhase {
+    Queued,
+    Submitting { first_rx_ns: Option<u64> },
+    Sent { started_ns: u64 },
+    Complete { rtt_us: u64 },
+    Rejected,
+}
+
 struct PingWaiter {
-    owner: u64,
+    owner: EchoOwner,
     waker: Option<Waker>,
-    result: Option<IcmpEchoResult>,
+    phase: EchoPhase,
+}
+
+impl PingWaiter {
+    fn complete(&mut self, started_ns: u64, received_ns: u64) -> Option<Waker> {
+        self.phase = EchoPhase::Complete {
+            rtt_us: received_ns.saturating_sub(started_ns) / 1_000,
+        };
+        self.waker.take()
+    }
 }
 
 struct IcmpEchoRegistry {
@@ -39,10 +63,14 @@ pub(crate) struct IcmpRuntimeState {
 pub(crate) struct EchoWaiter {
     runtime: &'static IcmpRuntimeState,
     key: EchoKey,
-    owner: u64,
+    owner: EchoOwner,
 }
 
 impl EchoWaiter {
+    pub(crate) fn owner(&self) -> EchoOwner {
+        self.owner
+    }
+
     pub(crate) fn poll_result(&self, waker: &Waker) -> Poll<Result<IcmpEchoResult, EndpointError>> {
         // Do not call a RawWaker's clone or drop hooks under the registry lock.
         let replacement = waker.clone();
@@ -59,8 +87,12 @@ impl EchoWaiter {
             else {
                 return Poll::Ready(Err(EndpointError::NotFound));
             };
-            if let Some(result) = entry.result {
-                return Poll::Ready(Ok(result));
+            if let EchoPhase::Complete { rtt_us } = entry.phase {
+                return Poll::Ready(Ok(IcmpEchoResult {
+                    source: self.key.0.to_be_bytes(),
+                    sequence: self.key.1,
+                    rtt_us,
+                }));
             }
             entry.waker.replace(replacement)
         };
@@ -117,10 +149,11 @@ impl IcmpRuntimeState {
             .checked_add(1)
             .ok_or(EndpointError::ResourceExhausted)?;
         *next_owner = owner;
+        let owner = EchoOwner(owner);
         slot.insert(PingWaiter {
             owner,
             waker: None,
-            result: None,
+            phase: EchoPhase::Queued,
         });
         Ok(EchoWaiter {
             runtime: self,
@@ -129,7 +162,64 @@ impl IcmpRuntimeState {
         })
     }
 
-    pub(crate) fn notify_echo_reply(&self, source: [u8; 4], sequence: u16, rtt_us: u64) {
+    /// The TX callback returns its start timestamp only if the frame was
+    /// admitted. RX can run during submission, so defer publication until
+    /// admission succeeds and the same registration still owns this key.
+    pub(crate) fn submit_echo(
+        &self,
+        target: [u8; 4],
+        sequence: u16,
+        owner: Option<EchoOwner>,
+        transmit: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        let Some(owner) = owner else {
+            return transmit().is_some();
+        };
+        let key = (u32::from_be_bytes(target), sequence);
+        {
+            let Ok(mut registry) = self.echo_registry.lock() else {
+                return false;
+            };
+            let Some(entry) = registry.waiters.get_mut(&key) else {
+                return false;
+            };
+            if entry.owner != owner || !matches!(entry.phase, EchoPhase::Queued) {
+                return false;
+            }
+            entry.phase = EchoPhase::Submitting { first_rx_ns: None };
+        }
+
+        // Neither device admission nor wake callbacks may run under this lock.
+        let started = transmit();
+        let wake = {
+            let Ok(mut registry) = self.echo_registry.lock() else {
+                return started.is_some();
+            };
+            let Some(entry) = registry.waiters.get_mut(&key).filter(|e| e.owner == owner) else {
+                return started.is_some();
+            };
+            let Some(started_ns) = started else {
+                // Preserve the existing deadline for a failed transmission.
+                entry.phase = EchoPhase::Rejected;
+                return false;
+            };
+            if let EchoPhase::Submitting {
+                first_rx_ns: Some(received_ns),
+            } = entry.phase
+            {
+                entry.complete(started_ns, received_ns)
+            } else {
+                entry.phase = EchoPhase::Sent { started_ns };
+                None
+            }
+        };
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+        true
+    }
+
+    pub(crate) fn notify_echo_reply(&self, source: [u8; 4], sequence: u16, received_ns: u64) {
         let key = (u32::from_be_bytes(source), sequence);
         let wake = {
             let Ok(mut registry) = self.echo_registry.lock() else {
@@ -138,12 +228,13 @@ impl IcmpRuntimeState {
             let Some(entry) = registry.waiters.get_mut(&key) else {
                 return;
             };
-            entry.result = Some(IcmpEchoResult {
-                source,
-                sequence,
-                rtt_us,
-            });
-            entry.waker.take()
+            let EchoPhase::Sent { started_ns } = entry.phase else {
+                if let EchoPhase::Submitting { first_rx_ns } = &mut entry.phase {
+                    first_rx_ns.get_or_insert(received_ns);
+                }
+                return;
+            };
+            entry.complete(started_ns, received_ns)
         };
         if let Some(waker) = wake {
             waker.wake();
