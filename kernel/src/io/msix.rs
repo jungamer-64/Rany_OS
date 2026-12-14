@@ -28,8 +28,8 @@ struct MsixAllocationRecord {
 }
 
 impl MsixAllocationRecord {
-    fn vector_numbers(&self) -> Vec<u8> {
-        self.vectors.iter().map(|info| info.vector as u8).collect()
+    fn vector_numbers(&self) -> impl Iterator<Item = u8> + '_ {
+        self.vectors.iter().map(|info| info.vector as u8)
     }
 }
 
@@ -292,8 +292,8 @@ fn program_device_msix(
         .collect())
 }
 
-fn free_vectors(vectors: &[u8]) {
-    for &vector in vectors {
+fn free_vectors(vectors: impl IntoIterator<Item = u8>) {
+    for vector in vectors {
         interrupt_manager::unregister_handler(vector);
         interrupt_manager::unregister_waker(vector);
         interrupt_manager::free_vector(vector);
@@ -344,7 +344,6 @@ pub fn enable_for_owner(
         crate::cpu::CpuId::BOOTSTRAP,
     )
     .map_err(map_interrupt_error)?;
-    let vectors: Vec<u8> = allocations.iter().map(|alloc| alloc.vector).collect();
 
     let result = (|| {
         let table_base = map_msix_table(&pci_device, &capability, requested_count)?;
@@ -360,7 +359,7 @@ pub fn enable_for_owner(
     let vector_infos = match result {
         Ok(vector_infos) => vector_infos,
         Err(err) => {
-            free_vectors(&vectors);
+            free_vectors(allocations.iter().map(|alloc| alloc.vector));
             return Err(err);
         }
     };
@@ -386,7 +385,7 @@ pub fn enable_for_owner(
 pub fn owned_vectors(owner: DomainId, device: PackedPciLocation) -> KapiResult<Vec<u8>> {
     let registry = MSIX_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(record) = registry.allocations.get(&MsixRegistry::key(owner, device)) {
-        return Ok(record.vector_numbers());
+        return Ok(record.vector_numbers().collect());
     }
     if registry.find_by_device(device).is_some() {
         return Err(KapiError::PermissionDenied);
@@ -444,7 +443,7 @@ pub fn disable_for_owner(owner: DomainId, device: PackedPciLocation) -> KapiResu
         }
     }
 
-    free_vectors(&record.vector_numbers());
+    free_vectors(record.vector_numbers());
     Ok(())
 }
 
@@ -452,6 +451,26 @@ pub fn disable_for_owner(owner: DomainId, device: PackedPciLocation) -> KapiResu
 mod tests {
     use super::*;
     use crate::io::interrupt_manager::InterruptConfig;
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn vector_numbers_preserve_record_order_across_passes() {
+        let mut record = MsixAllocationRecord {
+            owner: DomainId::new(17),
+            device: PackedPciLocation::new(0, 1, 2, 0),
+            vectors: Vec::new(),
+        };
+        assert!(record.vector_numbers().next().is_none());
+        let entries = [
+            MsixVectorInfo::new(93, 0),
+            MsixVectorInfo::new(67, 1),
+            MsixVectorInfo::new(144, 2),
+        ];
+        record.vectors.extend_from_slice(&entries);
+        assert!(record.vector_numbers().eq([93, 67, 144]));
+        assert_eq!(record.vector_numbers().collect::<Vec<_>>(), [93, 67, 144]);
+        assert_eq!(record.vectors, entries);
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
