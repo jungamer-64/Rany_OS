@@ -686,9 +686,7 @@ impl Mlx5Device {
         hca::build_query_hca_cap_input(in_mbox, hca::MLX5_CAP_FLOW_TABLE, HcaCapQuery::Current);
         self.execute_command(CmdOpcode::QueryHcaCap, in_mbox, 16, HCA_CAP_CMD_LEN)?;
 
-        let out_mbox = &*self.cmd_output;
-        // NIC Receive Flow Table サポートの確認
-        let nic_rx_ft = (out_mbox.data[0x10] & 0x01) != 0;
+        let nic_rx_ft = hca::parse_query_hca_cap_nic_rx_ft(&self.cmd_output);
         log::debug!(target: "mlx5", "Flow Table Caps: nic_rx_ft={}", nic_rx_ft);
 
         if let Some(caps) = self.hca_caps.as_mut() {

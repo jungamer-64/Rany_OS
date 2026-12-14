@@ -59,6 +59,13 @@ pub fn build_query_hca_cap_input(in_mbox: &mut CmdMailbox, cap_type: u16, mode: 
     layout.set_op_mod((cap_type << 1) | mode as u16);
 }
 
+/// Decode NIC receive ft_support, not permission to change the table root.
+/// Linux v6.12 mlx5_ifc.h:5900–5908, 3482–3489, 815–829, 421–426:
+/// the capability starts at byte 0x10; its NIC RX properties start at bit 0x200.
+pub(crate) fn parse_query_hca_cap_nic_rx_ft(out_mbox: &CmdMailbox) -> bool {
+    crate::structs::get_bits_u32(&out_mbox.data[0x10..], 0x200, 1) != 0
+}
+
 /// SET_HCA_CAP コマンド入力の構築
 pub fn build_set_hca_cap_input(in_mbox: &mut CmdMailbox, cap_type: u16, capability_payload: &[u8]) {
     *in_mbox = CmdMailbox::zeroed();
@@ -676,6 +683,22 @@ mod tests {
         assert_eq!(counters.tx_multicast_bytes, 1200);
         assert_eq!(counters.rx_dropped, 0);
         assert_eq!(counters.tx_dropped, 0);
+    }
+
+    #[test]
+    fn nic_rx_ft_support_is_independent_of_reformat_and_modify_root() {
+        let mut reply = CmdMailbox::zeroed();
+        // Absolute mailbox bytes, independent of the driver's bitfield helpers.
+        for (prefix, rx_properties, supported) in [
+            (0x00, 0x00, false),
+            (0x01, 0x08, false), // sw_owner_reformat_supported and modify_root
+            (0xff, 0x7f, false),
+            (0x00, 0x80, true),
+        ] {
+            reply.data[0x10] = prefix;
+            reply.data[0x50] = rx_properties;
+            assert_eq!(parse_query_hca_cap_nic_rx_ft(&reply), supported);
+        }
     }
 
     #[test]
