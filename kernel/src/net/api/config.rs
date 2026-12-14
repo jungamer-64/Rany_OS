@@ -227,6 +227,9 @@ pub(crate) fn list_interface_stats_from_runtime_in(
     list_interface_stats_with_stack_in(runtime, None)
 }
 
+// These configuration and interface metadata queries read only the runtime's
+// manager. Use the worker's snapshot locally only when submission failed;
+// admitted queries must observe their own reply in command order.
 pub async fn primary_interface_config_in(
     runtime: NetRuntimeHandle,
 ) -> Option<InterfaceConfigSnapshot> {
@@ -236,8 +239,10 @@ pub async fn primary_interface_config_in(
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::GetPrimaryInterfaceConfig { reply },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    match crate::net::runtime::command::send_command_in(runtime, event).await {
+        Ok(()) => command_future.await,
+        Err(_) => primary_interface_config_from_runtime_in(runtime),
+    }
 }
 
 pub async fn get_interface_config_in(
@@ -253,8 +258,10 @@ pub async fn get_interface_config_in(
             reply,
         },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    match crate::net::runtime::command::send_command_in(runtime, event).await {
+        Ok(()) => command_future.await,
+        Err(_) => get_interface_config_from_runtime_in(runtime, if_id),
+    }
 }
 
 pub async fn list_interface_configs_in(
@@ -266,8 +273,10 @@ pub async fn list_interface_configs_in(
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::ListInterfaceConfigs { reply },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    match crate::net::runtime::command::send_command_in(runtime, event).await {
+        Ok(()) => command_future.await,
+        Err(_) => list_interface_configs_from_runtime_in(runtime),
+    }
 }
 
 pub async fn get_interface_stats_in(
@@ -307,6 +316,62 @@ pub async fn list_interfaces_in(runtime: NetRuntimeHandle) -> alloc::vec::Vec<In
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::ListInterfaces { reply },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    match crate::net::runtime::command::send_command_in(runtime, event).await {
+        Ok(()) => command_future.await,
+        Err(_) => list_interfaces_from_runtime_in(runtime),
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn unsubmitted_interface_queries_read_the_selected_runtime_manager() {
+    use crate::net::l3::ipv4::Ipv4Address;
+    use crate::net::runtime::manager::{LinkState, PrimaryPreference};
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    fn ready<F: Future>(query: F) -> F::Output {
+        let Poll::Ready(result) = pin!(query).poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("unsubmitted interface query must not wait for a reply");
+        };
+        result
+    }
+
+    // This runtime has a manager and a queue but no host CPU for dispatch.
+    assert!(crate::cpu::try_runtime().is_none());
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let idle = manager::register_interface_in(runtime, "idle", PrimaryPreference::Auto).unwrap();
+    let active =
+        manager::register_interface_in(runtime, "uplink", PrimaryPreference::Auto).unwrap();
+    let mut config = stack::NetworkConfig::default();
+    config.ipv4.address = Ipv4Address::new([192, 0, 2, 7]);
+    config.ipv4.gateway = Ipv4Address::new([192, 0, 2, 1]);
+    manager::set_interface_config_in(runtime, active, config).unwrap();
+    manager::set_interface_link_state_in(runtime, active, LinkState::Up).unwrap();
+
+    let primary = ready(primary_interface_config_in(runtime)).unwrap();
+    assert_eq!(primary.if_id, active.0);
+    assert_eq!(primary.ip, [192, 0, 2, 7]);
+    assert!(ready(get_interface_config_in(runtime, idle)).is_none());
+    let selected = ready(get_interface_config_in(runtime, active)).unwrap();
+    assert_eq!(selected.name, "uplink");
+    assert!(selected.admin_up && selected.link_up);
+
+    let configs = ready(list_interface_configs_in(runtime));
+    assert_eq!(configs.len(), 1);
+    assert_eq!(configs[0].if_id, active.0);
+    assert_eq!(configs[0].gateway, [192, 0, 2, 1]);
+    let interfaces = ready(list_interfaces_in(runtime));
+    assert_eq!(interfaces.len(), 2);
+    assert_eq!(interfaces[0].if_id, idle.0);
+    assert_eq!(interfaces[0].ip, None);
+    assert_eq!(interfaces[1].if_id, active.0);
+    assert_eq!(interfaces[1].ip, Some(primary.ip));
+    let cpu = runtime
+        .context()
+        .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
+        .unwrap();
+    assert!(cpu.command_queue.is_quiescent());
 }
