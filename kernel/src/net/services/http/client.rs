@@ -7,7 +7,7 @@ use alloc::boxed::Box;
 use super::parser::{HttpParseError, HttpParser, ResponseInput};
 use super::types::{
     ConnectionDirective, HttpHeader, HttpHeaderName, HttpHeaderValue, HttpInboundResponse,
-    HttpMethod, HttpRequest, HttpRequestTarget, HttpRequestUri,
+    HttpMethod, HttpRequest, HttpRequestTarget, HttpRequestUri, HttpScheme,
 };
 use crate::net::l4::tcp::{EndpointAddr, TcpConnection};
 use crate::net::runtime::NetRuntimeHandle;
@@ -176,12 +176,24 @@ fn finish_response(
         ))
 }
 
-fn ensure_host_header(req: &mut HttpRequest, host: &str) -> Result<(), HttpClientError> {
+fn ensure_host_header(
+    req: &mut HttpRequest,
+    host: &str,
+    port: u16,
+    scheme: HttpScheme,
+) -> Result<(), HttpClientError> {
     if req.has_header_name(HttpHeaderName::Host) {
         return Ok(());
     }
 
-    let host_value = HttpHeaderValue::parse(host).ok_or(HttpClientError::InvalidUrl)?;
+    // Only Host carries the normalized authority (RFC 9112 §3.2). Keep
+    // the parsed host, including any IPv6 brackets, separate from the port.
+    let host_value = if port == scheme.default_port() {
+        HttpHeaderValue::parse(host)
+    } else {
+        HttpHeaderValue::from_string(alloc::format!("{host}:{port}"))
+    }
+    .ok_or(HttpClientError::InvalidUrl)?;
     req.headers
         .push(HttpHeader::new(HttpHeaderName::Host, host_value));
     Ok(())
@@ -254,7 +266,7 @@ impl HttpClient {
     /// クライアント送信用 URI を分解する
     fn split_request_uri(
         uri: HttpRequestUri,
-    ) -> Option<(alloc::string::String, u16, HttpRequestTarget, bool)> {
+    ) -> Option<(alloc::string::String, u16, HttpRequestTarget, HttpScheme)> {
         match uri {
             HttpRequestUri::Absolute {
                 scheme,
@@ -265,7 +277,7 @@ impl HttpClient {
                 alloc::string::String::from(host.as_str()),
                 port.as_u16(),
                 target,
-                scheme.is_https(),
+                scheme,
             )),
             HttpRequestUri::OriginForm(_) => None,
         }
@@ -278,14 +290,14 @@ impl HttpClient {
             &mut req.uri,
             HttpRequestUri::OriginForm(HttpRequestTarget::root()),
         );
-        let (host, port, path, is_https) =
+        let (host, port, path, scheme) =
             Self::split_request_uri(original_uri).ok_or(HttpClientError::InvalidUrl)?;
 
         req.uri = HttpRequestUri::OriginForm(path);
-        ensure_host_header(&mut req, &host)?;
+        ensure_host_header(&mut req, &host, port, scheme)?;
         ensure_connection_close_header(&mut req);
 
-        Ok((req, host, port, is_https))
+        Ok((req, host, port, scheme.is_https()))
     }
 
     async fn connect(&self, host: &str, port: u16) -> Result<TcpConnection, HttpClientError> {
@@ -329,7 +341,51 @@ impl HttpClient {
 
 #[cfg(test)]
 mod tests {
-    use super::HttpClient;
+    use super::{HttpClient, HttpHeaderName, HttpRequest};
+
+    fn assert_single_host(request: &HttpRequest, expected: &str) {
+        let mut hosts = request
+            .headers
+            .iter()
+            .filter(|header| header.name.eq_name(&HttpHeaderName::Host))
+            .map(|header| header.value.as_str());
+        assert_eq!(hosts.next(), Some(expected));
+        assert_eq!(hosts.next(), None);
+    }
+
+    #[test]
+    fn automatic_host_includes_only_nondefault_ports_without_changing_the_peer() {
+        for (url, host, port, tls, authority) in [
+            ("http://app.test/x", "app.test", 80, false, "app.test"),
+            ("https://app.test:443/x", "app.test", 443, true, "app.test"),
+            (
+                "http://app.test:443/x",
+                "app.test",
+                443,
+                false,
+                "app.test:443",
+            ),
+            ("https://app.test:80/x", "app.test", 80, true, "app.test:80"),
+            ("http://[::1]:8080/x", "[::1]", 8080, false, "[::1]:8080"),
+        ] {
+            let (request, peer, peer_port, https) =
+                HttpClient::prepare_request(HttpRequest::get(url).unwrap()).unwrap();
+            assert_eq!((peer.as_str(), peer_port, https), (host, port, tls));
+            assert_eq!(request.uri.as_request_target().as_str(), "/x");
+            assert_single_host(&request, authority);
+        }
+    }
+
+    #[test]
+    fn explicit_host_is_not_replaced_or_duplicated() {
+        let request = HttpRequest::post("https://app.test:8443/x")
+            .unwrap()
+            .header("hOsT", "custom.test:9000")
+            .unwrap();
+        let (request, peer, port, tls) = HttpClient::prepare_request(request).unwrap();
+        assert_eq!((peer.as_str(), port, tls), ("app.test", 8443, true));
+        assert_single_host(&request, "custom.test:9000");
+    }
 
     #[test]
     fn split_request_uri_accepts_absolute() {
@@ -339,14 +395,14 @@ mod tests {
             panic!("absolute URI must be parsed");
         };
 
-        let Some((host, port, target, is_https)) = HttpClient::split_request_uri(uri) else {
+        let Some((host, port, target, scheme)) = HttpClient::split_request_uri(uri) else {
             panic!("absolute URI must be split");
         };
 
         assert_eq!(host, "example.com");
         assert_eq!(port, 443);
         assert_eq!(target.as_str(), "/v1/health");
-        assert!(is_https);
+        assert!(scheme.is_https());
     }
 
     #[test]
