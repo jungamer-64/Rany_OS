@@ -90,7 +90,9 @@ pub fn setup_iommu_for_pci_device(
                 )
                 .ok_or(crate::io::iommu::types::IommuError::DeviceNotFound)?
         }
-        crate::io::iommu::runtime::backend::IommuBackend::Amd(_) => 0, // AMD driver manages multiple units internally
+        crate::io::iommu::runtime::backend::IommuBackend::Amd(ref amd) => {
+            amd.pci_group_controller_index(device_id)?
+        }
     };
 
     let (iommu_group, newly_created) = if has_pcie_ext {

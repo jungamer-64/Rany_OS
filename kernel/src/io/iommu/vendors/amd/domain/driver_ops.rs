@@ -76,6 +76,16 @@ impl AmdIommuDriver {
         Ok((key, unit))
     }
 
+    /// Require IVHD coverage before group creation. AMD routes units internally,
+    /// so every covered requester still uses the same group controller index.
+    pub(in crate::io::iommu) fn pci_group_controller_index(
+        &self,
+        device: DeviceId,
+    ) -> Result<usize, IommuError> {
+        self.requester_route(device)?;
+        Ok(0)
+    }
+
     pub(in crate::io::iommu::vendors::amd) fn attached_domain(
         &self,
         device: DeviceId,
@@ -516,16 +526,31 @@ impl AmdIommuDriver {
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
-#[test]
-fn domain_creation_preserves_page_pool_placement_errors_without_registration() {
-    let driver = AmdIommuDriver::new(
+fn unregistered_driver_without_units() -> AmdIommuDriver {
+    AmdIommuDriver::new(
         Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
         hashbrown::HashMap::new(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn pci_group_requires_a_covering_amd_unit() {
+    let driver = unregistered_driver_without_units();
+    assert_eq!(
+        driver.pci_group_controller_index(DeviceId::new(0, 0, 1, 0)),
+        Err(IommuError::DeviceNotFound)
+    );
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn domain_creation_preserves_page_pool_placement_errors_without_registration() {
+    let driver = unregistered_driver_without_units();
     let unavailable_node = driver.page_table_pool.num_nodes();
     let next_id = driver.next_domain_id.load(Ordering::Relaxed);
     assert_eq!(
