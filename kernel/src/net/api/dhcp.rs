@@ -67,6 +67,10 @@ pub fn dhcp_v6_state_name(state: dhcp::DhcpV6State) -> &'static str {
 }
 
 pub fn lease_remaining_secs(total: u32, obtained_at: u64, now: u64, tick_rate: u64) -> u32 {
+    // RFC 2131 §3.3 and RFC 9915 §7.7 reserve all ones for infinity.
+    if total == u32::MAX {
+        return u32::MAX;
+    }
     let elapsed = (now.saturating_sub(obtained_at)) / tick_rate;
     total.saturating_sub(core::cmp::min(elapsed, u32::MAX as u64) as u32)
 }
@@ -487,4 +491,16 @@ impl Future for DhcpLastReleasedFuture {
 
 pub fn dhcp_last_released_in(runtime: NetRuntimeHandle) -> DhcpLastReleasedFuture {
     DhcpLastReleasedFuture::new(runtime)
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn remaining_seconds_preserve_infinity_and_count_down_finite_leases() {
+    let remaining = |total, now| lease_remaining_secs(total, 1_200, now, 1_000);
+    assert_eq!(remaining(u32::MAX, 2_200), u32::MAX);
+    assert_eq!(remaining(u32::MAX, u64::MAX), u32::MAX);
+    assert_eq!(remaining(u32::MAX - 1, 2_200), u32::MAX - 2);
+    assert_eq!(remaining(2, 2_199), 2);
+    assert_eq!(remaining(2, 2_200), 1);
+    assert_eq!(remaining(2, 3_200), 0);
 }
