@@ -353,10 +353,6 @@ impl NetworkStack {
                     orig_packet,
                 );
             }
-            Ipv6ProcessResult::HopLimitExceeded(src, _dst, orig_packet) => {
-                // RFC 4443 Section 3.3: Time Exceeded (Code 0).
-                self.send_icmpv6_time_exceeded_on(ingress_if_id, src, 0, orig_packet);
-            }
             Ipv6ProcessResult::Dropped => self.record_dropped_on(ingress_if_id),
             Ipv6ProcessResult::Error => self.record_rx_error_on(ingress_if_id),
         }
@@ -879,6 +875,53 @@ mod tests {
     use crate::net::l4::test_support::packet_fixture_with_data;
     use crate::net::l4::udp::UdpEndpoint;
     use crate::net::types::InterfaceScope;
+
+    #[test]
+    fn local_ipv6_udp_preserves_zero_hop_limit() {
+        use crate::net::l3::ipv6::address_state::{LocalAddressState, LocalIpv6Address};
+        use crate::net::l4::udp::{UdpAddr, UdpPayload};
+
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        let if_id = NetIfId(1);
+        let local = Ipv6Address::parse_text("2001:db8::1").unwrap();
+        let peer = Ipv6Address::parse_text("2001:db8::2").unwrap();
+        let mut ipv6 = Ipv6Config::default();
+        ipv6.addresses.entries[0] = Some(LocalIpv6Address {
+            address: local,
+            state: LocalAddressState::Preferred,
+        });
+        let mut stack = NetworkStack::new_in(runtime);
+        stack.register_interface_state(
+            if_id,
+            NetworkConfig {
+                ipv6: Some(ipv6),
+                ..NetworkConfig::default()
+            },
+        );
+        let socket = UdpEndpoint::bind_in(runtime, InterfaceScope::Pinned(if_id), 8080, None)
+            .expect("UDP endpoint");
+        for limit in [0, 1] {
+            let mut bytes = [0; IPV6_HEADER_SIZE + 8];
+            let mut packet = Ipv6PacketMut::new(&mut bytes).unwrap();
+            packet.init_header();
+            packet.set_source(&peer);
+            packet.set_destination(&local);
+            packet.set_next_header(IpProtocol::Udp);
+            packet.set_hop_limit(limit);
+            // Header-only UDP 12345 -> 8080, including the IPv6 checksum.
+            packet
+                .payload_mut()
+                .copy_from_slice(&[0x30, 0x39, 0x1f, 0x90, 0, 8, 0x54, 0xa0]);
+            packet.finalize(8);
+            let ingress = Ipv6IngressPacket::parse(packet_fixture_with_data(&bytes)).unwrap();
+            stack.process_ipv6_ingress(if_id, 1, MacAddress::ZERO, ingress);
+            let (received_on, source, received_limit, body) = socket.try_recv().unwrap();
+            assert_eq!(received_on, if_id);
+            assert_eq!(source, UdpAddr::new_v6(peer, 12345));
+            assert_eq!(received_limit, limit);
+            assert!(matches!(body, UdpPayload::Empty));
+        }
+    }
 
     #[test]
     fn ipv6_pmtu_requires_transport_evidence_on_the_ingress_interface() {

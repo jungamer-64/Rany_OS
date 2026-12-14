@@ -117,16 +117,8 @@ impl Ipv6Processor {
                 return Ipv6ProcessResult::Dropped;
             }
 
-            // Check hop limit
-            if hop_limit == 0 {
-                self.stats.record_hop_limit_exceeded();
-                let Ok(payload) = PacketPayload::try_single(packet_ref) else {
-                    self.stats.record_header_error();
-                    return Ipv6ProcessResult::Error;
-                };
-                return Ipv6ProcessResult::HopLimitExceeded(src, dst, payload);
-            }
-
+            // RFC 8200 §3: the destination does not decrement or expire the
+            // Hop Limit. Preserve it for upper-layer checks such as NDP.
             match headers {
                 Ipv6HeaderChain::UpperLayer {
                     protocol,

@@ -675,8 +675,6 @@ pub struct Ipv6Stats {
     pub dropped: AtomicU64,
     /// Packets with invalid header
     pub header_errors: AtomicU64,
-    /// Hop limit exceeded
-    pub hop_limit_exceeded: AtomicU64,
 }
 
 impl Ipv6Stats {
@@ -690,10 +688,6 @@ impl Ipv6Stats {
 
     pub fn record_header_error(&self) {
         self.header_errors.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_hop_limit_exceeded(&self) {
-        self.hop_limit_exceeded.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -747,12 +741,6 @@ pub(crate) enum Ipv6ProcessResult {
     ParameterProblem(
         u8,
         u32,
-        Ipv6Address,
-        Ipv6Address,
-        kernel_api::resource::net::PacketPayload,
-    ),
-    /// Hop Limit exceeded (RFC 4443 Time Exceeded Code 0).
-    HopLimitExceeded(
         Ipv6Address,
         Ipv6Address,
         kernel_api::resource::net::PacketPayload,
