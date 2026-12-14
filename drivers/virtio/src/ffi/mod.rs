@@ -3,12 +3,22 @@
 //! futures; cancellation leaves device and DMA resources in that instance.
 #![deny(unsafe_code)]
 
+use crate::core::QueueBuildError;
 use kernel_api::abi::driver::DriverContext;
 use kernel_api::driver::{AsyncDriver, DriverType};
 use kernel_api::{KapiError, KapiResult};
 
 mod block;
 mod net;
+
+// Only host metadata reservation identifies allocation failure here. The
+// original build error still owns the exact RAM stages needed by retirement.
+fn ring_build_status(cause: &QueueBuildError) -> KapiError {
+    match cause {
+        QueueBuildError::MetadataAllocation { .. } => KapiError::OutOfMemory,
+        QueueBuildError::DescriptorLimit { .. } | QueueBuildError::Memory(_) => KapiError::IoError,
+    }
+}
 
 enum Device {
     Unprobed,

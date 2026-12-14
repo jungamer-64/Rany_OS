@@ -420,8 +420,14 @@ impl Runtime {
                     Ok(queue) => Phase::Prepared(queue),
                     Err(cause) => {
                         log::error!("VirtIO block preparation retained: {cause:?}");
+                        let status = match &cause {
+                            BlockQueueBuildError::Ring { cause, .. } => {
+                                super::ring_build_status(cause)
+                            }
+                            BlockQueueBuildError::Metadata { .. } => KapiError::IoError,
+                        };
                         *phase = Phase::PrepareFailed(cause);
-                        return Err(KapiError::IoError);
+                        return Err(status);
                     }
                 }
             }

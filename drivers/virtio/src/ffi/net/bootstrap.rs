@@ -4,6 +4,7 @@
 use super::*;
 use crate::core::{PreparedSplitVirtQueue, QueueBuildError};
 use crate::defs::{common_features, status};
+use crate::ffi::ring_build_status;
 use crate::net::*;
 use crate::queue_memory::{QueueInterrupt, SplitQueueLayout};
 use alloc::vec::Vec;
@@ -385,15 +386,6 @@ impl Building {
             BootStep::Finished => return Ok(true),
         };
         Ok(false)
-    }
-}
-
-// Only host metadata reservation identifies allocation failure here. The
-// original build error still owns the exact RAM stages needed by retirement.
-fn ring_build_status(cause: &QueueBuildError) -> KapiError {
-    match cause {
-        QueueBuildError::MetadataAllocation { .. } => KapiError::OutOfMemory,
-        QueueBuildError::DescriptorLimit { .. } | QueueBuildError::Memory(_) => KapiError::IoError,
     }
 }
 
