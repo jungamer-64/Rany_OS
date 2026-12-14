@@ -215,6 +215,23 @@ impl NetworkStack {
         }
     }
 
+    /// A queued datagram can outlive its address. If topology refresh could
+    /// not obtain a current snapshot, do not rely on the prior assignment.
+    pub(crate) fn accepts_reassembled_ipv6(
+        &self,
+        if_id: NetIfId,
+        destination: Ipv6Address,
+    ) -> bool {
+        let revision =
+            crate::net::runtime::manager::current_interface_topology_revision_in(self.runtime);
+        !self.needs_interface_topology_revision(revision)
+            && self
+                .interfaces
+                .get(&if_id)
+                .and_then(|state| state.ipv6.as_ref())
+                .is_some_and(|ip| ip.is_for_us(&destination))
+    }
+
     pub(crate) fn deliver_ipv6(
         &mut self,
         if_id: NetIfId,
@@ -280,6 +297,7 @@ impl NetworkStack {
             Ipv6ProcessResult::Deliver(delivery) => {
                 self.deliver_ipv6(ingress_if_id, delivery, src_mac, current_time);
             }
+            Ipv6ProcessResult::NoNextHeader => {}
             Ipv6ProcessResult::Reassembled(payload) => {
                 // Reassembled IPv6 payload is offloaded to endpoint async path.
                 let _ = crate::net::runtime::command::try_enqueue_command_in(
@@ -875,6 +893,96 @@ mod tests {
     use crate::net::l4::test_support::packet_fixture_with_data;
     use crate::net::l4::udp::UdpEndpoint;
     use crate::net::types::InterfaceScope;
+
+    #[test]
+    fn no_next_header_preserves_ingress_policy_and_raw_bytes() {
+        use crate::net::l2::ethernet::{EtherType, EthernetFrameMut, EthernetHeader};
+        use crate::net::l4::socket::{Socket, register_raw_scope_in};
+        use crate::net::payload::PayloadSpanRef;
+        use crate::net::runtime::command::{IngressCommand, RuntimeCommand};
+        use crate::net::runtime::command_handler::RuntimeCommandHandler;
+        use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+        use crate::net::security::firewall::{
+            FirewallAction, FirewallDirection, FirewallProtocol, FirewallRule, add_rule_in,
+            set_default_policy_in,
+        };
+        use kernel_api::resource::net::PacketPayload;
+
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        manager::init_network_manager_in(runtime);
+        let if_id = manager::register_interface_in(runtime, "v6", PrimaryPreference::Auto).unwrap();
+        let config = NetworkConfig {
+            ipv6: Some(Ipv6Config::default()),
+            ..NetworkConfig::default()
+        };
+        manager::set_interface_config_in(runtime, if_id, config).unwrap();
+        manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+        let mut stack = NetworkStack::new_in(runtime);
+        let raw = Socket::new_raw_in(runtime);
+        register_raw_scope_in(runtime, InterfaceScope::Pinned(if_id), raw.socket_id()).unwrap();
+        let handler = RuntimeCommandHandler::new();
+        let peer = MacAddress::new([2, 0, 0, 0, 0, 2]);
+        let mut bytes = [0; 52];
+        let mut ip = Ipv6PacketMut::new(&mut bytes).unwrap();
+        ip.init_header();
+        ip.set_source(&Ipv6Address::from_eui64(peer.as_bytes()));
+        ip.set_destination(&Ipv6Address::ALL_NODES_LINK_LOCAL);
+        ip.set_next_header(IpProtocol::from(60u8)); // Destination Options
+        ip.payload_mut()
+            .copy_from_slice(&[59, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
+        ip.finalize(12);
+        let mut frame = [0; EthernetHeader::SIZE + 52];
+        EthernetFrameMut::new(&mut frame)
+            .unwrap()
+            .set_destination(MacAddress::new([0x33, 0x33, 0, 0, 0, 1]))
+            .set_source(peer)
+            .set_ether_type(EtherType::Ipv6)
+            .payload_mut()
+            .copy_from_slice(&bytes);
+
+        set_default_policy_in(runtime, FirewallDirection::Ingress, FirewallAction::Deny).unwrap();
+        for admitted in [false, true] {
+            if admitted {
+                add_rule_in(
+                    runtime,
+                    FirewallRule::builder()
+                        .ingress()
+                        .protocol(FirewallProtocol::Number(59))
+                        .allow()
+                        .build(),
+                )
+                .unwrap();
+            }
+            let payload = PacketPayload::try_pair(
+                packet_fixture_with_data(&bytes[..41]),
+                packet_fixture_with_data(&bytes[41..]),
+            )
+            .unwrap();
+            for (command, segments) in [
+                (
+                    IngressCommand::Packet {
+                        if_id,
+                        packet: packet_fixture_with_data(&frame),
+                    },
+                    1,
+                ),
+                (IngressCommand::ReassembledIpv6 { if_id, payload }, 2),
+            ] {
+                let _ =
+                    handler.dispatch(runtime, RuntimeCommand::Ingress(command), Some(&mut stack));
+                if admitted {
+                    let (original, received_on) = raw.try_recv_raw_payload().unwrap();
+                    assert_eq!(received_on, if_id);
+                    assert_eq!(original.segments().len(), segments);
+                    assert_eq!(
+                        PayloadSpanRef::from_payload(&original).read_array::<52>(0),
+                        Some(bytes)
+                    );
+                }
+                assert!(raw.try_recv_raw_payload().is_err());
+            }
+        }
+    }
 
     #[test]
     fn local_ipv6_udp_preserves_zero_hop_limit() {

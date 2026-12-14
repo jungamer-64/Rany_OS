@@ -8,7 +8,7 @@ use crate::net::l2::ethernet::{EthernetIngress, MacAddress};
 use crate::net::l3::delivery::IpDelivery;
 use crate::net::l3::icmp::DestUnreachCode;
 use crate::net::l3::ipv4::{IpProtocol, Ipv4Header, Ipv4IngressPacket, Ipv4ProcessResult};
-use crate::net::l3::ipv6::{Ipv6Header, Ipv6HeaderChain, Ipv6IngressPacket};
+use crate::net::l3::ipv6::{Ipv6Header, Ipv6HeaderChain, Ipv6IngressPacket, NO_NEXT_HEADER};
 use crate::net::l4::socket::find_raw_by_scope_in;
 use crate::net::payload::PayloadSpanRef;
 use crate::net::runtime::NetRuntimeHandle;
@@ -367,6 +367,7 @@ impl RuntimeCommandHandler {
                 allow_multicast_dst,
             } = headers
                 && (allow_multicast_dst || !destination.is_multicast())
+                && stack.accepts_reassembled_ipv6(if_id, destination)
             {
                 stack.send_icmpv6_parameter_problem_payload(if_id, source, code, pointer, packet);
             }
@@ -388,6 +389,17 @@ impl RuntimeCommandHandler {
         let Some(packet) = divert_raw(runtime, if_id, packet, Some) else {
             return;
         };
+        // The final fragment and this command can straddle an address change.
+        // Preserve the same firewall and RAW precedence as direct IPv6 ingress.
+        if !stack.accepts_reassembled_ipv6(if_id, destination) {
+            if let Some(stats) = stack.interface_stats(if_id) {
+                stats.record_dropped();
+            }
+            return;
+        }
+        if protocol == NO_NEXT_HEADER {
+            return;
+        }
         if let Some(delivery) = IpDelivery::new(
             (source, destination),
             header.hop_limit(),
@@ -397,6 +409,96 @@ impl RuntimeCommandHandler {
             len,
         ) {
             stack.deliver_ipv6(if_id, delivery, MacAddress::ZERO, stack.current_time());
+        }
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn reassembled_ipv6_rechecks_the_destination_after_address_expiry() {
+    use crate::net::l3::ipv6::{
+        Ipv6Address, Ipv6Config, Ipv6PacketMut, address_state::AddressLifetimes,
+    };
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::l4::udp::{UdpEndpoint, UdpPayload};
+    use crate::net::payload::PacketPayloadView;
+    use crate::net::runtime::command::{IngressCommand, RuntimeCommand};
+    use crate::net::runtime::device::tx::TxReceipt;
+    use crate::net::runtime::manager::{self, DadEvent, LinkState, PrimaryPreference};
+    use crate::net::runtime::stack::NetworkConfig;
+    use crate::net::security::firewall::{
+        FirewallAction, FirewallDirection, set_default_policy_in,
+    };
+    use crate::net::types::InterfaceScope;
+    use kernel_api::service::netdev::TxDeviceOutcome;
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let if_id =
+        manager::register_interface_in(runtime, "v6-expiry", PrimaryPreference::Auto).unwrap();
+    let config = NetworkConfig {
+        ipv6: Some(Ipv6Config::default()),
+        ..NetworkConfig::default()
+    };
+    manager::set_interface_config_in(runtime, if_id, config).unwrap();
+    manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+    set_default_policy_in(runtime, FirewallDirection::Ingress, FirewallAction::Allow).unwrap();
+    let local = Ipv6Address::parse_text("2001:db8::1").unwrap();
+    let peer = Ipv6Address::parse_text("2001:db8::2").unwrap();
+    let lifetimes = AddressLifetimes::new(0, 2, 3).unwrap();
+    manager::stage_dhcp_ipv6_in(runtime, if_id, local, lifetimes, 0, &[], &[]).unwrap();
+    let (receipt, reporter) = TxReceipt::reserve().unwrap();
+    let event = DadEvent::Reserve {
+        nonce: [1; 6],
+        receipt,
+    };
+    assert!(manager::update_ipv6_dad_in(runtime, if_id, local, event).unwrap());
+    reporter.finish(TxDeviceOutcome::Transmitted, 0);
+    manager::maintain_ipv6_in(runtime, 1000).unwrap();
+
+    let mut stack = NetworkStack::new_in(runtime);
+    let socket = UdpEndpoint::bind_in(runtime, InterfaceScope::Pinned(if_id), 8080, None).unwrap();
+    let handler = RuntimeCommandHandler::new();
+    let mut bytes = [0; 56];
+    let mut packet = Ipv6PacketMut::new(&mut bytes).unwrap();
+    packet.init_header();
+    packet.set_source(&peer);
+    packet.set_destination(&local);
+    packet.set_next_header(IpProtocol::Udp);
+    packet.set_hop_limit(64);
+    // UDP 12345 -> 8080, length 16, checksum over the IPv6 pseudo-header and data.
+    packet
+        .payload_mut()
+        .copy_from_slice(b"\x30\x39\x1f\x90\x00\x10\xa8\xe8rejoined");
+    packet.finalize(16);
+    for now in [1000, 2000, 3000] {
+        let payload = PacketPayload::try_pair(
+            packet_fixture_with_data(&bytes[..48]),
+            packet_fixture_with_data(&bytes[48..]),
+        )
+        .unwrap();
+        let queued = RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 { if_id, payload });
+        manager::maintain_ipv6_in(runtime, now).unwrap();
+        if now == 3000 {
+            // Even an unreconciled stack must not accept the old address.
+            assert!(!stack.accepts_reassembled_ipv6(if_id, local));
+        }
+        let _ = handler.dispatch(runtime, queued, Some(&mut stack));
+        if now < 3000 {
+            let (received_on, _, _, UdpPayload::Data(body)) = socket
+                .try_recv()
+                .expect("preferred and deprecated destinations are assigned")
+            else {
+                panic!("expected UDP data");
+            };
+            assert_eq!(received_on, if_id);
+            assert_eq!(
+                PacketPayloadView::new(&body).read_array::<8>(0),
+                Some(*b"rejoined")
+            );
+        } else {
+            assert!(is_interface_operational_in(runtime, if_id));
+            assert!(socket.try_recv().is_none(), "expired destination");
         }
     }
 }

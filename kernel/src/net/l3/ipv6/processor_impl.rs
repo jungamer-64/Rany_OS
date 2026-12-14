@@ -162,6 +162,9 @@ impl Ipv6Processor {
             }
         };
 
+        if protocol == NO_NEXT_HEADER {
+            return Ipv6ProcessResult::NoNextHeader;
+        }
         let Ok(original) = PacketPayload::try_single(packet_ref) else {
             self.stats.record_header_error();
             return Ipv6ProcessResult::Error;
@@ -331,4 +334,50 @@ pub fn ipv6_pseudo_header_checksum(
     sum += u8::from(next_header) as u32;
 
     sum
+}
+
+#[cfg(test)]
+#[test]
+fn no_next_header_ends_local_ipv6_without_a_protocol_error() {
+    use super::address_state::{LocalAddressState, LocalIpv6Address};
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::payload::RxSlotBudget;
+
+    static SLOTS: RxSlotBudget = RxSlotBudget::new(1);
+    let local = Ipv6Address::from_eui64(&[2, 0, 0, 0, 0, 1]);
+    let mut config = Ipv6Config::default();
+    config.addresses.entries[0] = Some(LocalIpv6Address {
+        address: local,
+        state: LocalAddressState::Preferred,
+    });
+    let mut processor = Ipv6Processor::new(config, &SLOTS);
+    let ingress = |next: u8, payload: &[u8]| {
+        let mut bytes = [0; IPV6_HEADER_SIZE + 12];
+        let mut packet = Ipv6PacketMut::new(&mut bytes).unwrap();
+        packet.init_header();
+        packet.set_source(&Ipv6Address::from_eui64(&[2, 0, 0, 0, 0, 2]));
+        packet.set_destination(&local);
+        packet.set_next_header(next.into());
+        packet.payload_mut()[..payload.len()].copy_from_slice(payload);
+        packet.finalize(payload.len());
+        let packet = packet_fixture_with_data(&bytes[..IPV6_HEADER_SIZE + payload.len()]);
+        Ipv6IngressPacket::parse(packet).unwrap()
+    };
+    let cases: [(u8, &[u8]); 4] = [
+        (59, &[]),
+        (59, b"tail"),
+        (60, &[59, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]), // Destination Options
+        (44, &[59, 0, 0, 0, 0, 0, 0, 1]),             // atomic fragment
+    ];
+    for (next, payload) in cases {
+        assert!(matches!(
+            processor.process_ingress(ingress(next, payload), 0),
+            Ipv6ProcessResult::NoNextHeader
+        ));
+    }
+    // An unrecognized experimental protocol still identifies the exact field.
+    assert!(matches!(
+        processor.process_ingress(ingress(60, &[253, 0, 0, 0, 0, 0, 0, 0]), 0),
+        Ipv6ProcessResult::UnknownNextHeader(253, 40, ..)
+    ));
 }

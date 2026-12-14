@@ -860,6 +860,39 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
     set_default_policy_in(runtime, FirewallDirection::Ingress, FirewallAction::Allow)
         .expect("admit IPv6 TCP");
     reassembled_tcp_preserves_data_across_options(&mut stack, if_id, src, dst);
+
+    // The same interface can be operational again by the time an already
+    // reassembled datagram is dispatched, before DAD has restored its address.
+    let reassembled = || {
+        let mut writer = GeneratedPacketWriter::new(packet.len(), DEFAULT_PACKET_HEADROOM).unwrap();
+        writer.write_generated_bytes(&packet).unwrap();
+        RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 {
+            if_id,
+            payload: writer.finish().unwrap(),
+        })
+    };
+    let queued = reassembled();
+    manager::set_interface_link_state_in(runtime, if_id, manager::LinkState::Down).unwrap();
+    manager::set_interface_link_state_in(runtime, if_id, manager::LinkState::Up).unwrap();
+    assert!(manager::is_interface_operational_in(runtime, if_id));
+    assert_eq!(manager::assigned_ipv6_link_local_in(runtime, if_id), None);
+    let _ = handler.dispatch(runtime, queued, Some(&mut stack));
+    assert!(socket.try_recv_udp_payload().is_err());
+    stack
+        .maintain_ipv6_addresses(crate::task::current_tick())
+        .unwrap();
+    stack
+        .maintain_ipv6_addresses(crate::task::current_tick() + 1000)
+        .unwrap();
+    assert_eq!(
+        manager::assigned_ipv6_link_local_in(runtime, if_id),
+        Some(dst)
+    );
+    let _ = handler.dispatch(runtime, reassembled(), Some(&mut stack));
+    assert!(matches!(
+        socket.try_recv_udp_payload(),
+        Ok((id, _, 64, crate::net::l4::udp::UdpPayload::Data(_))) if id == if_id
+    ));
 }
 
 fn full_udp_queue_counts_local_drops(

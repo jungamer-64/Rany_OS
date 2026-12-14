@@ -564,6 +564,9 @@ const EXT_HEADER_AUTH: u8 = 51;
 const EXT_HEADER_DESTINATION: u8 = 60;
 const EXT_HEADER_NO_NEXT: u8 = 59;
 
+// Keep the wire protocol number for ingress policy and RAW delivery.
+pub(crate) const NO_NEXT_HEADER: IpProtocol = IpProtocol::Unknown(EXT_HEADER_NO_NEXT);
+
 /// Maximum number of extension headers to traverse in a single packet.
 pub const MAX_EXTENSION_HEADERS: usize = 16;
 
@@ -718,6 +721,8 @@ pub enum Ipv6ReassemblyError {
 /// Result of IPv6 packet processing
 pub(crate) enum Ipv6ProcessResult {
     Deliver(super::delivery::IpDelivery<Ipv6Address>),
+    /// RFC 8200 §4.7: a valid end of the chain, not an unknown protocol.
+    NoNextHeader,
     /// Reassembled packet backed by the fragment ownership chain
     Reassembled(kernel_api::resource::net::PacketPayload),
     /// Fragment received, reassembly in progress
