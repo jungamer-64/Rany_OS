@@ -91,28 +91,44 @@ impl LeaseRequest {
 }
 
 impl DhcpClient {
-    /// OFFER 受信時の副作用を適用する
-    pub(super) fn apply_offer(&self, lease: DhcpLease, current_tick: u64) -> DhcpResponseResult {
+    fn queue_arp_probe(&self, address: Ipv4Address) {
         // Best-effort: ARP probe をイベントキュー経由で送信（デッドロック回避）
         let _ = crate::net::runtime::command::try_enqueue_command_in(
             self.runtime,
             crate::net::runtime::command::RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::ArpProbe {
                     if_id: self.if_id,
-                    target_ip: *lease.ip_address.as_bytes(),
+                    target_ip: *address.as_bytes(),
                 },
             ),
         );
-        self.offered_probe_at.store(current_tick, Ordering::SeqCst);
+    }
 
-        match self.offered_lease.lock() {
-            Ok(mut g) => *g = Some(lease),
-            Err(_) => log::error!(
-                "[NET] DHCP Offer lock poisoned (process_response Offer) - skipping storing offer"
-            ),
+    /// Only the current discovery owns its offer and probe clock. Take the
+    /// state lock before the offer lock, and never wake a queue under either.
+    fn apply_offer(
+        &self,
+        xid: u32,
+        lease: DhcpLease,
+        current_tick: u64,
+    ) -> Result<DhcpResponseResult, &'static str> {
+        {
+            let state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
+            if *state != DhcpState::Selecting || self.xid.load(Ordering::SeqCst) != xid {
+                return Err("No matching discovery for OFFER");
+            }
+            let mut offered = self
+                .offered_lease
+                .lock()
+                .map_err(|_| "Offer lock poisoned")?;
+            if offered.is_some_and(|old| old.server_ip != lease.server_ip) {
+                return Err("Offer server identifier does not match existing offer");
+            }
+            *offered = Some(lease);
+            self.offered_probe_at.store(current_tick, Ordering::SeqCst);
         }
-
-        DhcpResponseResult::Offer(lease)
+        self.queue_arp_probe(lease.ip_address);
+        Ok(DhcpResponseResult::Offer(lease))
     }
 
     fn apply_ack(
@@ -171,6 +187,7 @@ impl DhcpClient {
     fn apply_nak(
         &self,
         expected_state: DhcpState,
+        xid: u32,
         server: Ipv4Address,
     ) -> Result<DhcpResponseResult, &'static str> {
         match expected_state {
@@ -182,8 +199,8 @@ impl DhcpClient {
             DhcpState::Rebinding => {}
             _ => return Err("Unexpected DHCPNAK"),
         }
-        if !self.reset_leases(Some(expected_state)) {
-            return Err("DHCP state changed before NAK");
+        if !self.reset_leases(Some((expected_state, xid))) {
+            return Err("DHCP transaction changed before NAK");
         }
         Ok(DhcpResponseResult::Nak)
     }
@@ -198,17 +215,18 @@ impl DhcpClient {
         let msg_type = opts.message_type.ok_or("No message type in response")?;
         let current_state = self.lock_dhcp_state()?;
 
-        if matches!(msg_type, DhcpMessageType::Offer | DhcpMessageType::Ack) {
-            let sid = opts.server_id.ok_or("No server identifier in response")?;
-            self.validate_offer_ack(current_state, msg_type, &header, sid)?;
-        }
-
         match msg_type {
             DhcpMessageType::Offer => {
+                opts.server_id.ok_or("No server identifier in response")?;
+                if header.yiaddr() == Ipv4Address::ANY {
+                    return Err("Missing yiaddr in Offer");
+                }
                 let lease = Self::build_lease(&header, &opts, current_tick);
-                Ok(self.apply_offer(lease, current_tick))
+                self.apply_offer(header.xid(), lease, current_tick)
             }
             DhcpMessageType::Ack => {
+                let sid = opts.server_id.ok_or("No server identifier in response")?;
+                self.validate_ack_state(current_state, sid, header.yiaddr())?;
                 let lease = self.build_ack_lease(current_state, &header, &opts, current_tick)?;
                 let ack = super::DhcpAckResult {
                     lease,
@@ -219,6 +237,7 @@ impl DhcpClient {
             }
             DhcpMessageType::Nak => self.apply_nak(
                 current_state,
+                header.xid(),
                 opts.server_id.ok_or("No server identifier in NAK")?,
             ),
             _ => Err("Unexpected message type"),
@@ -634,8 +653,9 @@ impl DhcpClient {
                 self.renew_requested.store(true, Ordering::SeqCst);
             }
             expected => {
+                let xid = self.xid.load(Ordering::SeqCst);
                 drop(state);
-                if !self.reset_leases(Some(expected)) {
+                if !self.reset_leases(Some((expected, xid))) {
                     return;
                 }
             }
@@ -644,31 +664,22 @@ impl DhcpClient {
         self.retry_count.store(0, Ordering::SeqCst);
     }
 
-    // --- check_timeout helper: transition state with error logging ---
-    pub(super) fn transition_state(&self, new_state: DhcpState) {
-        match self.state.lock() {
-            Ok(mut g) => *g = new_state,
-            Err(_) => log::error!("[NET] DHCP State lock poisoned - cannot transition state"),
-        }
-    }
-
     /// Withdraw the manager's configuration while the corresponding lease
     /// is still owned. Replica refresh notifications can be lost without
     /// losing the authoritative topology revision.
-    fn reset_leases(&self, expected_state: Option<DhcpState>) -> bool {
+    fn reset_leases(&self, expected: Option<(DhcpState, u32)>) -> bool {
         let Ok(mut active) = self.lease.lock() else {
             return false;
         };
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        if expected_state.is_some_and(|expected| *state != expected) {
+        if expected
+            .is_some_and(|(phase, xid)| *state != phase || self.xid.load(Ordering::SeqCst) != xid)
+        {
             return false;
         }
         self.withdraw_lease(&mut active, &mut state);
-        drop(state);
-        drop(active);
-        self.clear_offer();
         true
     }
 
@@ -685,10 +696,12 @@ impl DhcpClient {
             }
         }
         *active = None;
+        self.clear_offer();
         *state = DhcpState::Init;
         self.renew_requested.store(false, Ordering::SeqCst);
     }
 
+    // Called with state locked, before exposing INIT to a new discovery.
     fn clear_offer(&self) {
         match self.offered_lease.lock() {
             Ok(mut g) => *g = None,
@@ -702,6 +715,7 @@ impl DhcpClient {
         &self,
         elapsed_secs: u64,
         expected_state: DhcpState,
+        xid: u32,
         max_retry_state: DhcpState,
     ) -> bool {
         let retry = self.retry_count.load(Ordering::SeqCst);
@@ -728,12 +742,19 @@ impl DhcpClient {
             let Ok(mut state) = self.state.lock() else {
                 return false;
             };
-            if *state != expected_state {
+            if *state != expected_state || self.xid.load(Ordering::SeqCst) != xid {
+                return false;
+            }
+            if expected_state == DhcpState::Selecting && self.offered_lease().is_some() {
+                // An OFFER won the race with the discovery retry.
                 return false;
             }
             let actual_retry = self.retry_count.fetch_add(1, Ordering::SeqCst);
             if actual_retry >= Self::MAX_RETRIES {
                 self.retry_count.store(0, Ordering::SeqCst);
+                if max_retry_state == DhcpState::Init {
+                    self.clear_offer();
+                }
                 *state = max_retry_state;
             }
             return true;
@@ -741,32 +762,8 @@ impl DhcpClient {
         false
     }
 
-    // --- check_timeout helper: send initial ARP probe for offered IP ---
-    pub(super) fn send_initial_arp_probe(
-        &self,
-        offered_ip: Ipv4Address,
-        current_tick: u64,
-    ) -> bool {
-        // ARP probe をイベントキュー経由で送信（デッドロック回避）
-        let _ = crate::net::runtime::command::try_enqueue_command_in(
-            self.runtime,
-            crate::net::runtime::command::RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ArpProbe {
-                    if_id: self.if_id,
-                    target_ip: *offered_ip.as_bytes(),
-                },
-            ),
-        );
-        self.offered_probe_at.store(current_tick, Ordering::SeqCst);
-        false // wait for probe reply
-    }
-
     // --- check_timeout helper: check ARP cache for address conflict ---
-    pub(super) async fn check_arp_conflict(
-        &self,
-        offered_ip: Ipv4Address,
-        _current_tick: u64,
-    ) -> bool {
+    async fn check_arp_conflict(&self, offered_ip: Ipv4Address) -> bool {
         // ARP解決結果を非同期で取得（RFC 2131 Section 2.2 / RFC 5227）
         // get_arp_cache_in(self.runtime) は現在のARPキャッシュスナップショットを返す
         let entries = crate::net::api::connections::get_arp_cache_in(self.runtime).await;
@@ -781,98 +778,81 @@ impl DhcpClient {
             }
         }
 
-        // また、将来的な競合を防ぐため、追加のプローブを定期的に送信
-        let _ = crate::net::runtime::command::try_enqueue_command_in(
-            self.runtime,
-            crate::net::runtime::command::RuntimeCommand::Control(
-                crate::net::runtime::command::ControlCommand::ArpProbe {
-                    if_id: self.if_id,
-                    target_ip: *offered_ip.as_bytes(),
-                },
-            ),
-        );
         false
     }
 
-    // --- check_timeout helper: handle ARP conflict by sending DECLINE ---
-    pub(super) fn handle_conflict_decline(&self, offered_ip: Ipv4Address, server_ip: Ipv4Address) {
-        let _ = self.send_decline(offered_ip, Some(server_ip));
-        match self.offered_lease.lock() {
-            Ok(mut og) => *og = None,
-            Err(_) => log::error!(
-                "[NET] DHCP Offer lock poisoned (check_timeout) - cannot clear after decline"
-            ),
+    // The asynchronous ARP lookup can finish after a restart or a new offer.
+    fn finish_arp_probe(&self, xid: u32, offer: DhcpLease, probe_at: u64, conflict: bool) -> bool {
+        {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            if *state != DhcpState::Selecting
+                || self.xid.load(Ordering::SeqCst) != xid
+                || self.offered_lease() != Some(offer)
+                || self.offered_probe_at.load(Ordering::SeqCst) != probe_at
+            {
+                return false;
+            }
+            if conflict {
+                self.clear_offer();
+            } else {
+                *state = DhcpState::Requesting;
+                self.retry_count.store(0, Ordering::SeqCst);
+            }
         }
-        self.offered_probe_at.store(0, Ordering::SeqCst);
-    }
-
-    // --- check_timeout helper: evaluate ARP probe result ---
-    pub(super) async fn check_arp_probe_result(
-        &self,
-        offered_ip: Ipv4Address,
-        server_ip: Ipv4Address,
-        current_tick: u64,
-        tick_rate: u64,
-        probe_at: u64,
-    ) -> bool {
-        let probe_secs = (current_tick.saturating_sub(probe_at)) / tick_rate;
-        if probe_secs < Self::PROBE_WAIT_SECS {
-            return false; // still waiting for ARP replies
+        if conflict {
+            let _ = self.send_decline(offer.ip_address, Some(offer.server_ip));
+        } else {
+            self.queue_arp_probe(offer.ip_address);
         }
-
-        if self.check_arp_conflict(offered_ip, current_tick).await {
-            self.handle_conflict_decline(offered_ip, server_ip);
-            return true; // prompt caller to retry discovery
-        }
-
-        // No conflict detected -> move to Requesting to accept offer
-        self.transition_state(DhcpState::Requesting);
-        // reset retry count for request flow
-        self.retry_count.store(0, Ordering::SeqCst);
         true
     }
 
-    // --- check_timeout helper: try ARP probe flow for Selecting ---
-    pub(super) async fn try_selecting_arp_probe(
+    async fn handle_selecting_timeout(
         &self,
-        current_tick: u64,
-        tick_rate: u64,
-    ) -> Option<bool> {
-        // Extract offered lease info then release the lock to avoid re-entrance deadlock
-        let (offered_ip, server_ip) = {
-            let off = self.offered_lease.lock().ok()?;
-            let offered = off.as_ref()?;
-            (offered.ip_address, offered.server_ip)
-        };
-
-        let probe_at = self.offered_probe_at.load(Ordering::SeqCst);
-        if probe_at == 0 {
-            return Some(self.send_initial_arp_probe(offered_ip, current_tick));
-        }
-        Some(
-            self.check_arp_probe_result(offered_ip, server_ip, current_tick, tick_rate, probe_at)
-                .await,
-        )
-    }
-
-    // --- check_timeout helper: handle Selecting state ---
-    pub(super) async fn handle_selecting_timeout(
-        &self,
+        xid: u32,
         current_tick: u64,
         tick_rate: u64,
         elapsed_secs: u64,
     ) -> bool {
-        // If we have an offered lease, perform ARP probe & check for conflicts
-        if let Some(result) = self.try_selecting_arp_probe(current_tick, tick_rate).await {
-            return result;
+        let (offered, probe_at) = {
+            let Ok(state) = self.state.lock() else {
+                return false;
+            };
+            if *state != DhcpState::Selecting || self.xid.load(Ordering::SeqCst) != xid {
+                return false;
+            }
+            let offered = self.offered_lease();
+            let probe_at = self.offered_probe_at.load(Ordering::SeqCst);
+            if offered.is_some() && probe_at == 0 {
+                self.offered_probe_at.store(current_tick, Ordering::SeqCst);
+            }
+            (offered, probe_at)
+        };
+        let Some(offer) = offered else {
+            return self.check_retry_or_transition(
+                elapsed_secs,
+                DhcpState::Selecting,
+                xid,
+                DhcpState::Init,
+            );
+        };
+        if probe_at == 0 {
+            self.queue_arp_probe(offer.ip_address);
+            return false;
         }
-        // No offer yet or fallback to retransmit DISCOVER
-        self.check_retry_or_transition(elapsed_secs, DhcpState::Selecting, DhcpState::Init)
+        if current_tick.saturating_sub(probe_at) / tick_rate < Self::PROBE_WAIT_SECS {
+            return false;
+        }
+        let conflict = self.check_arp_conflict(offer.ip_address).await;
+        self.finish_arp_probe(xid, offer, probe_at, conflict)
     }
 
     fn handle_lease_timeout(
         &self,
         expected: DhcpState,
+        xid: u32,
         current_tick: u64,
         tick_rate: u64,
         elapsed_secs: u64,
@@ -885,7 +865,7 @@ impl DhcpClient {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        if *state != expected {
+        if *state != expected || self.xid.load(Ordering::SeqCst) != xid {
             return false;
         }
         let Some(lease) = *active else {
@@ -895,9 +875,6 @@ impl DhcpClient {
             self.withdraw_lease(&mut active, &mut state);
             self.state_time.store(current_tick, Ordering::SeqCst);
             self.retry_count.store(0, Ordering::SeqCst);
-            drop(state);
-            drop(active);
-            self.clear_offer();
             return true;
         }
         // A manual renew or refused request requests a single new attempt.
@@ -930,7 +907,12 @@ impl DhcpClient {
             DhcpState::Informing => {
                 drop(state);
                 drop(active);
-                return self.check_retry_or_transition(elapsed_secs, expected, DhcpState::Bound);
+                return self.check_retry_or_transition(
+                    elapsed_secs,
+                    expected,
+                    xid,
+                    DhcpState::Bound,
+                );
             }
             _ => return false,
         };
@@ -942,29 +924,32 @@ impl DhcpClient {
 
     /// タイムアウトをチェック
     pub async fn check_timeout(&self, current_tick: u64, tick_rate: u64) -> bool {
-        let state = match self.state.lock() {
-            Ok(g) => *g,
+        let (state, xid, state_time) = match self.state.lock() {
+            Ok(g) => (
+                *g,
+                self.xid.load(Ordering::SeqCst),
+                self.state_time.load(Ordering::SeqCst),
+            ),
             Err(_) => {
-                log::error!("[NET] DHCP State lock poisoned (check_timeout) - treating as Init");
-                DhcpState::Init
+                log::error!("[NET] DHCP State lock poisoned (check_timeout)");
+                return false;
             }
         };
-        let state_time = self.state_time.load(Ordering::SeqCst);
         let elapsed_secs = (current_tick.saturating_sub(state_time)) / tick_rate;
 
         match state {
             DhcpState::Selecting => {
-                self.handle_selecting_timeout(current_tick, tick_rate, elapsed_secs)
+                self.handle_selecting_timeout(xid, current_tick, tick_rate, elapsed_secs)
                     .await
             }
             DhcpState::Requesting => {
-                self.check_retry_or_transition(elapsed_secs, state, DhcpState::Init)
+                self.check_retry_or_transition(elapsed_secs, state, xid, DhcpState::Init)
             }
             DhcpState::Bound
             | DhcpState::Informing
             | DhcpState::Renewing
             | DhcpState::Rebinding => {
-                self.handle_lease_timeout(state, current_tick, tick_rate, elapsed_secs)
+                self.handle_lease_timeout(state, xid, current_tick, tick_rate, elapsed_secs)
             }
             _ => false,
         }
@@ -976,6 +961,101 @@ mod tests {
     use super::*;
     use crate::net::l2::ethernet::MacAddress;
     use crate::net::runtime::context::tests::runtime_fixture;
+
+    #[test]
+    fn exhausted_requests_release_the_offer_for_a_new_discovery() {
+        use crate::net::l4::test_support::packet_fixture_with_data;
+        use core::task::{Context, Poll, Waker};
+
+        let client = DhcpClient::new(runtime_fixture(), NetIfId(1), MacAddress::ZERO);
+        let discover = |xid: u32, now| {
+            // A retransmitted DISCOVER makes the two transaction IDs deterministic.
+            client.xid.store(xid, Ordering::SeqCst);
+            *client.state.lock().unwrap() = DhcpState::Selecting;
+            let mut bytes = [0; DHCP_MAX_MESSAGE_SIZE];
+            client.build_discover(&mut bytes, now).unwrap();
+            assert_eq!(&bytes[4..8], &xid.to_be_bytes());
+        };
+        let response = |xid: u32, server, address| {
+            let mut bytes = [0; DhcpHeader::SIZE + 14];
+            bytes[..3].copy_from_slice(&[DhcpOperation::Reply as u8, 1, 6]);
+            bytes[4..8].copy_from_slice(&xid.to_be_bytes());
+            bytes[16..20].copy_from_slice(&[10, 0, 0, address]);
+            let options = &mut bytes[DhcpHeader::SIZE..];
+            options[..4].copy_from_slice(&DHCP_MAGIC_COOKIE);
+            options[4..].copy_from_slice(&[
+                DhcpOption::MessageType as u8,
+                1,
+                DhcpMessageType::Offer as u8,
+                DhcpOption::ServerIdentifier as u8,
+                4,
+                10,
+                0,
+                0,
+                server,
+                DhcpOption::End as u8,
+            ]);
+            PacketPayload::try_single(packet_fixture_with_data(&bytes)).unwrap()
+        };
+        let timeout = |now| {
+            let mut future = core::pin::pin!(client.check_timeout(now, 1));
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+        };
+
+        discover(11, 1);
+        client
+            .process_response_payload(response(11, 1, 10), 2)
+            .unwrap();
+        let old = client.offered_lease().unwrap();
+        assert!(client.finish_arp_probe(11, old, 2, false));
+        assert!(
+            client
+                .process_response_payload(response(11, 1, 12), 3)
+                .is_err()
+        );
+        let mut request = [0; DHCP_MAX_MESSAGE_SIZE];
+        let mut now = 4;
+        for _ in 0..=DhcpClient::MAX_RETRIES {
+            assert_eq!(client.state(), DhcpState::Requesting);
+            assert_eq!(client.offered_lease(), Some(old));
+            client.build_request(&mut request, now).unwrap();
+            now += 66; // Beyond the largest backoff, including jitter.
+            assert_eq!(timeout(now), Poll::Ready(true));
+        }
+        assert_eq!(client.state(), DhcpState::Init);
+        assert!(client.offered_lease().is_none());
+        assert!(
+            client
+                .process_response_payload(response(11, 1, 10), now)
+                .is_err()
+        );
+
+        discover(22, now);
+        assert_eq!(timeout(now + 1), Poll::Ready(false));
+        client
+            .process_response_payload(response(22, 2, 20), now + 2)
+            .unwrap();
+        assert!(!client.finish_arp_probe(11, old, 2, true));
+        let fresh = client.offered_lease().unwrap();
+        assert!(client.finish_arp_probe(22, fresh, now + 2, false));
+        assert!(
+            client
+                .apply_nak(DhcpState::Requesting, 11, fresh.server_ip)
+                .is_err()
+        );
+        let len = client.build_request(&mut request, now + 3).unwrap();
+        let opts = &request[DhcpHeader::SIZE + 4..len];
+        assert!(
+            opts.windows(6)
+                .any(|w| w == [DhcpOption::RequestedIp as u8, 4, 10, 0, 0, 20])
+        );
+        assert!(
+            opts.windows(6)
+                .any(|w| w == [DhcpOption::ServerIdentifier as u8, 4, 10, 0, 0, 2])
+        );
+    }
 
     #[test]
     fn request_source_matches_ciaddr_across_acquisition_and_rebinding() {

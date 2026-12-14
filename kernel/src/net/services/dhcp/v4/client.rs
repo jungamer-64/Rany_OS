@@ -69,10 +69,8 @@ impl DhcpClient {
     where
         F: FnOnce(Option<&DhcpLease>) -> R,
     {
-        match self.offered_lease.lock() {
-            Ok(g) => f(g.as_ref()),
-            Err(_) => f(None),
-        }
+        // Callers may inspect the state; never hold the offer lock across a callback.
+        f(self.offered_lease().as_ref())
     }
 
     /// 現在のリースを取得
@@ -763,26 +761,6 @@ impl DhcpClient {
         }
     }
 
-    /// OFFER の既存オファーとの整合性を検証する
-    pub(super) fn validate_offer_server(&self, server_id: Ipv4Address) -> Result<(), &'static str> {
-        match self.offered_lease.lock() {
-            Ok(off) => {
-                if let Some(ref o) = *off
-                    && o.server_ip != server_id
-                {
-                    return Err("Offer server identifier does not match existing offer");
-                }
-                Ok(())
-            }
-            Err(_) => {
-                log::error!(
-                    "[NET] DHCP Offer lock poisoned (process_response Offer) - cannot verify offer"
-                );
-                Err("Offer lock poisoned")
-            }
-        }
-    }
-
     /// ACK の状態依存検証を実行する
     pub(super) fn validate_ack_state(
         &self,
@@ -790,6 +768,9 @@ impl DhcpClient {
         server_id: Ipv4Address,
         yiaddr: Ipv4Address,
     ) -> Result<(), &'static str> {
+        if current_state != DhcpState::Informing && yiaddr == Ipv4Address::ANY {
+            return Err("Missing yiaddr in Ack");
+        }
         match current_state {
             DhcpState::Requesting => self.validate_ack_requesting(server_id, yiaddr),
             DhcpState::Renewing | DhcpState::Rebinding => {
@@ -808,31 +789,6 @@ impl DhcpClient {
             }
             DhcpState::Informing => self.validate_ack_informing(server_id, yiaddr),
             _ => Err("No outstanding DHCP request for ACK"),
-        }
-    }
-
-    /// OFFER / ACK の整合性を検証する
-    pub(super) fn validate_offer_ack(
-        &self,
-        current_state: DhcpState,
-        msg_type: DhcpMessageType,
-        header: &DhcpHeader,
-        server_id: Ipv4Address,
-    ) -> Result<(), &'static str> {
-        if msg_type == DhcpMessageType::Offer && header.yiaddr() == Ipv4Address::new([0, 0, 0, 0]) {
-            return Err("Missing yiaddr in Offer");
-        }
-        if msg_type == DhcpMessageType::Ack
-            && current_state != DhcpState::Informing
-            && header.yiaddr() == Ipv4Address::new([0, 0, 0, 0])
-        {
-            return Err("Missing yiaddr in Ack");
-        }
-
-        if msg_type == DhcpMessageType::Offer {
-            self.validate_offer_server(server_id)
-        } else {
-            self.validate_ack_state(current_state, server_id, header.yiaddr())
         }
     }
 

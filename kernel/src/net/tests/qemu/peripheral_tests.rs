@@ -213,11 +213,15 @@ pub async fn dhcp_v4_offer_probe_and_decline_flow_smoke() -> bool {
         MacAddress::new([7, 7, 7, 7, 7, 7]),
     );
 
+    let mut discover = [0; dhcp::DHCP_MAX_MESSAGE_SIZE];
+    if client.build_discover(&mut discover, 99).is_err() {
+        return false;
+    }
     let mut buf = alloc::vec![0u8; DhcpHeader::SIZE + 64];
     buf[0] = DhcpOperation::Reply as u8;
     buf[1] = 1;
     buf[2] = 6;
-    buf[4..8].copy_from_slice(&0u32.to_be_bytes());
+    buf[4..8].copy_from_slice(&discover[4..8]);
     buf[16..20].copy_from_slice(&[10, 0, 0, 9]);
     buf[28..34].copy_from_slice(&[7, 7, 7, 7, 7, 7]);
 
