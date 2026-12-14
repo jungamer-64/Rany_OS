@@ -415,6 +415,12 @@ pub fn dhcp_inform_in(runtime: NetRuntimeHandle) -> DhcpInformFuture {
     DhcpInformFuture::new(runtime)
 }
 
+// Legacy history futures return None both on dispatch failure and when the
+// worker has no recorded address. Only the latter is a successful query.
+fn checked_history_ip(sent: bool, ip: Option<[u8; 4]>) -> Result<Option<[u8; 4]>, &'static str> {
+    sent.then_some(ip).ok_or("network event dispatch failed")
+}
+
 /// 非同期DHCP最終拒否IP取得Future
 pub struct DhcpLastDeclinedFuture {
     runtime: NetRuntimeHandle,
@@ -432,6 +438,11 @@ impl DhcpLastDeclinedFuture {
             command_future,
             sent: false,
         }
+    }
+
+    pub(crate) async fn checked(mut self) -> Result<Option<[u8; 4]>, &'static str> {
+        let ip = (&mut self).await;
+        checked_history_ip(self.sent, ip)
     }
 }
 
@@ -483,6 +494,11 @@ impl DhcpLastReleasedFuture {
             sent: false,
         }
     }
+
+    pub(crate) async fn checked(mut self) -> Result<Option<[u8; 4]>, &'static str> {
+        let ip = (&mut self).await;
+        checked_history_ip(self.sent, ip)
+    }
 }
 
 impl Future for DhcpLastReleasedFuture {
@@ -513,6 +529,61 @@ impl Future for DhcpLastReleasedFuture {
 
 pub fn dhcp_last_released_in(runtime: NetRuntimeHandle) -> DhcpLastReleasedFuture {
     DhcpLastReleasedFuture::new(runtime)
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn checked_dhcp_history_distinguishes_dispatch_failure_from_worker_replies() {
+    use crate::net::runtime::command::complete_command;
+    use core::pin::pin;
+    use core::task::Waker;
+
+    fn rejected(
+        checked: impl Future<Output = Result<Option<[u8; 4]>, &'static str>>,
+        legacy: impl Future<Output = Option<[u8; 4]>>,
+    ) {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            pin!(checked).poll(&mut cx),
+            Poll::Ready(Err("network event dispatch failed"))
+        );
+        assert_eq!(pin!(legacy).poll(&mut cx), Poll::Ready(None));
+    }
+
+    fn admitted(
+        checked: impl Future<Output = Result<Option<[u8; 4]>, &'static str>>,
+        reply: CommandReplyTicket<Option<[u8; 4]>>,
+        ip: Option<[u8; 4]>,
+    ) {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut checked = pin!(checked);
+        assert!(checked.as_mut().poll(&mut cx).is_pending());
+        complete_command(reply, ip);
+        assert_eq!(checked.as_mut().poll(&mut cx), Poll::Ready(Ok(ip)));
+    }
+
+    assert!(crate::cpu::try_runtime().is_none());
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    rejected(
+        dhcp_last_declined_in(runtime).checked(),
+        dhcp_last_declined_in(runtime),
+    );
+    rejected(
+        dhcp_last_released_in(runtime).checked(),
+        dhcp_last_released_in(runtime),
+    );
+
+    // Complete isolated tickets at the admitted phase without a DHCP client.
+    for ip in [None, Some([192, 0, 2, 7])] {
+        let mut declined = dhcp_last_declined_in(runtime);
+        declined.sent = true;
+        let reply = declined.reply;
+        admitted(declined.checked(), reply, ip);
+        let mut released = dhcp_last_released_in(runtime);
+        released.sent = true;
+        let reply = released.reply;
+        admitted(released.checked(), reply, ip);
+    }
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]

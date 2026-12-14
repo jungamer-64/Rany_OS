@@ -422,21 +422,25 @@ impl NetNamespace {
 
     /// DHCP last declined — 非同期版（推奨）
     pub async fn dhcp_last_declined() -> ExoValue<'static> {
-        match crate::net::api::dhcp::dhcp_last_declined_in(crate::net::runtime::default_runtime())
-            .await
-        {
-            Some(o) => ExoValue::String(Cow::Owned(format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]))),
-            None => ExoValue::Nil,
-        }
+        let query =
+            crate::net::api::dhcp::dhcp_last_declined_in(crate::net::runtime::default_runtime());
+        Self::format_dhcp_history(query.checked().await)
     }
 
     /// DHCP last released — 非同期版（推奨）
     pub async fn dhcp_last_released() -> ExoValue<'static> {
-        match crate::net::api::dhcp::dhcp_last_released_in(crate::net::runtime::default_runtime())
-            .await
-        {
-            Some(o) => ExoValue::String(Cow::Owned(format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]))),
-            None => ExoValue::Nil,
+        let query =
+            crate::net::api::dhcp::dhcp_last_released_in(crate::net::runtime::default_runtime());
+        Self::format_dhcp_history(query.checked().await)
+    }
+
+    fn format_dhcp_history(result: Result<Option<[u8; 4]>, &'static str>) -> ExoValue<'static> {
+        match result {
+            Ok(Some(o)) => {
+                ExoValue::String(Cow::Owned(format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3])))
+            }
+            Ok(None) => ExoValue::Nil,
+            Err(error) => ExoValue::Error(String::from(error)),
         }
     }
 
