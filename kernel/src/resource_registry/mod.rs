@@ -273,10 +273,14 @@ impl BlockBridgeRegistry {
     }
 
     fn storage_devices(&self) -> Vec<StorageDeviceInfo> {
+        use crate::io::io_scheduler::DeviceOps;
+
         self.entries
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
+            // A closing adapter remains indexed for finalization, not new I/O.
+            .filter(|entry| entry.adapter.block_geometry().is_some())
             .map(|entry| StorageDeviceInfo {
                 // Only the kernel registration identifies this queue owner. The
                 // driver's PCI location is metadata, not an I/O routing key.

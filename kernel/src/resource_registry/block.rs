@@ -756,6 +756,49 @@ mod tests {
         .expect("fixture defines a valid bounded queue with kernel-owned callbacks")
     }
 
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn storage_discovery_excludes_closing_queues_without_retiring_them() {
+        use crate::io::io_scheduler::DeviceId;
+        use crate::resource_registry::{
+            BlockBridgeRegistry, BlockDeviceEntry, STORAGE_FLAG_ACTIVE,
+        };
+        use alloc::sync::Arc;
+
+        let registry = BlockBridgeRegistry::new();
+        let adapter = Arc::new(adapter(2));
+        let handle = 7;
+        let scheduler_device = DeviceId::RegisteredBlock { handle };
+        let entry = BlockDeviceEntry {
+            owner: DomainId::KERNEL,
+            info: adapter.registration.info,
+            scheduler_device,
+            adapter: adapter.clone(),
+        };
+        {
+            let mut entries = registry.entries.write().unwrap_or_else(|e| e.into_inner());
+            assert!(entries.insert(handle, entry).is_none());
+        }
+
+        let listed = registry.storage_devices();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(Some(listed[0].device_id), scheduler_device.storage_id());
+        assert_ne!(listed[0].flags & STORAGE_FLAG_ACTIVE, 0);
+        let operation = adapter.enter(ResourceInvocation::Operation).unwrap();
+        assert_eq!(registry.storage_devices(), listed);
+        drop(operation);
+
+        adapter.phase.store(CLOSING, Ordering::Release);
+        assert!(registry.storage_devices().is_empty());
+        let finalize = adapter.enter(ResourceInvocation::Finalize).unwrap();
+        assert!(registry.storage_devices().is_empty());
+        drop(finalize);
+        assert!(registry.storage_devices().is_empty());
+        assert!(PollHandler::is_ready(adapter.as_ref()));
+        let entries = registry.entries.read().unwrap_or_else(|e| e.into_inner());
+        assert!(Arc::ptr_eq(&entries[&handle].adapter, &adapter));
+    }
+
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     fn a_retained_callback_closes_admission_without_waiting() {
