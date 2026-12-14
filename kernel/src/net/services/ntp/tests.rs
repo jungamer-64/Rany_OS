@@ -4,6 +4,26 @@
 
 use super::*;
 
+#[cfg(feature = "qemu-test-export")]
+pub(crate) fn verify_request_pool(runtime: NetRuntimeHandle) {
+    use crate::net::datapath::mempool::header_pool_alloc_count_in;
+
+    // Exercise the request builder without contacting a server or setting time.
+    let mut request = NtpHeader::new_client_request();
+    request.transmit_timestamp = NtpTimestamp::from_be_bytes([1, 2, 3, 4, 5, 6, 7, 8]);
+    let before = header_pool_alloc_count_in(runtime).expect("isolated NTP header pool");
+    let payload = request.request_payload_in(runtime).expect("NTP request");
+    assert_eq!(header_pool_alloc_count_in(runtime), Some(before + 1));
+    let [packet] = payload.segments() else {
+        panic!("expected a single NTP request segment")
+    };
+    let mut expected = [0u8; 48];
+    expected[0] = 0x23; // LI 0, version 4, client mode
+    expected[40..].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(packet.headroom(), DEFAULT_PACKET_HEADROOM);
+    assert_eq!(packet.data(), &expected);
+}
+
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 pub fn test_ntp_timestamp_to_unix() {

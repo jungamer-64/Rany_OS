@@ -8,7 +8,7 @@ use crate::net::l4::EndpointError;
 use crate::net::l4::udp::UdpAddr;
 use crate::net::payload::GeneratedPacketWriter;
 use crate::net::runtime::NetRuntimeHandle;
-use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
+use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};
 
 #[cfg(any(test, feature = "qemu-test-export"))]
 pub mod tests;
@@ -114,6 +114,13 @@ impl NtpHeader {
         bytes
     }
 
+    fn request_payload_in(&self, runtime: NetRuntimeHandle) -> Option<PacketPayload> {
+        let mut writer =
+            GeneratedPacketWriter::new_in(runtime, Self::SIZE, DEFAULT_PACKET_HEADROOM)?;
+        writer.write_generated_bytes(&self.encode())?;
+        writer.finish()
+    }
+
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < Self::SIZE {
             return None;
@@ -187,17 +194,11 @@ pub async fn sync_time_in(
     req.transmit_timestamp.fraction = fraction.to_be_bytes();
     let sent_ts = req.transmit_timestamp;
 
-    let mut writer = GeneratedPacketWriter::new(NtpHeader::SIZE, DEFAULT_PACKET_HEADROOM)
+    let payload = req
+        .request_payload_in(runtime)
         .ok_or(EndpointError::Internal)?;
-    writer
-        .write_generated_bytes(&req.encode())
-        .ok_or(EndpointError::Internal)?;
-
     socket
-        .send(
-            crate::net::l4::udp::UdpPayload::Data(writer.finish().ok_or(EndpointError::Internal)?),
-            remote,
-        )
+        .send(crate::net::l4::udp::UdpPayload::Data(payload), remote)
         .await
         .map_err(|_| EndpointError::Internal)?;
 
