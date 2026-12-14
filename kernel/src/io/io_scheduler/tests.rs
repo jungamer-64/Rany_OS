@@ -423,6 +423,46 @@ fn completion_wakes_only_the_current_observer() {
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 #[test]
+fn unregister_drops_the_last_poller_after_releasing_the_registry() {
+    struct LastPoller {
+        executor: alloc::sync::Weak<PollingExecutor>,
+        dropped_unlocked: Arc<AtomicBool>,
+    }
+    impl PollHandler for LastPoller {
+        fn is_ready(&self) -> bool {
+            false
+        }
+        fn poll_completions(&self) -> Vec<DeviceCompletion> {
+            Vec::new()
+        }
+    }
+    impl Drop for LastPoller {
+        fn drop(&mut self) {
+            if let Some(executor) = self.executor.upgrade()
+                && let Some(Ok(handlers)) = executor.poll_handlers.try_read()
+            {
+                self.dropped_unlocked
+                    .store(handlers.is_empty(), Ordering::Release);
+            }
+        }
+    }
+    let executor = Arc::new(PollingExecutor::new(registered_scheduler()));
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let device = DeviceId::Custom(1);
+    executor.register_handler(
+        device,
+        Arc::new(LastPoller {
+            executor: Arc::downgrade(&executor),
+            dropped_unlocked: dropped_unlocked.clone(),
+        }),
+    );
+    assert!(executor.unregister_handler(device));
+    assert!(dropped_unlocked.load(Ordering::Acquire));
+    assert!(!executor.unregister_handler(device));
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
 fn poll_snapshot_visits_every_queue_in_device_and_registration_order() {
     struct OrderedPoller {
         next: Arc<AtomicU32>,

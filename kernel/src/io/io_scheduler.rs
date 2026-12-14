@@ -871,11 +871,16 @@ impl PollingExecutor {
     }
 
     pub fn unregister_handler(&self, device: DeviceId) -> bool {
-        self.poll_handlers
+        // The group may own the last reference to a poller. Release it only
+        // after the registry write guard has gone out of scope.
+        let retired = self
+            .poll_handlers
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&device)
-            .is_some()
+            .remove(&device);
+        let removed = retired.is_some();
+        drop(retired);
+        removed
     }
 
     /// ポーリングを開始
