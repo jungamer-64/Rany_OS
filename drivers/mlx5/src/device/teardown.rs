@@ -30,6 +30,37 @@ fn release_uar_grant(
     Ok(())
 }
 
+enum SelfHcaStop {
+    Teardown { graceful: bool },
+    Disable,
+}
+
+impl SelfHcaStop {
+    fn submit(
+        self,
+        execute: impl FnOnce(CmdOpcode, &CmdMailbox, u32, u32) -> Result<(), CommandFailure>,
+    ) -> Result<(), CommandFailure> {
+        let mut input = CmdMailbox::zeroed();
+        // Linux adc218676eef mlx5_ifc_teardown_hca_{in,out}_bits and
+        // mlx5_ifc_disable_hca_{in,out}_bits: graceful teardown and
+        // self disable are inline. DISABLE ends one dword after the syndrome.
+        match self {
+            Self::Teardown { graceful } => {
+                build_teardown_hca_input(&mut input, graceful);
+                // The unused force profile needs separate capability and
+                // completion-state handling. Keep its legacy path unchanged.
+                let length = if graceful {
+                    0x10
+                } else {
+                    MLX5_CMD_MBOX_SIZE as u32
+                };
+                execute(CmdOpcode::TeardownHca, &input, length, length)
+            }
+            Self::Disable => execute(CmdOpcode::DisableHca, &input, 0x10, 0x0c),
+        }
+    }
+}
+
 enum TransportObject {
     Tir(u32),
     Tis(u32),
@@ -570,46 +601,29 @@ impl Mlx5Device {
         )
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if the resource is invalid, still in use, or cannot be released.
-    pub unsafe fn teardown_hca_hw(&mut self, graceful: bool) -> Mlx5Result<()> {
+    fn submit_self_hca_stop(&mut self, stop: SelfHcaStop) -> Mlx5Result<()> {
         let cmd = self
             .cmd
             .as_mut()
             .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        build_teardown_hca_input(in_mbox, graceful);
-        cmd.execute(
-            CmdOpcode::TeardownHca,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            &mut self.cmd_output,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
+        stop.submit(|opcode, input, in_len, out_len| {
+            cmd.execute(opcode, input, in_len, &mut self.cmd_output, out_len)
+        })?;
         Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if the resource is invalid, still in use, or cannot be released.
+    pub unsafe fn teardown_hca_hw(&mut self, graceful: bool) -> Mlx5Result<()> {
+        self.submit_self_hca_stop(SelfHcaStop::Teardown { graceful })
     }
 
     /// # Errors
     ///
     /// Returns an error if the requested state transition is invalid or rejected by the device.
     pub unsafe fn disable_hca_hw(&mut self) -> Mlx5Result<()> {
-        let cmd = self
-            .cmd
-            .as_mut()
-            .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        *in_mbox = CmdMailbox::zeroed();
-        cmd.execute(
-            CmdOpcode::DisableHca,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            &mut self.cmd_output,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
-        Ok(())
+        self.submit_self_hca_stop(SelfHcaStop::Disable)
     }
 
     /// # Errors
@@ -655,6 +669,34 @@ impl Mlx5Device {
 mod tests {
     use super::*;
     use crate::error::Mlx5Error;
+
+    #[test]
+    fn graceful_hca_stop_submits_exact_inline_mailboxes_and_preserves_outcomes() {
+        for completion in [
+            Ok(()),
+            Err(CommandFailure::Rejected(3)),
+            Err(CommandFailure::NotPublished(Mlx5Error::DeviceNotReady)),
+            Err(CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout)),
+        ] {
+            for (stop, opcode, reply_len) in [
+                (SelfHcaStop::Teardown { graceful: true }, 0x103, 16),
+                (SelfHcaStop::Disable, 0x105, 12),
+            ] {
+                let mut submitted = false;
+                let result = stop.submit(|op, input, in_len, out_len| {
+                    submitted = true;
+                    assert_eq!((op as u16, in_len, out_len), (opcode, 16, reply_len));
+                    // Only the opcode is inserted later. UID is reserved;
+                    // op_mod, graceful profile and self function ID are zero.
+                    assert!(!crate::cmd::CmdQueue::opcode_uses_uid(op));
+                    assert_eq!(&input.data[..16], &[0; 16]);
+                    completion
+                });
+                assert!(submitted);
+                assert_eq!(result, completion);
+            }
+        }
+    }
 
     #[test]
     fn uar_release_submits_only_the_recorded_page_and_allocating_uid() {
