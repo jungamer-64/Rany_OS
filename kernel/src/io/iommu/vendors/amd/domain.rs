@@ -88,37 +88,36 @@ fn collect_exclusion_ranges<'a>(
     Ok(exclusions)
 }
 
-/// Remove exclusion ranges from segments, splitting as needed.
+/// Yield the gaps in [start, end) without allocating between mappings.
+/// The nonempty exclusions must be sorted by start, so each gap is final.
 fn subtract_exclusions(
-    mut segments: Vec<(u64, u64)>,
-    exclusions: &[(u64, u64)],
-) -> Vec<(u64, u64)> {
-    for (ex_start, ex_end) in exclusions {
-        let mut next = Vec::new();
-        for (seg_start, seg_end) in segments {
-            if *ex_end <= seg_start || *ex_start >= seg_end {
-                next.push((seg_start, seg_end));
-                continue;
-            }
-            if *ex_start > seg_start {
-                next.push((seg_start, *ex_start));
-            }
-            if *ex_end < seg_end {
-                next.push((*ex_end, seg_end));
+    start: u64,
+    end: u64,
+    sorted_exclusions: &[(u64, u64)],
+) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let mut cursor = start;
+    let mut exclusions = sorted_exclusions.iter();
+    core::iter::from_fn(move || {
+        // LOOP_PROOF: mode=condition; reason=Each step consumes one entry of the finite exclusion slice or advances the cursor to end, returning any positive gap.;
+        while cursor < end {
+            let gap_start = cursor;
+            let (gap_end, next) = match exclusions.next() {
+                Some(&(lo, hi)) if lo < end => (lo, hi),
+                _ => (end, end), // Emit the remaining suffix once.
+            };
+            cursor = cursor.max(next);
+            if gap_start < gap_end {
+                return Some((gap_start, gap_end));
             }
         }
-        segments = next;
-        if segments.is_empty() {
-            break;
-        }
-    }
-    segments
+        None
+    })
 }
 
 /// Map a set of (start, end) segments into the domain with the given permissions.
 fn map_unity_segments(
     domain: &DomainState,
-    segments: Vec<(u64, u64)>,
+    segments: impl Iterator<Item = (u64, u64)>,
     read: bool,
     write: bool,
 ) -> Result<(), IommuError> {
@@ -148,7 +147,9 @@ fn map_ivmd_selection<'a>(
     let page_size = PAGE_SIZE_4K;
     // Both passes borrow the same immutable firmware records. Only the
     // iterator cursor and its requester filter are copied.
-    let exclusions = collect_exclusion_ranges(ranges.clone(), page_size)?;
+    // Sort only the private exclusion list, not the firmware mapping order.
+    let mut exclusions = collect_exclusion_ranges(ranges.clone(), page_size)?;
+    exclusions.sort_unstable();
 
     for range in ranges {
         if !range.unity_map || range.exclusion {
@@ -161,11 +162,21 @@ fn map_ivmd_selection<'a>(
             continue;
         }
 
-        let segments = subtract_exclusions(alloc::vec![(start, end)], &exclusions);
+        let segments = subtract_exclusions(start, end, &exclusions);
         map_unity_segments(domain, segments, range.read, range.write)?;
     }
 
     Ok(())
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn ivmd_unity_segments_emit_ordered_gaps_and_suffix() {
+    let exclusions = [(0, 2), (4, 6), (5, 8), (6, 7), (8, 9), (11, 12), (16, 18)];
+    assert!(subtract_exclusions(1, 16, &exclusions).eq([(2, 4), (9, 11), (12, 16)]));
+    assert!(subtract_exclusions(2, 4, &exclusions).eq([(2, 4)]));
+    assert!(subtract_exclusions(4, 9, &exclusions).next().is_none());
+    assert!(subtract_exclusions(1, 5, &[]).eq([(1, 5)]));
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
