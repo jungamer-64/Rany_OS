@@ -379,6 +379,110 @@ fn complete_probe(
     Ok(())
 }
 
+/// Run the real command worker on an isolated queue. A manager-only link
+/// rejects TX until the fake port is attached; neither case uses the host NIC.
+pub(crate) fn verify_dhcp_probe_admission(client: &crate::net::services::dhcp::DhcpClient) {
+    use crate::net::l2::arp::ArpPacket;
+    use crate::net::services::dhcp::DhcpState;
+    use core::future::Future;
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll, Waker};
+
+    let runtime = client.runtime;
+    let if_id = client.if_id;
+    let target = client
+        .offered_lease()
+        .expect("accepted DHCP offer")
+        .ip_address;
+    assert_eq!(target, Ipv4Address::new([10, 0, 0, 9]));
+    let resources = runtime
+        .context()
+        .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
+        .unwrap();
+    *resources
+        .stack
+        .lock()
+        .ok()
+        .expect("isolated DHCP stack lock") = Some(NetworkStack::new_in(runtime));
+    let mut worker = core::pin::pin!(crate::net::runtime::command_loop::runtime_command_task_in(
+        runtime,
+        resources.clone()
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    let mut timeout = |now| {
+        let mut tick = core::pin::pin!(client.check_timeout(now, 1_000));
+        for _ in 0..4 {
+            if let Poll::Ready(changed) = tick.as_mut().poll(&mut cx) {
+                return changed;
+            }
+            assert!(worker.as_mut().poll(&mut cx).is_pending());
+        }
+        panic!("DHCP timeout did not complete on the isolated command queue");
+    };
+
+    assert_eq!(client.offered_probe_at.load(Ordering::SeqCst), 0);
+    assert!(!timeout(100));
+    assert_eq!(client.offered_probe_at.load(Ordering::SeqCst), 0);
+    {
+        let mut guard = resources
+            .stack
+            .lock()
+            .ok()
+            .expect("isolated DHCP stack lock");
+        let stack = guard.as_mut().unwrap();
+        assert_eq!(
+            stack
+                .interface_stats(if_id)
+                .unwrap()
+                .tx_errors
+                .load(Ordering::Relaxed),
+            1
+        );
+        stack.transmit_fn = complete_probe;
+        stack.update_time(5_000);
+    }
+    assert!(!timeout(5_000));
+    let started = client.offered_probe_at.load(Ordering::SeqCst);
+    assert!(started >= 5_000);
+    {
+        let mut guard = resources
+            .stack
+            .lock()
+            .ok()
+            .expect("isolated DHCP stack lock");
+        let stack = guard.as_mut().unwrap();
+        assert_eq!(
+            stack
+                .interface_stats(if_id)
+                .unwrap()
+                .tx_packets
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert!(
+            stack.interfaces[&if_id]
+                .arp
+                .cache()
+                .is_pending(target, 5_000)
+        );
+        let peer = MacAddress::new([2, 0, 0, 0, 0, 8]);
+        let mut reply = [0; ArpPacket::SIZE];
+        crate::util::get_mut_ref::<ArpPacket>(&mut reply, 0)
+            .unwrap()
+            .init_reply(peer, target, client.mac_address, Ipv4Address::ANY);
+        stack.process_arp(runtime, if_id, &reply, 5_001, peer);
+        assert_eq!(stack.arp_resolve_on(if_id, target, 5_001), Some(peer));
+    }
+    assert!(!timeout(started + 999));
+    assert_eq!(client.state(), DhcpState::Selecting);
+    assert!(timeout(started + 1_000));
+    assert!(client.offered_lease().is_none());
+    assert_eq!(client.last_declined_ip(), Some(target));
+    resources.command_queue.begin_drain();
+    assert!(worker.as_mut().poll(&mut cx).is_ready());
+}
+
 fn send_header_only_datagram(
     stack: &mut NetworkStack,
     if_id: NetIfId,

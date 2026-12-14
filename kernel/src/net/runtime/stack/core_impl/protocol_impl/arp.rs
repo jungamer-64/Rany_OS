@@ -215,15 +215,17 @@ impl NetworkStack {
     ///
     /// Probes are sent with sender_ip = 0.0.0.0 to detect address conflicts
     /// without polluting other hosts' ARP caches with unverified information.
-    pub fn send_arp_probe_on(&mut self, if_id: super::NetIfId, target_ip: Ipv4Address) {
+    /// Success means local TX admission and a pending reply in this cache,
+    /// not completion by the NIC.
+    pub fn send_arp_probe_on(&mut self, if_id: super::NetIfId, target_ip: Ipv4Address) -> bool {
+        let Some(state) = self.interfaces.get(&if_id) else {
+            return false;
+        };
         let mut packet = match self.alloc_ethernet_frame_packet(60) {
             Some(packet) => packet,
-            None => return,
+            None => return false,
         };
         let current_time = self.current_time();
-        let Some(state) = self.interfaces.get(&if_id) else {
-            return;
-        };
 
         // Build Ethernet frame (broadcast)
         if let Some(mut frame) = EthernetFrameMut::new(packet.data_mut()) {
@@ -245,13 +247,12 @@ impl NetworkStack {
                         .transmit_frame_on(if_id, TxFrame::whole(payload))
                         .is_ok()
                 {
-                    if let Some(state) = self.interfaces.get_mut(&if_id) {
-                        state.arp.request_sent(target_ip, current_time);
-                    }
-                    log::info!("[NET-ARP] ARP probe sent for {}", target_ip);
+                    state.arp.request_sent(target_ip, current_time);
+                    return state.arp.cache().is_pending(target_ip, current_time);
                 }
             }
         }
+        false
     }
 
     /// Resolve an IP address in a specific interface's ARP cache.

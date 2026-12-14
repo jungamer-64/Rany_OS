@@ -530,7 +530,6 @@ pub fn test_release_clears_lease_and_sets_last_released() {
 pub async fn test_parse_t1_t2_and_timeout_transitions() {
     assert_drive_init_sends_discover_and_enters_selecting().await;
     assert_force_renew_or_restart_paths();
-    assert_offer_probe_and_decline_flow().await;
     let client = DhcpClient::new(
         crate::net::runtime::default_runtime(),
         crate::net::runtime::manager::NetIfId(1),
@@ -859,85 +858,6 @@ pub fn test_build_lease_defaults_large_timers_without_overflow() {
     assert_eq!(lease.t2, ((u32::MAX as u64 * 7) / 8) as u32);
     assert_eq!(lease.ip_address, Ipv4Address::new([10, 0, 0, 42]));
     assert_eq!(lease.server_ip, Ipv4Address::new([10, 0, 0, 1]));
-}
-
-#[cfg(feature = "qemu-test-export")]
-async fn assert_offer_probe_and_decline_flow() {
-    use crate::net::l2::ethernet::MacAddress;
-
-    use crate::net::runtime::{manager, stack};
-
-    let runtime = crate::net::runtime::default_runtime();
-    let if_id =
-        manager::register_interface_in(runtime, "dhcp-probe", manager::PrimaryPreference::Never)
-            .expect("DHCP probe interface");
-    manager::set_interface_config_in(runtime, if_id, stack::NetworkConfig::default())
-        .expect("DHCP probe configuration");
-    manager::set_interface_link_state_in(runtime, if_id, manager::LinkState::Up)
-        .expect("DHCP probe link");
-
-    let client = DhcpClient::new(runtime, if_id, MacAddress::new([7, 7, 7, 7, 7, 7]));
-    client.xid.store(0x3333_4444, Ordering::SeqCst);
-    *client.state.lock().expect("DHCP state") = DhcpState::Selecting;
-
-    // Build an OFFER packet
-    let mut buf = [0u8; DhcpHeader::SIZE + 64];
-    buf[0] = DhcpOperation::Reply as u8;
-    buf[1] = 1;
-    buf[2] = 6;
-    buf[4..8].copy_from_slice(&0x3333_4444u32.to_be_bytes());
-    buf[16..20].copy_from_slice(&[10, 0, 0, 9]); // yiaddr
-    buf[28..34].copy_from_slice(client.mac_address.as_bytes());
-
-    let mut offset = DhcpHeader::SIZE;
-    buf[offset..offset + 4].copy_from_slice(&DHCP_MAGIC_COOKIE);
-    offset += 4;
-
-    buf[offset] = DhcpOption::MessageType as u8;
-    buf[offset + 1] = 1;
-    buf[offset + 2] = DhcpMessageType::Offer as u8;
-    offset += 3;
-
-    // Server Identifier
-    buf[offset] = DhcpOption::ServerIdentifier as u8;
-    buf[offset + 1] = 4;
-    buf[offset + 2..offset + 6].copy_from_slice(&[10, 0, 0, 1]);
-    offset += 6;
-    buf[offset] = DhcpOption::End as u8;
-
-    // Process offer (should send ARP probe and set probe timestamp)
-    let _ = client
-        .process_response_payload(response_payload(&buf), 100)
-        .expect("Offer should be processed");
-    assert!(client.offered_lease.lock().unwrap().is_some());
-    assert!(client.offered_probe_at.load(Ordering::SeqCst) != 0);
-
-    // The poll may return Pending and move CPUs before the query completes.
-    // Publish the conflict through each online CPU's normal command queue.
-    let report = crate::net::runtime::command::broadcast_command_in(runtime, || {
-        crate::net::runtime::command::RuntimeCommand::Control(
-            crate::net::runtime::command::ControlCommand::ArpInsert {
-                if_id,
-                ip: [10, 0, 0, 9],
-                mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
-            },
-        )
-    });
-    assert!(report.targets > 0);
-    assert_eq!(report.enqueued, report.targets);
-    assert_eq!(report.unavailable, 0);
-    assert_eq!(report.saturated, 0);
-
-    // Advance time beyond PROBE_WAIT_SECS
-    assert!(client.check_timeout(200, 1).await);
-    // Offer should have been cleared due to conflict
-    assert!(client.offered_lease.lock().unwrap().is_none());
-    // Decline should have been recorded
-    assert_eq!(
-        client.last_declined_ip(),
-        Some(Ipv4Address::new([10, 0, 0, 9]))
-    );
-    assert!(manager::unregister_interface_in(runtime, if_id).unwrap());
 }
 
 #[cfg(feature = "qemu-test-export")]

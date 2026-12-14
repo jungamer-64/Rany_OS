@@ -101,41 +101,22 @@ impl LeaseRequest {
 }
 
 impl DhcpClient {
-    fn queue_arp_probe(&self, address: Ipv4Address) {
-        // Best-effort: ARP probe をイベントキュー経由で送信（デッドロック回避）
-        let _ = crate::net::runtime::command::try_enqueue_command_in(
-            self.runtime,
-            RuntimeCommand::Control(ControlCommand::ArpProbe {
-                if_id: self.if_id,
-                target_ip: *address.as_bytes(),
-            }),
-        );
-    }
-
     /// Only the current discovery owns its offer and probe clock. Take the
-    /// state lock before the offer lock, and never wake a queue under either.
-    fn apply_offer(
-        &self,
-        xid: u32,
-        lease: DhcpLease,
-        current_tick: u64,
-    ) -> Result<DhcpResponseResult, &'static str> {
-        {
-            let state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
-            if *state != DhcpState::Selecting || self.xid.load(Ordering::SeqCst) != xid {
-                return Err("No matching discovery for OFFER");
-            }
-            let mut offered = self
-                .offered_lease
-                .lock()
-                .map_err(|_| "Offer lock poisoned")?;
-            if offered.is_some_and(|old| old.server_ip != lease.server_ip) {
-                return Err("Offer server identifier does not match existing offer");
-            }
-            *offered = Some(lease);
-            self.offered_probe_at.store(current_tick, Ordering::SeqCst);
+    /// state lock before the offer lock. The periodic drive sends the probe.
+    fn apply_offer(&self, xid: u32, lease: DhcpLease) -> Result<DhcpResponseResult, &'static str> {
+        let state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
+        if *state != DhcpState::Selecting || self.xid.load(Ordering::SeqCst) != xid {
+            return Err("No matching discovery for OFFER");
         }
-        self.queue_arp_probe(lease.ip_address);
+        let mut offered = self
+            .offered_lease
+            .lock()
+            .map_err(|_| "Offer lock poisoned")?;
+        if offered.is_some_and(|old| old.server_ip != lease.server_ip) {
+            return Err("Offer server identifier does not match existing offer");
+        }
+        *offered = Some(lease);
+        self.offered_probe_at.store(0, Ordering::SeqCst);
         Ok(DhcpResponseResult::Offer(lease))
     }
 
@@ -230,7 +211,7 @@ impl DhcpClient {
                     return Err("Missing yiaddr in Offer");
                 }
                 let lease = Self::build_lease(&header, &opts, current_tick);
-                self.apply_offer(header.xid(), lease, current_tick)
+                self.apply_offer(header.xid(), lease)
             }
             DhcpMessageType::Ack => {
                 let sid = opts.server_id.ok_or("No server identifier in response")?;
@@ -770,6 +751,23 @@ impl DhcpClient {
         false
     }
 
+    fn record_probe_admission(&self, xid: u32, offer: DhcpLease, admitted: bool, now: u64) {
+        if !admitted {
+            return;
+        }
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        if *state == DhcpState::Selecting
+            && self.xid.load(Ordering::SeqCst) == xid
+            && self.offered_lease() == Some(offer)
+            && self.offered_probe_at.load(Ordering::SeqCst) == 0
+        {
+            // Zero denotes an unsent offer, even on the first tick of boot.
+            self.offered_probe_at.store(now.max(1), Ordering::SeqCst);
+        }
+    }
+
     fn arp_conflict_query(
         &self,
         offered_ip: Ipv4Address,
@@ -799,7 +797,8 @@ impl DhcpClient {
         let Ok(mut state) = self.state.lock() else {
             return ArpProbeDecision::Defer;
         };
-        if *state != DhcpState::Selecting
+        if probe_at == 0
+            || *state != DhcpState::Selecting
             || self.xid.load(Ordering::SeqCst) != xid
             || self.offered_lease() != Some(offer)
             || self.offered_probe_at.load(Ordering::SeqCst) != probe_at
@@ -832,9 +831,6 @@ impl DhcpClient {
             }
             let offered = self.offered_lease();
             let probe_at = self.offered_probe_at.load(Ordering::SeqCst);
-            if offered.is_some() && probe_at == 0 {
-                self.offered_probe_at.store(current_tick, Ordering::SeqCst);
-            }
             (offered, probe_at)
         };
         let Some(offer) = offered else {
@@ -846,7 +842,21 @@ impl DhcpClient {
             );
         };
         if probe_at == 0 {
-            self.queue_arp_probe(offer.ip_address);
+            let (reply, result) = new_command_channel_in(self.runtime);
+            let command = RuntimeCommand::Control(ControlCommand::ArpProbe {
+                if_id: self.if_id,
+                target_ip: offer.ip_address.octets(),
+                reply,
+            });
+            // Queue admission is not TX admission. Wait without holding DHCP
+            // locks and start the full observation interval at the response.
+            let admitted = send_command_in(self.runtime, command).await.is_ok() && result.await;
+            self.record_probe_admission(
+                xid,
+                offer,
+                admitted,
+                current_tick.max(crate::task::current_tick()),
+            );
             return false;
         }
         if current_tick.saturating_sub(probe_at) / tick_rate < Self::PROBE_WAIT_SECS {
@@ -866,7 +876,7 @@ impl DhcpClient {
                 );
                 let _ = self.send_decline(offer.ip_address, Some(offer.server_ip));
             }
-            ArpProbeDecision::Request => self.queue_arp_probe(offer.ip_address),
+            ArpProbeDecision::Request => {}
         }
         true
     }
@@ -1017,7 +1027,31 @@ mod tests {
         };
         for client in [&first, &second] {
             *client.state.lock().unwrap() = DhcpState::Selecting;
-            client.apply_offer(0, offer, 1_000).unwrap();
+            client.apply_offer(0, offer).unwrap();
+            let (reply, mut admission) = new_command_channel_in(runtime);
+            let probe = RuntimeCommand::Control(ControlCommand::ArpProbe {
+                if_id: client.if_id,
+                target_ip: offer.ip_address.octets(),
+                reply,
+            });
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                RuntimeCommandHandler::new().dispatch(runtime, probe, None),
+                EventHandleResult::Success
+            ));
+            let Poll::Ready(admitted) = core::pin::Pin::new(&mut admission).poll(&mut cx) else {
+                panic!("missing stack did not complete probe");
+            };
+            assert!(!admitted);
+            client.record_probe_admission(0, offer, admitted, 500);
+            assert_eq!(client.offered_probe_at.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                client.finish_arp_probe(0, offer, 0, Some(false)),
+                ArpProbeDecision::Defer
+            );
+            client.record_probe_admission(0, offer, true, 1_000);
+            let mut future = core::pin::pin!(client.check_timeout(1_999, 1_000));
+            assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(false));
         }
         stack.arp_cache_insert_on(
             first.if_id,
@@ -1110,6 +1144,7 @@ mod tests {
             .process_response_payload(response(11, 1, 10), 2)
             .unwrap();
         let old = client.offered_lease().unwrap();
+        client.record_probe_admission(11, old, true, 2);
         assert_eq!(
             client.finish_arp_probe(11, old, 2, Some(false)),
             ArpProbeDecision::Request
@@ -1146,6 +1181,9 @@ mod tests {
             ArpProbeDecision::Defer
         );
         let fresh = client.offered_lease().unwrap();
+        client.record_probe_admission(11, old, true, now + 1);
+        assert_eq!(client.offered_probe_at.load(Ordering::SeqCst), 0);
+        client.record_probe_admission(22, fresh, true, now + 2);
         assert_eq!(
             client.finish_arp_probe(22, fresh, now + 2, Some(false)),
             ArpProbeDecision::Request

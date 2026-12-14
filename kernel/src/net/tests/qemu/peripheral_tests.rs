@@ -197,21 +197,21 @@ pub async fn dhcp_v4_parse_t1_t2_and_timeout_transitions_smoke() -> bool {
 }
 
 pub async fn dhcp_v4_offer_probe_and_decline_flow_smoke() -> bool {
-    use crate::net::l2::ethernet::MacAddress;
-    use crate::net::runtime::stack;
+    use crate::net::runtime::{manager, stack};
     use crate::net::services::dhcp::{
         DHCP_MAGIC_COOKIE, DhcpClient, DhcpHeader, DhcpMessageType, DhcpOperation, DhcpOption,
     };
 
-    if stack::init_in(crate::net::runtime::default_runtime()).is_err() {
-        return false;
-    }
-
-    let client = DhcpClient::new(
-        crate::net::runtime::default_runtime(),
-        crate::net::runtime::manager::NetIfId(1),
-        MacAddress::new([7, 7, 7, 7, 7, 7]),
-    );
+    let runtime = crate::net::runtime::create_runtime().expect("isolated DHCP runtime");
+    manager::init_network_manager_in(runtime);
+    let if_id =
+        manager::register_interface_in(runtime, "dhcp-probe", manager::PrimaryPreference::Never)
+            .expect("DHCP probe interface");
+    let config = stack::NetworkConfig::default();
+    manager::set_interface_config_in(runtime, if_id, config).expect("DHCP probe configuration");
+    manager::set_interface_link_state_in(runtime, if_id, manager::LinkState::Up)
+        .expect("DHCP probe link");
+    let client = DhcpClient::new(runtime, if_id, config.mac);
 
     let mut discover = [0; dhcp::DHCP_MAX_MESSAGE_SIZE];
     if client.build_discover(&mut discover, 99).is_err() {
@@ -223,7 +223,7 @@ pub async fn dhcp_v4_offer_probe_and_decline_flow_smoke() -> bool {
     buf[2] = 6;
     buf[4..8].copy_from_slice(&discover[4..8]);
     buf[16..20].copy_from_slice(&[10, 0, 0, 9]);
-    buf[28..34].copy_from_slice(&[7, 7, 7, 7, 7, 7]);
+    buf[28..34].copy_from_slice(config.mac.as_bytes());
 
     let mut offset = DhcpHeader::SIZE;
     buf[offset..offset + 4].copy_from_slice(&DHCP_MAGIC_COOKIE);
@@ -253,11 +253,9 @@ pub async fn dhcp_v4_offer_probe_and_decline_flow_smoke() -> bool {
     if client.process_response_payload(response, 100).is_err() {
         return false;
     }
-    let _ = client.check_timeout(102, 1).await;
-    client
-        .last_declined_ip()
-        .map(|ip| ip == crate::net::l3::ipv4::Ipv4Address::new([10, 0, 0, 9]))
-        .unwrap_or(true)
+    stack::qemu_tests::verify_dhcp_probe_admission(&client);
+    assert!(manager::unregister_interface_in(runtime, if_id).unwrap());
+    true
 }
 
 pub fn dhcp_v6_build_solicit_min_size_smoke() -> bool {

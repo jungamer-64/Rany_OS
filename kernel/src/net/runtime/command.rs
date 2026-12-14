@@ -230,6 +230,7 @@ pub(crate) enum ControlCommand {
     ArpProbe {
         if_id: NetIfId,
         target_ip: [u8; 4],
+        reply: CommandReplyTicket<bool>,
     },
     CheckArpConflict {
         if_id: NetIfId,
@@ -1158,8 +1159,13 @@ mod tests {
         let if_id = NetIfId(2);
         let target_ip = [10, 0, 0, 8];
         let (reply, _result) = new_command_channel_in(runtime);
+        let (probe, _admission) = new_command_channel_in(runtime);
         for command in [
-            ControlCommand::ArpProbe { if_id, target_ip },
+            ControlCommand::ArpProbe {
+                if_id,
+                target_ip,
+                reply: probe,
+            },
             ControlCommand::CheckArpConflict {
                 if_id,
                 target_ip,

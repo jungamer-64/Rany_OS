@@ -22,11 +22,14 @@ impl RuntimeCommandHandler {
             RuntimeCommand::Control(crate::net::runtime::command::ControlCommand::ArpProbe {
                 if_id,
                 target_ip,
-            }) => with_stack(stack, |stack| {
+                reply,
+            }) => {
                 let ip = crate::net::l3::ipv4::Ipv4Address::new(target_ip);
-                stack.send_arp_probe_on(if_id, ip);
-                EventHandleResult::Success
-            }),
+                finish_command(
+                    reply,
+                    stack.is_some_and(|stack| stack.send_arp_probe_on(if_id, ip)),
+                )
+            }
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::CheckArpConflict {
                     if_id,
