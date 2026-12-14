@@ -240,6 +240,7 @@ pub(crate) enum ControlCommand {
     },
     NeighborCacheV6 {
         if_id: NetIfId,
+        link_epoch: u64,
         ip: crate::net::l3::ipv6::Ipv6Address,
         update: crate::net::l3::ndp::NeighborUpdate,
         observed_at: u64,

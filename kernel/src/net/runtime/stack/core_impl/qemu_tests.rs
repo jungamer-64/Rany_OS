@@ -880,6 +880,31 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
     manager::set_interface_link_state_in(runtime, if_id, manager::LinkState::Down).unwrap();
     manager::set_interface_link_state_in(runtime, if_id, manager::LinkState::Up).unwrap();
     assert_eq!(manager::assigned_ipv6_link_local_in(runtime, if_id), None);
+
+    // Even with the same gateway and local addresses, this link needs a
+    // fresh solicitation after DAD. The previous mapping must not win.
+    stack.transmit_fn = complete_probe;
+    stack
+        .maintain_ipv6_addresses(crate::task::current_tick())
+        .unwrap();
+    stack
+        .maintain_ipv6_addresses(crate::task::current_tick() + 1000)
+        .unwrap();
+    assert_eq!(
+        manager::assigned_ipv6_link_local_in(runtime, if_id),
+        Some(link_local)
+    );
+    stack.transmit_fn = capture;
+    let before = SOLICITATIONS.load(Ordering::Relaxed);
+    assert_eq!(
+        stack.resolve_ipv6_neighbor(manager::Ipv6Path {
+            if_id,
+            next_hop: ROUTER
+        }),
+        Ok(None)
+    );
+    assert_eq!(SOLICITATIONS.load(Ordering::Relaxed), before + 1);
+    assert_eq!(DATAGRAMS.load(Ordering::Relaxed), 2);
 }
 
 fn reassembled_ipv6_uses_extension_header_transport_window() {

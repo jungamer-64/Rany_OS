@@ -606,14 +606,14 @@ impl NetworkStack {
             return;
         }
         let ingress_if_id = if_id;
-        let result = {
+        let (link_epoch, result) = {
             let Some(state) = self.interfaces.get_mut(&ingress_if_id) else {
                 return;
             };
             let Some(ref mut ndp) = state.ndp else {
                 return;
             };
-            ndp.process(message, current_time)
+            (state.link_epoch, ndp.process(message, current_time))
         };
 
         match result {
@@ -662,6 +662,9 @@ impl NetworkStack {
                 }
             }
             NdpResult::NeighborUpdated { ip, update } => {
+                if !self.ingress_topology_ready() {
+                    return;
+                }
                 if let Some(mac) = update.learned_mac() {
                     crate::net::l3::ndp::notify_ndp_resolved_in(
                         runtime,
@@ -675,6 +678,7 @@ impl NetworkStack {
                     crate::net::runtime::command::RuntimeCommand::Control(
                         crate::net::runtime::command::ControlCommand::NeighborCacheV6 {
                             if_id: ingress_if_id,
+                            link_epoch,
                             ip,
                             update,
                             observed_at: current_time,

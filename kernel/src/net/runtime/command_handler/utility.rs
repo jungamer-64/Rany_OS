@@ -202,12 +202,13 @@ impl RuntimeCommandHandler {
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::NeighborCacheV6 {
                     if_id,
+                    link_epoch,
                     ip,
                     update,
                     observed_at,
                 },
             ) => with_stack(stack, |stack| {
-                stack.apply_ndp_peer_update(if_id, ip, update, observed_at);
+                stack.apply_ndp_peer_update(if_id, link_epoch, ip, update, observed_at);
                 EventHandleResult::Success
             }),
             RuntimeCommand::Control(

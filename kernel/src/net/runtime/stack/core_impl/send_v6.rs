@@ -474,6 +474,11 @@ impl NetworkStack {
         use crate::net::l3::ndp::NeighborResolution;
 
         let Ipv6Path { if_id, next_hop } = path;
+        // Multicast has a synthetic MAC. Only unicast consults the link's
+        // neighbor cache or starts a solicitation.
+        if !next_hop.is_multicast() && !self.ingress_topology_ready() {
+            return Err(NetworkError::NetworkUnreachable);
+        }
         let now = self.current_time();
         let ndp = self
             .interfaces
@@ -506,6 +511,9 @@ impl NetworkStack {
     }
 
     pub(crate) fn process_ndp_timeouts(&mut self, now: u64) {
+        if !self.ingress_topology_ready() {
+            return;
+        }
         let mut probes = Vec::new();
         for (&if_id, state) in &mut self.interfaces {
             if let Some(ndp) = &mut state.ndp {
@@ -527,6 +535,9 @@ impl NetworkStack {
         dst: Ipv6Address,
         payload: PendingIpv6Payload,
     ) -> Result<IpSendOutcome, NetworkError> {
+        if !self.ingress_topology_ready() {
+            return Err(NetworkError::NetworkUnreachable);
+        }
         let now = self.current_time();
         let state = self
             .interfaces
@@ -722,6 +733,9 @@ impl NetworkStack {
         if_id: super::NetIfId,
         resolved_ip: &Ipv6Address,
     ) {
+        if !self.ingress_topology_ready() {
+            return;
+        }
         let pending = if let Some(state) = self.interfaces.get_mut(&if_id) {
             state.ndp_pending_queue.drain_for(resolved_ip)
         } else {
@@ -734,14 +748,17 @@ impl NetworkStack {
     pub(crate) fn apply_ndp_peer_update(
         &mut self,
         if_id: super::NetIfId,
+        link_epoch: u64,
         ip: Ipv6Address,
         update: crate::net::l3::ndp::NeighborUpdate,
         observed_at: u64,
     ) {
-        if let Some(ndp) = self
-            .interfaces
-            .get_mut(&if_id)
-            .and_then(|state| state.ndp.as_mut())
+        // A delayed update can predate a down/up even when its timestamp
+        // equals that of a new solicitation on the replacement link.
+        if self.ingress_topology_ready()
+            && let Some(state) = self.interfaces.get_mut(&if_id)
+            && state.link_epoch == link_epoch
+            && let Some(ndp) = state.ndp.as_mut()
             && ndp.cache_mut().apply_peer_update(&ip, update, observed_at)
         {
             self.drain_ndp_pending_on(if_id, &ip);
@@ -817,6 +834,180 @@ impl NetworkStack {
             let _ = self.transmit_frame_on(if_id, TxFrame::whole(payload));
         }
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn ndp_link_epoch_scopes_neighbors_retries_pending_data_and_peer_updates() {
+    use crate::net::l3::ipv6::Ipv6Config;
+    use crate::net::l3::ndp::{NeighborEntry, NeighborState, NeighborUpdate};
+    use crate::net::l4::udp::{UdpPayload, UdpPorts};
+    use crate::net::runtime::command::{ControlCommand, RuntimeCommand};
+    use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
+    use crate::net::runtime::device::tx::TxReceipt;
+    use crate::net::runtime::manager::{self, DadEvent, LinkState, PrimaryPreference};
+    use kernel_api::service::netdev::TxDeviceOutcome;
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let if_id = manager::register_interface_in(runtime, "ndp", PrimaryPreference::Auto).unwrap();
+    let mut config = NetworkConfig {
+        ipv6: Some(Ipv6Config::default()),
+        ..NetworkConfig::default()
+    };
+    manager::set_interface_config_in(runtime, if_id, config).unwrap();
+    manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+    let local = Ipv6Address::from_eui64(config.mac.as_bytes());
+    let peer = Ipv6Address::parse_text("fe80::8").unwrap();
+    let waiting = Ipv6Address::parse_text("fe80::9").unwrap();
+    let mac = [2, 0, 0, 0, 0, 8];
+    let path = |next_hop| Ipv6Path { if_id, next_hop };
+    let mut stack = NetworkStack::new_in(runtime);
+    let assign = |stack: &mut NetworkStack, now| {
+        let (receipt, reporter) = TxReceipt::reserve().unwrap();
+        let event = DadEvent::Reserve {
+            nonce: [1; 6],
+            receipt,
+        };
+        assert!(manager::update_ipv6_dad_in(runtime, if_id, local, event).unwrap());
+        reporter.finish(TxDeviceOutcome::Transmitted, now);
+        manager::maintain_ipv6_in(runtime, now + 1000).unwrap();
+        stack.refresh_interface_topology();
+        stack.update_time(now + 1000);
+        assert_eq!(
+            manager::assigned_ipv6_link_local_in(runtime, if_id),
+            Some(local)
+        );
+    };
+    let update = NeighborUpdate::Learned {
+        mac,
+        solicited: true,
+        override_mac: true,
+    };
+    let publish = |stack: &mut NetworkStack, link_epoch, ip| {
+        let command = RuntimeCommand::Control(ControlCommand::NeighborCacheV6 {
+            if_id,
+            link_epoch,
+            ip,
+            update,
+            observed_at: stack.current_time(),
+        });
+        assert!(matches!(
+            RuntimeCommandHandler::new().dispatch(runtime, command, Some(stack)),
+            EventHandleResult::Success
+        ));
+    };
+    let enqueue = |stack: &mut NetworkStack| {
+        // Simulate a solicitation already in flight. The real UDP path must
+        // wait for it without trying to use a port in the host fixture.
+        let entry = NeighborEntry::new_incomplete(waiting, stack.current_time());
+        stack
+            .interfaces
+            .get_mut(&if_id)
+            .unwrap()
+            .ndp
+            .as_mut()
+            .unwrap()
+            .cache_mut()
+            .insert(entry);
+        assert_eq!(
+            stack.send_udp_v6_payload(
+                InterfaceScope::Pinned(if_id),
+                local,
+                waiting,
+                UdpPorts::new(30000, 30001),
+                UdpPayload::Empty,
+                64
+            ),
+            Ok(IpSendOutcome::WaitingForNeighbor)
+        );
+    };
+    let pending = |stack: &NetworkStack| stack.interfaces[&if_id].ndp_pending_queue.packets.len();
+    let cached = |stack: &NetworkStack, ip| {
+        stack.interfaces[&if_id]
+            .ndp
+            .as_ref()
+            .unwrap()
+            .cache()
+            .lookup(&ip)
+            .map(|entry| (entry.state, entry.timestamp))
+    };
+
+    assign(&mut stack, 0);
+    let old = stack.interfaces[&if_id].link_epoch;
+    publish(&mut stack, old, peer);
+    enqueue(&mut stack);
+    config.ipv4.dns = Some(Ipv4Address::new([10, 0, 0, 53]));
+    manager::set_interface_config_in(runtime, if_id, config).unwrap();
+    stack.refresh_interface_topology();
+    assert_eq!(
+        stack.resolve_ipv6_neighbor(path(peer)),
+        Ok(Some(MacAddress::new(mac)))
+    );
+    assert_eq!(pending(&stack), 1);
+
+    manager::set_interface_link_state_in(runtime, if_id, LinkState::Down).unwrap();
+    manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+    let guard = runtime.context().manager.lock().ok().expect("manager");
+    stack.refresh_interface_topology();
+    drop(guard);
+    assert_eq!(
+        stack.resolve_ipv6_neighbor(path(peer)),
+        Err(NetworkError::NetworkUnreachable)
+    );
+    let group = Ipv6Address::ALL_NODES_LINK_LOCAL;
+    assert_eq!(
+        stack.resolve_ipv6_neighbor(path(group)),
+        Ok(Some(MacAddress::new(group.multicast_mac())))
+    );
+    stack.process_ndp_timeouts(2000);
+    stack.apply_ndp_peer_update(if_id, old, waiting, update, 2000);
+    stack.drain_ndp_pending_on(if_id, &waiting);
+    let late = PendingIpv6Payload::Udp {
+        src_port: 30000,
+        dst_port: 30001,
+        hop_limit: 64,
+        data: UdpPayload::Empty,
+    };
+    assert_eq!(
+        stack.defer_ipv6_packet(path(waiting), local, waiting, late),
+        Err(NetworkError::NetworkUnreachable)
+    );
+    assert_eq!(
+        cached(&stack, waiting),
+        Some((NeighborState::Incomplete, 1000))
+    );
+    assert_eq!(pending(&stack), 1);
+
+    // No timeout has elapsed. Reconciliation alone must retire both kinds
+    // of neighbor state, before DAD makes this address usable again.
+    stack.refresh_interface_topology();
+    let fresh = stack.interfaces[&if_id].link_epoch;
+    assert_ne!(old, fresh);
+    assert_eq!(cached(&stack, peer), None);
+    assert_eq!(cached(&stack, waiting), None);
+    assert_eq!(pending(&stack), 0);
+    assign(&mut stack, 1000);
+    enqueue(&mut stack);
+    publish(&mut stack, old, waiting);
+    publish(&mut stack, old, peer);
+    assert_eq!(cached(&stack, peer), None);
+    assert_eq!(
+        cached(&stack, waiting),
+        Some((NeighborState::Incomplete, 2000))
+    );
+    assert_eq!(pending(&stack), 1);
+    publish(&mut stack, fresh, peer);
+    assert_eq!(
+        stack.resolve_ipv6_neighbor(path(peer)),
+        Ok(Some(MacAddress::new(mac)))
+    );
+    stack.update_time(4999);
+    stack.expire_ndp_pending();
+    assert_eq!(pending(&stack), 1);
+    stack.update_time(5000);
+    stack.expire_ndp_pending();
+    assert_eq!(pending(&stack), 0);
 }
 
 #[cfg(any(

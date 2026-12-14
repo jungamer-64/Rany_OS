@@ -682,6 +682,10 @@ impl NetworkStack {
                 state.igmp = IgmpProcessor::new(entry.config.ipv4.address);
                 state.arp = ArpProcessor::new(entry.config.mac, entry.config.ipv4.address);
                 state.arp_pending_queue = ArpPendingQueue::new();
+                if let Some(ndp) = state.ndp.as_mut() {
+                    *ndp.cache_mut() = crate::net::l3::ndp::NeighborCache::new();
+                }
+                state.ndp_pending_queue = NdpPendingQueue::new();
             }
             self.register_interface_state(entry.if_id, entry.config);
             if let Some(state) = self.interfaces.get_mut(&entry.if_id) {
