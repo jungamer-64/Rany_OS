@@ -210,7 +210,7 @@ pub struct IgmpProcessor {
     current_time: u64,
     /// Pending reports to send (group addresses)
     pending_reports: Vec<PendingIgmpReportEntry>,
-    /// outgoing report version selected by latest query context
+    /// Outgoing report version selected by the latest general query.
     report_version: IgmpReportVersion,
     /// Robustness variable (default 2)
     robustness: u8,
@@ -340,6 +340,16 @@ pub(crate) mod tests {
         writer.finish().expect("IGMP test payload is exact")
     }
 
+    // A one-tenth-second query. The zero extension for v3 preserves the checksum.
+    fn query_packet(version: IgmpReportVersion, group: Ipv4Address) -> PacketPayload {
+        let mut query = [0; 12];
+        IgmpProcessor::build_message(IgmpType::MembershipQuery, 1, group, &mut query).unwrap();
+        match version {
+            IgmpReportVersion::V2 => test_payload(&query[..IGMP_HEADER_LEN]),
+            IgmpReportVersion::V3 => test_payload(&query),
+        }
+    }
+
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     pub fn test_igmp_type_conversion() {
@@ -372,9 +382,8 @@ pub(crate) mod tests {
         assert!(processor.take_pending_report_entries().is_empty());
         let router = Ipv4Address::new([192, 168, 1, 1]);
         for target in [Ipv4Address::ANY, ALL_HOSTS_GROUP] {
-            let mut query = [0; IGMP_HEADER_LEN];
-            IgmpProcessor::build_message(IgmpType::MembershipQuery, 1, target, &mut query).unwrap();
-            let result = processor.process_payload(&test_payload(&query), router);
+            let result =
+                processor.process_payload(&query_packet(IgmpReportVersion::V2, target), router);
             if target == Ipv4Address::ANY {
                 assert_eq!(
                     result,
@@ -620,6 +629,46 @@ pub(crate) mod tests {
         assert_eq!(processor.groups[0].state, GroupState::DelayingMember);
         test_v3_query_malformed_source_length_rejected();
         test_v3_query_with_source_list_sets_delaying_member();
+        group_queries_keep_the_interface_report_format();
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn group_queries_keep_the_interface_report_format() {
+        use IgmpReportVersion::{V2, V3};
+        let local = Ipv4Address::new([192, 0, 2, 7]);
+        let router = Ipv4Address::new([192, 0, 2, 1]);
+        let group = Ipv4Address::new([239, 1, 2, 3]);
+        for (general, specific, report_type) in [(V2, V3, 0x16), (V3, V2, 0x22)] {
+            let mut processor = IgmpProcessor::new(local);
+            assert_eq!(
+                processor.process_payload(&query_packet(general, Ipv4Address::ANY), router),
+                IgmpResult::GeneralQueryReceived { max_resp_time: 1 }
+            );
+            assert_eq!(
+                processor.process_payload(&query_packet(specific, group), router),
+                IgmpResult::Ignored
+            );
+            assert_eq!(processor.report_version(), general);
+            processor.join_group(group).unwrap();
+            processor.take_pending_report_entries();
+            assert_eq!(
+                processor.process_payload(&query_packet(specific, group), router),
+                IgmpResult::GroupQueryReceived {
+                    group,
+                    max_resp_time: 1
+                }
+            );
+            processor.update_time(100);
+            let reports = processor.take_pending_report_entries();
+            assert_eq!(reports.len(), 1);
+            let mut packet = [0; 40];
+            let len = reports[0]
+                .write_ipv4(processor.report_version(), local, &mut packet)
+                .unwrap();
+            assert_eq!(packet[24], report_type); // after IPv4 + Router Alert
+            assert_eq!(packet[len - 4..len], group.octets());
+        }
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -639,22 +688,8 @@ pub(crate) mod tests {
             let mut processor = IgmpProcessor::new(Ipv4Address::new([192, 168, 1, 100]));
             processor.join_group(group).unwrap();
             processor.take_pending_report_entries();
-            // The v3 general query extends the v2 header with four zero bytes.
-            let mut query = [0; 12];
-            IgmpProcessor::build_message(
-                IgmpType::MembershipQuery,
-                1,
-                Ipv4Address::ANY,
-                &mut query,
-            )
-            .unwrap();
-            let len = if mode == V2 {
-                IGMP_HEADER_LEN
-            } else {
-                query.len()
-            };
             assert_eq!(
-                processor.process_payload(&test_payload(&query[..len]), router),
+                processor.process_payload(&query_packet(mode, Ipv4Address::ANY), router),
                 IgmpResult::GeneralQueryReceived { max_resp_time: 1 }
             );
             assert_eq!(processor.report_version(), mode);

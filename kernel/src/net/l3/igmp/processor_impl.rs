@@ -431,7 +431,6 @@ impl IgmpProcessor {
             return IgmpResult::InvalidPacket;
         };
 
-        self.report_version = query.version;
         if let Some(qrv) = query.qrv {
             self.robustness = qrv;
         }
@@ -444,6 +443,9 @@ impl IgmpProcessor {
 
         let max_delay_ms = query.max_resp_delay_ms;
         if query.group_addr == Ipv4Address::ANY {
+            // RFC 9776 §7.2.1: a group-specific query can schedule a
+            // response, but cannot switch the interface's report format.
+            self.report_version = query.version;
             let current_time = self.current_time;
             for group in &mut self.groups {
                 Self::set_response_timer(current_time, group, max_delay_ms);
