@@ -24,6 +24,8 @@ use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l4::udp::UdpAddr;
 use crate::net::payload::{GeneratedPacketWriter, PacketPayloadView, PayloadRange};
 use crate::net::runtime::NetRuntimeHandle;
+use crate::net::runtime::manager::NetIfId;
+use crate::net::runtime::manager::dns_revision_in;
 use crate::net::services::dns::{DnsNameOwned, DnsNameView, DnsNormalizedName};
 use crate::net::types::InterfaceScope;
 use crate::sync::PoisonLock;
@@ -104,6 +106,38 @@ pub struct MdnsResolvedHost {
     pub ip: Ipv4Address,
     /// 有効期限 (秒単位の uptime)
     pub expiry_time: u64,
+}
+
+type PrimaryBinding = (NetIfId, Ipv4Address);
+type CacheOrigin = (PrimaryBinding, u64);
+
+fn primary_binding(runtime: NetRuntimeHandle) -> Option<PrimaryBinding> {
+    let link =
+        crate::net::runtime::manager::primary_services_in(runtime, crate::task::current_tick())?;
+    (!link.ipv4.address.is_any()).then_some((link.if_id, link.ipv4.address))
+}
+
+// The responder owns one socket at a time. Keep a single bounded table,
+// tagged with the link that actually supplied its answers. Explicitly
+// configured (non-primary) responders retain their runtime-local view.
+struct HostTable {
+    binding: Option<CacheOrigin>,
+    entries: BTreeMap<DnsNormalizedName, MdnsResolvedHost>,
+}
+
+impl HostTable {
+    fn visible_on(&self, current: Option<CacheOrigin>) -> bool {
+        self.binding.is_none() || self.binding == current
+    }
+}
+
+// A primary can leave and return with the same address before the worker
+// polls again. DNS policy changes conservatively age the cache too, without
+// changing socket identity or forcing an IGMP leave/join.
+fn current_origin(runtime: NetRuntimeHandle) -> Option<CacheOrigin> {
+    let revision = dns_revision_in(runtime)?;
+    let link = primary_binding(runtime)?;
+    (dns_revision_in(runtime) == Some(revision)).then_some((link, revision))
 }
 
 /// mDNSサービス
@@ -210,12 +244,9 @@ impl MdnsService {
     fn binding(&mut self) -> Option<(InterfaceScope, Ipv4Address)> {
         let scope = if self.follow_primary {
             self.local_ip = Ipv4Address::ANY;
-            let link = crate::net::runtime::manager::primary_services_in(
-                self.runtime,
-                crate::task::current_tick(),
-            )?;
-            self.local_ip = link.ipv4.address;
-            InterfaceScope::Pinned(link.if_id)
+            let (if_id, address) = primary_binding(self.runtime)?;
+            self.local_ip = address;
+            InterfaceScope::Pinned(if_id)
         } else {
             InterfaceScope::Any
         };
@@ -255,10 +286,17 @@ impl MdnsService {
                     .await;
             }
             // パケット受信を待機
+            let revision = self
+                .follow_primary
+                .then(|| dns_revision_in(self.runtime))
+                .flatten();
             match crate::task::with_timeout(socket.recv(), 100).await {
-                crate::task::TimeoutResult::Completed(Ok((_if_id, src, ttl, packet))) => {
+                crate::task::TimeoutResult::Completed(Ok((if_id, src, ttl, packet))) => {
                     if self.binding() != Some(binding) {
                         return Ok(());
+                    }
+                    if matches!(binding.0, InterfaceScope::Pinned(id) if id != if_id) {
+                        continue;
                     }
                     let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
                         continue;
@@ -281,8 +319,8 @@ impl MdnsService {
                     }
 
                     // 受信パケットを処理
-                    let src_ip = src.ip_v4().unwrap_or(Ipv4Address::ANY);
-                    let result = self.process_packet_payload(packet, src_ip, ttl, now);
+                    let origin = revision.map(|revision| ((if_id, binding.1), revision));
+                    let result = self.process_packet_on(packet, origin, now);
 
                     match result {
                         MdnsResult::SendResponse { payload } => {
@@ -315,7 +353,7 @@ impl MdnsService {
             // 定期的なキャッシュクリーンアップ
             let now = crate::task::current_tick() / 1000;
             if let Ok(mut hosts) = runtime_state_for(self.runtime).hosts.lock() {
-                hosts.retain(|_, host| now < host.expiry_time);
+                hosts.entries.retain(|_, host| now < host.expiry_time);
             }
         }
     }
@@ -377,6 +415,7 @@ impl MdnsService {
         ip: Ipv4Address,
         ttl: u32,
         current_time: u64,
+        ingress: Option<CacheOrigin>,
     ) -> bool {
         let Some(key) = DnsNormalizedName::from_labels(response, name.labels()) else {
             return false;
@@ -385,9 +424,25 @@ impl MdnsService {
             log::warn!("[NET] mDNS: Ignoring non-local name");
             return false;
         }
-        let Ok(mut hosts) = runtime_state_for(self.runtime).hosts.lock() else {
+        let binding = if self.follow_primary {
+            let Some(received_on) = ingress else {
+                return false;
+            };
+            if current_origin(self.runtime) != Some(received_on) {
+                return false;
+            }
+            Some(received_on)
+        } else {
+            None
+        };
+        let Ok(mut table) = runtime_state_for(self.runtime).hosts.lock() else {
             return false;
         };
+        if table.binding != binding {
+            table.entries.clear();
+            table.binding = binding;
+        }
+        let hosts = &mut table.entries;
         if ttl == 0 {
             hosts.remove(&key);
             return false;
@@ -458,11 +513,21 @@ impl MdnsService {
     ///
     /// TTL=255 validation is enforced by the caller (`run`) before this method
     /// is invoked, so this function focuses on DNS-layer parsing and state updates.
+    #[cfg(any(test, feature = "qemu-test-export"))]
     pub fn process_packet_payload(
         &mut self,
         packet: PacketPayload,
         _src_ip: Ipv4Address,
         _ttl: u8,
+        current_time: u64,
+    ) -> MdnsResult {
+        self.process_packet_on(packet, None, current_time)
+    }
+
+    fn process_packet_on(
+        &mut self,
+        packet: PacketPayload,
+        ingress: Option<CacheOrigin>,
         current_time: u64,
     ) -> MdnsResult {
         let parsed_answer = {
@@ -545,7 +610,7 @@ impl MdnsService {
         };
 
         if let Some((name, ip, ttl)) = parsed_answer {
-            if self.cache_a_record_view(&packet, &name, ip, ttl, current_time) {
+            if self.cache_a_record_view(&packet, &name, ip, ttl, current_time, ingress) {
                 MdnsResult::CacheUpdated
             } else {
                 MdnsResult::Ignored
@@ -764,7 +829,7 @@ pub(crate) struct MdnsRuntimeState {
     background_started: AtomicBool,
     commands: PoisonLock<Vec<MdnsCommand>>,
     /// Authoritative `.local` host table; written by the service task only.
-    hosts: PoisonLock<BTreeMap<DnsNormalizedName, MdnsResolvedHost>>,
+    hosts: PoisonLock<HostTable>,
 }
 
 impl MdnsRuntimeState {
@@ -773,7 +838,10 @@ impl MdnsRuntimeState {
             service: PoisonLock::new(None),
             background_started: AtomicBool::new(false),
             commands: PoisonLock::new(Vec::new()),
-            hosts: PoisonLock::new(BTreeMap::new()),
+            hosts: PoisonLock::new(HostTable {
+                binding: None,
+                entries: BTreeMap::new(),
+            }),
         }
     }
 }
@@ -869,10 +937,14 @@ const MDNS_RESOLVE_POLL_MS: u64 = 100;
 
 fn lookup_host_in(runtime: NetRuntimeHandle, name: &DnsNormalizedName) -> Option<Ipv4Address> {
     let now = crate::task::current_tick() / 1000;
-    runtime_state_for(runtime)
-        .hosts
-        .lock()
-        .ok()?
+    // Check the manager even before the background task notices a failover.
+    let current = current_origin(runtime);
+    let table = runtime_state_for(runtime).hosts.lock().ok()?;
+    if !table.visible_on(current) {
+        return None;
+    }
+    table
+        .entries
         .get(name)
         .filter(|host| now < host.expiry_time)
         .map(|host| host.ip)
@@ -903,10 +975,15 @@ pub async fn resolve_ipv4_in(
 /// Live `.local` hosts with their remaining TTL in seconds.
 pub fn hosts_in(runtime: NetRuntimeHandle) -> Vec<(DnsNormalizedName, Ipv4Address, u64)> {
     let now = crate::task::current_tick() / 1000;
-    let Ok(hosts) = runtime_state_for(runtime).hosts.lock() else {
+    let current = current_origin(runtime);
+    let Ok(table) = runtime_state_for(runtime).hosts.lock() else {
         return Vec::new();
     };
-    hosts
+    if !table.visible_on(current) {
+        return Vec::new();
+    }
+    table
+        .entries
         .iter()
         .filter(|(_, host)| now < host.expiry_time)
         .map(|(name, host)| (name.clone(), host.ip, host.expiry_time - now))
@@ -927,7 +1004,18 @@ fn rejected_task_admission_keeps_the_configured_mdns_owner() {
 #[cfg(test)]
 #[test]
 fn primary_responder_rebinds_on_failover_and_stops_without_an_address() {
+    use crate::net::l4::test_support::packet_fixture_with_data;
     use crate::net::runtime::{manager as m, stack::NetworkConfig};
+
+    let answer = |ttl: u32| {
+        // One IN A record for x.local, without consulting the default runtime pool.
+        let mut bytes = *b"\0\0\x84\0\0\0\0\x01\0\0\0\0\x01x\x05local\0\0\x01\x80\x01\0\0\0\0\0\x04\xc0\0\x02\x2a";
+        bytes[25..29].copy_from_slice(&ttl.to_be_bytes());
+        PacketPayload::try_single(packet_fixture_with_data(&bytes)).unwrap()
+    };
+    let name = DnsNormalizedName::parse_ascii("x.local").unwrap();
+    let peer = Ipv4Address::new([192, 0, 2, 42]);
+    let now = crate::task::current_tick() / 1000;
     let runtime = crate::net::runtime::context::tests::runtime_fixture();
     m::init_network_manager_in(runtime);
     let ip = Ipv4Address::new([192, 0, 2, 8]);
@@ -944,13 +1032,44 @@ fn primary_responder_rebinds_on_failover_and_stops_without_an_address() {
     crate::net::services::initialize_for_runtime(runtime);
     let mut service = take_service_for_task_in(runtime).unwrap();
     assert_eq!(service.binding(), Some((InterfaceScope::Pinned(a), ip)));
+    let first = current_origin(runtime);
+    assert!(matches!(
+        service.process_packet_on(answer(120), first, now),
+        MdnsResult::CacheUpdated
+    ));
+    assert_eq!(lookup_host_in(runtime, &name), Some(peer));
+    assert_eq!(hosts_in(runtime).len(), 1);
     m::set_interface_link_state_in(runtime, a, m::LinkState::Down).unwrap();
+    // The two links even share an address. Do not wait for the responder to rebind.
+    assert_eq!(lookup_host_in(runtime, &name), None);
+    assert!(hosts_in(runtime).is_empty());
     assert_eq!(service.binding(), Some((InterfaceScope::Pinned(b), ip)));
+    let second = current_origin(runtime);
+    assert!(matches!(
+        service.process_packet_on(answer(120), second, now),
+        MdnsResult::CacheUpdated
+    ));
+    let _ = service.process_packet_on(answer(0), first, now);
+    assert_eq!(lookup_host_in(runtime, &name), Some(peer));
+    m::set_interface_link_state_in(runtime, b, m::LinkState::Down).unwrap();
+    m::set_interface_link_state_in(runtime, b, m::LinkState::Up).unwrap();
+    assert_eq!(service.binding(), Some((InterfaceScope::Pinned(b), ip)));
+    assert_eq!(lookup_host_in(runtime, &name), None);
+    let _ = service.process_packet_on(answer(120), second, now);
+    assert_eq!(lookup_host_in(runtime, &name), None);
+    let _ = service.process_packet_on(answer(120), current_origin(runtime), now);
+    assert_eq!(lookup_host_in(runtime, &name), Some(peer));
     m::set_interface_config_in(runtime, b, NetworkConfig::default()).unwrap();
+    assert_eq!(lookup_host_in(runtime, &name), None);
+    assert!(hosts_in(runtime).is_empty());
     assert_eq!(service.binding(), None);
     m::unregister_interface_in(runtime, b).unwrap();
     assert_eq!(service.binding(), None);
     set_local_ip_in(runtime, ip);
     service.drain_runtime_commands();
     assert_eq!(service.binding(), Some((InterfaceScope::Any, ip)));
+    let _ = service.process_packet_payload(answer(120), peer, 255, now);
+    assert_eq!(lookup_host_in(runtime, &name), Some(peer));
+    let _ = service.process_packet_payload(answer(0), peer, 255, now);
+    assert_eq!(lookup_host_in(runtime, &name), None);
 }
