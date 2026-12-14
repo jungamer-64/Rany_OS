@@ -418,10 +418,7 @@ impl MdnsService {
         if !query.active_on(binding, crate::task::current_tick()) {
             return;
         }
-        let Some(payload) = DnsNameOwned::parse_ascii(query.name.as_str())
-            .ok()
-            .and_then(|name| Self::build_query_payload(&name))
-        else {
+        let Some(payload) = self.query_payload(query.name.as_str()) else {
             return;
         };
         self.send_multicast(socket, binding, payload, query.deadline_ms)
@@ -558,31 +555,35 @@ impl MdnsService {
         true
     }
 
-    pub fn build_query_payload(
-        name: &DnsNameOwned,
-    ) -> Option<kernel_api::resource::net::PacketPayload> {
-        let name_len = dns_name_wire_len(name)?;
-        let mut writer =
-            GeneratedPacketWriter::new(DNS_HEADER_SIZE + name_len + 4, DEFAULT_PACKET_HEADROOM)?;
+    pub(crate) fn query_payload(&self, host: &str) -> Option<PacketPayload> {
+        let name = DnsNameOwned::parse_ascii_in(self.runtime, host).ok()?;
+        let name_len = dns_name_wire_len(&name)?;
+        let mut writer = GeneratedPacketWriter::new_in(
+            self.runtime,
+            DNS_HEADER_SIZE + name_len + 4,
+            DEFAULT_PACKET_HEADROOM,
+        )?;
         writer.write_u16_be(0)?;
         writer.write_u16_be(MDNS_QUERY_FLAGS)?;
         writer.write_u16_be(1)?;
         writer.write_u16_be(0)?;
         writer.write_u16_be(0)?;
         writer.write_u16_be(0)?;
-        write_dns_name_payload(&mut writer, name)?;
+        write_dns_name_payload(&mut writer, &name)?;
         writer.write_u16_be(DNS_TYPE_A)?;
         writer.write_u16_be(DNS_CLASS_IN)?;
         writer.finish()
     }
 
-    pub fn build_response_payload(
+    fn response_payload(
+        &self,
         name: &DnsNameOwned,
         ip: Ipv4Address,
         ttl: u32,
-    ) -> Option<kernel_api::resource::net::PacketPayload> {
+    ) -> Option<PacketPayload> {
         let name_len = dns_name_wire_len(name)?;
-        let mut writer = GeneratedPacketWriter::new(
+        let mut writer = GeneratedPacketWriter::new_in(
+            self.runtime,
             DNS_HEADER_SIZE + name_len + 2 + 2 + 4 + 2 + 4,
             DEFAULT_PACKET_HEADROOM,
         )?;
@@ -671,11 +672,9 @@ impl MdnsService {
                         let Some(local_name) = self.local_dns_name() else {
                             return MdnsResult::InvalidPacket;
                         };
-                        let Some(payload) = Self::build_response_payload(
-                            &local_name,
-                            self.local_ip,
-                            MDNS_DEFAULT_TTL,
-                        ) else {
+                        let Some(payload) =
+                            self.response_payload(&local_name, self.local_ip, MDNS_DEFAULT_TTL)
+                        else {
                             return MdnsResult::InvalidPacket;
                         };
                         return MdnsResult::SendResponse { payload };
@@ -762,7 +761,7 @@ impl MdnsService {
         let mut name = String::new();
         name.push_str(&self.hostname);
         name.push_str(".local");
-        DnsNameOwned::parse_ascii(&name).ok()
+        DnsNameOwned::parse_ascii_in(self.runtime, &name).ok()
     }
 }
 

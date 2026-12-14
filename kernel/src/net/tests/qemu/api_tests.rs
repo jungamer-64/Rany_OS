@@ -203,8 +203,7 @@ pub async fn api_queries_preserve_runtime_ownership_smoke() -> bool {
 
 /// Address the responder puts in its answer to a query for `host`.
 fn mdns_answered_address(service: &mut mdns::MdnsService, host: &str) -> Option<Ipv4Address> {
-    let name = crate::net::services::dns::DnsNameOwned::parse_ascii(host).ok()?;
-    let query = mdns::MdnsService::build_query_payload(&name)?;
+    let query = service.query_payload(host)?;
     match service.process_packet_payload(query, Ipv4Address::ANY, 255, 0) {
         mdns::MdnsResult::SendResponse { payload } => {
             let view = crate::net::payload::PacketPayloadView::new(&payload);
@@ -213,6 +212,43 @@ fn mdns_answered_address(service: &mut mdns::MdnsService, host: &str) -> Option<
         }
         _ => None,
     }
+}
+
+fn verify_mdns_packet_ownership(runtime: NetRuntimeHandle, service: &mut mdns::MdnsService) {
+    use crate::net::datapath::mempool::{header_pool_alloc_count_in, init_net_mempool_in};
+    use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
+
+    // There are no ports or other packet producers on this isolated runtime.
+    // Both short names and their DNS messages fit its 256-byte header slots.
+    init_net_mempool_in(runtime).expect("mDNS fixture pools");
+    let count = || header_pool_alloc_count_in(runtime).expect("mDNS header pool");
+    let before = count();
+    let query = service
+        .query_payload("query-a.local")
+        .expect("mDNS question");
+    assert_eq!(count(), before + 2);
+    let [packet] = query.segments() else {
+        panic!("expected a single mDNS question segment")
+    };
+    assert_eq!(packet.headroom(), DEFAULT_PACKET_HEADROOM);
+    assert_eq!(
+        packet.data(),
+        b"\0\0\0\0\0\x01\0\0\0\0\0\0\x07query-a\x05local\0\0\x01\0\x01"
+    );
+    let mdns::MdnsResult::SendResponse { payload } =
+        service.process_packet_payload(query, Ipv4Address::ANY, 255, 0)
+    else {
+        panic!("expected a local mDNS answer")
+    };
+    assert_eq!(count(), before + 4);
+    let [packet] = payload.segments() else {
+        panic!("expected a single mDNS answer segment")
+    };
+    assert_eq!(packet.headroom(), DEFAULT_PACKET_HEADROOM);
+    assert_eq!(
+        packet.data(),
+        b"\0\0\x84\0\0\0\0\x01\0\0\0\0\x07query-a\x05local\0\0\x01\x80\x01\0\0\0\x78\0\x04\x0a\0\0\x2a"
+    );
 }
 
 pub async fn mdns_configuration_commands_preserve_service_ownership_smoke() -> bool {
@@ -247,6 +283,7 @@ pub async fn mdns_configuration_commands_preserve_service_ownership_smoke() -> b
         mdns_answered_address(&mut service, "query-a.local"),
         Some(assigned)
     );
+    verify_mdns_packet_ownership(first.runtime, &mut service);
     let mut other = mdns::take_service_for_task_in(second.runtime).expect("second mDNS owner");
     assert_eq!(
         mdns_answered_address(&mut other, "query-b.local"),

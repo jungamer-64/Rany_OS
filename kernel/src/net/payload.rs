@@ -516,6 +516,18 @@ impl OwnedPayloadWindow {
 }
 
 impl GeneratedPacketWriter {
+    /// Generate packet bytes against the owning network runtime's pools.
+    pub(crate) fn new_in(
+        runtime: crate::net::runtime::NetRuntimeHandle,
+        len: usize,
+        headroom: usize,
+    ) -> Option<Self> {
+        Some(Self {
+            packet: alloc_packet_with_headroom_in(runtime, len, headroom)?,
+            offset: 0,
+        })
+    }
+
     pub fn new(len: usize, headroom: usize) -> Option<Self> {
         Some(Self {
             packet: alloc_packet_with_headroom(len, headroom)?,

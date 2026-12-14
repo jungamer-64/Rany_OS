@@ -64,6 +64,12 @@ pub fn net_mempool_in(runtime: NetRuntimeHandle) -> Option<&'static PacketPool> 
     runtime_pools(runtime).map(|pools| &pools.frames)
 }
 
+/// Guest ownership check on an isolated runtime, not a capacity or TX metric.
+#[cfg(feature = "qemu-test-export")]
+pub(crate) fn header_pool_alloc_count_in(runtime: NetRuntimeHandle) -> Option<u64> {
+    Some(runtime_pools(runtime)?.headers.stats().alloc_count)
+}
+
 /// Acquire an empty frame buffer with the default headroom.
 pub fn alloc_packet_in(runtime: NetRuntimeHandle) -> Option<PacketRef> {
     net_mempool_in(runtime)?.alloc(DEFAULT_PACKET_HEADROOM).ok()
