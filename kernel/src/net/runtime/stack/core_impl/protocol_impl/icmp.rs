@@ -522,7 +522,7 @@ impl NetworkStack {
         }
 
         // Determine our source address for the error message
-        let src_v6 = match self.get_ipv6_source_on(if_id) {
+        let src_v6 = match self.icmpv6_error_source_on(if_id, &original_packet) {
             Some(s) => s,
             None => return false,
         };
@@ -579,7 +579,7 @@ impl NetworkStack {
             return false;
         }
 
-        let src_v6 = match self.get_ipv6_source_on(if_id) {
+        let src_v6 = match self.icmpv6_error_source_on(if_id, &original_packet) {
             Some(s) => s,
             None => return false,
         };
@@ -599,9 +599,26 @@ impl NetworkStack {
         true
     }
 
-    /// Helper to get the best IPv6 source address for a destination
-    fn get_ipv6_source_on(&self, if_id: NetIfId) -> Option<Ipv6Address> {
+    fn icmpv6_error_source_on(
+        &self,
+        if_id: NetIfId,
+        original: &PacketPayload,
+    ) -> Option<Ipv6Address> {
         let config = self.interfaces.get(&if_id)?.ipv6.as_ref()?.config();
+        // RFC 4443 §2.2(a): reply from the invoked unicast address, even
+        // when another address would be preferred for a new conversation.
+        if let Some(recipient) = crate::net::payload::PacketPayloadView::new(original)
+            .read_array::<16>(24)
+            .map(Ipv6Address::new)
+            && !recipient.is_multicast()
+            && !recipient.is_unspecified()
+            && config
+                .addresses
+                .assigned()
+                .any(|address| address == recipient)
+        {
+            return Some(recipient);
+        }
         config
             .addresses
             .source()
@@ -1005,6 +1022,63 @@ impl NetworkStack {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn icmpv6_errors_prefer_the_invoked_assigned_address() {
+    use crate::net::l3::ipv6::address_state::{LocalAddressState, LocalIpv6Address};
+    use crate::net::l4::test_support::packet_fixture_with_data;
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let mut stack = NetworkStack::new_in(runtime);
+    let if_id = NetIfId(1);
+    let preferred = Ipv6Address::parse_text("2001:db8:1::1").unwrap();
+    let recipient = Ipv6Address::parse_text("2001:db8:1::4").unwrap();
+    let peer = Ipv6Address::parse_text("2001:db8:2::5").unwrap();
+
+    // Normal UDP 5002 -> 5003. The original destination spans two segments.
+    let mut bytes = [0; 48];
+    let mut ip = Ipv6PacketMut::new(&mut bytes).unwrap();
+    ip.init_header();
+    ip.set_source(&peer);
+    ip.set_destination(&recipient);
+    ip.set_next_header(IpProtocol::Udp);
+    ip.payload_mut()
+        .copy_from_slice(b"\x13\x8a\x13\x8b\x00\x08\x7d\x4b");
+    ip.finalize(8);
+    let original = PacketPayload::try_pair(
+        packet_fixture_with_data(&bytes[..32]),
+        packet_fixture_with_data(&bytes[32..]),
+    )
+    .unwrap();
+
+    for (state, expected) in [
+        (LocalAddressState::Preferred, recipient),
+        (LocalAddressState::Deprecated, recipient),
+        (LocalAddressState::Tentative, preferred),
+    ] {
+        let mut ipv6 = Ipv6Config::default();
+        ipv6.addresses.entries[0] = Some(LocalIpv6Address {
+            address: preferred,
+            state: LocalAddressState::Preferred,
+        });
+        ipv6.addresses.entries[1] = Some(LocalIpv6Address {
+            address: recipient,
+            state,
+        });
+        stack.register_interface_state(
+            if_id,
+            NetworkConfig {
+                ipv6: Some(ipv6),
+                ..NetworkConfig::default()
+            },
+        );
+        assert_eq!(
+            stack.icmpv6_error_source_on(if_id, &original),
+            Some(expected)
+        );
     }
 }
 
