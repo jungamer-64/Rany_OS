@@ -130,6 +130,17 @@ fn parse_cmdline_u64(v: &str) -> Option<u64> {
     }
 }
 
+fn parse_wal_location(cmdline: &str) -> Option<(u8, u64)> {
+    // Only omitted fields select zero. A malformed value must not redirect
+    // acquisition to a different controller or the beginning of a namespace.
+    let controller = util::get_cmdline_option(cmdline, "wal_controller").unwrap_or("0");
+    let start = util::get_cmdline_option(cmdline, "wal_lba_start").unwrap_or("0");
+    Some((
+        u8::try_from(parse_cmdline_u64(controller)?).ok()?,
+        parse_cmdline_u64(start)?,
+    ))
+}
+
 #[derive(Clone, Copy)]
 struct KernelBootContext {
     boot_info_addr: usize,
@@ -441,6 +452,46 @@ mod tests {
         assert!(boot_cmdline_allows_interrupts(Some("run_integration=boot")));
     }
 
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn wal_location_defaults_only_omitted_fields_and_uses_first_values() {
+        assert_eq!(parse_wal_location("wal=nvme_raw"), Some((0, 0)));
+        assert_eq!(parse_wal_location("wal_controller=17"), Some((17, 0)));
+        assert_eq!(parse_wal_location("wal_lba_start=0x800"), Some((0, 2048)));
+        assert_eq!(
+            parse_wal_location("wal_controller=0 wal_lba_start=0"),
+            Some((0, 0))
+        );
+        assert_eq!(
+            parse_wal_location(
+                "wal_controller=0xff wal_controller=4 wal_lba_start=64 wal_lba_start=8"
+            ),
+            Some((u8::MAX, 64))
+        );
+        assert_eq!(
+            parse_wal_location("wal_lba_start=18446744073709551615"),
+            Some((0, u64::MAX))
+        );
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn wal_location_rejects_invalid_explicit_fields() {
+        for cmdline in [
+            "wal_controller",
+            "wal_controller=",
+            "wal_controller=unknown",
+            "wal_controller=256",
+            "wal_controller=0x100 wal_controller=1",
+            "wal_lba_start",
+            "wal_lba_start=",
+            "wal_lba_start=unknown wal_lba_start=16",
+            "wal_lba_start=18446744073709551616",
+        ] {
+            assert_eq!(parse_wal_location(cmdline), None, "{cmdline}");
+        }
+    }
+
     #[cfg(feature = "qemu-test-export")]
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
@@ -652,17 +703,13 @@ async fn init_durability_and_kgdb(context: &KernelBootContext) {
             .and_then(parse_cmdline_u64)
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or(0);
-        let controller = util::get_cmdline_option(cmdline, "wal_controller")
-            .and_then(parse_cmdline_u64)
-            .and_then(|value| u8::try_from(value).ok())
-            .unwrap_or(0);
-        let lba_start = util::get_cmdline_option(cmdline, "wal_lba_start")
-            .and_then(parse_cmdline_u64)
-            .unwrap_or(0);
         let lba_len = util::get_cmdline_option(cmdline, "wal_lba_len")
             .and_then(parse_cmdline_u64)
             .unwrap_or(0);
         if nsid != 0 && lba_len != 0 {
+            let (controller, lba_start) = parse_wal_location(cmdline).expect(
+                "wal=nvme_raw requires valid wal_controller and wal_lba_start when supplied",
+            );
             let device = io::io_scheduler::DeviceId::Nvme {
                 controller,
                 namespace: nsid,
