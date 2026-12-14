@@ -167,7 +167,19 @@ pub fn test_parse_prefix_info_option() {
 }
 
 #[cfg(feature = "qemu-test-export")]
-pub fn test_build_ns() {
+pub(crate) fn verify_message_pool(runtime: crate::net::runtime::NetRuntimeHandle) {
+    use crate::net::datapath::mempool::header_pool_alloc_count_in;
+
+    // Reuse the wire-format fixtures before any port workers share this pool.
+    let before = header_pool_alloc_count_in(runtime).expect("isolated NDP header pool");
+    test_build_ns(runtime);
+    assert_eq!(header_pool_alloc_count_in(runtime), Some(before + 1));
+    test_build_na(runtime);
+    assert_eq!(header_pool_alloc_count_in(runtime), Some(before + 2));
+}
+
+#[cfg(feature = "qemu-test-export")]
+pub fn test_build_ns(runtime: crate::net::runtime::NetRuntimeHandle) {
     let src = Ipv6Address::new([
         0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0x00, 0xff, 0xfe, 0x12, 0x34, 0x56,
     ]);
@@ -175,7 +187,7 @@ pub fn test_build_ns() {
     let dst = target.solicited_node();
     let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
-    let msg = NdpProcessor::build_ns(&src, &dst, &target, &mac).expect("ns");
+    let msg = NdpProcessor::build_ns(runtime, &src, &dst, &target, &mac).expect("ns");
     let msg = payload_bytes(&msg);
     assert_eq!(
         msg.as_slice(),
@@ -201,13 +213,13 @@ pub fn test_build_ns() {
 }
 
 #[cfg(feature = "qemu-test-export")]
-pub fn test_build_na() {
+pub fn test_build_na(runtime: crate::net::runtime::NetRuntimeHandle) {
     let src = Ipv6Address::new([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let dst = Ipv6Address::new([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
     let target = src;
     let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
-    let msg = NdpProcessor::build_na(&src, &dst, &target, &mac, true).expect("na");
+    let msg = NdpProcessor::build_na(runtime, &src, &dst, &target, &mac, true).expect("na");
     let msg = payload_bytes(&msg);
     assert_eq!(
         msg.as_slice(),
@@ -247,7 +259,9 @@ fn test_resolve_multicast() {
     let mut processor = NdpProcessor::new(mac, local_addresses(Ipv6Address::LOOPBACK));
 
     let mcast = Ipv6Address::ALL_NODES_LINK_LOCAL;
-    let NeighborResolution::Resolved(resolved) = processor.resolve_for_send(mcast, 0).unwrap()
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let NeighborResolution::Resolved(resolved) =
+        processor.resolve_for_send(runtime, mcast, 0).unwrap()
     else {
         panic!("multicast resolves without a solicitation");
     };

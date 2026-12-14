@@ -485,7 +485,7 @@ impl NetworkStack {
             .get_mut(&if_id)
             .and_then(|state| state.ndp.as_mut())
             .ok_or(NetworkError::NetworkUnreachable)?;
-        match ndp.resolve_for_send(next_hop, now)? {
+        match ndp.resolve_for_send(self.runtime, next_hop, now)? {
             NeighborResolution::Resolved(mac) => Ok(Some(MacAddress::new(mac))),
             NeighborResolution::Pending => Ok(None),
             NeighborResolution::Probe(probe) => {
@@ -517,7 +517,11 @@ impl NetworkStack {
         let mut probes = Vec::new();
         for (&if_id, state) in &mut self.interfaces {
             if let Some(ndp) = &mut state.ndp {
-                probes.extend(ndp.tick(now).into_iter().map(|probe| (if_id, probe)));
+                probes.extend(
+                    ndp.tick(self.runtime, now)
+                        .into_iter()
+                        .map(|probe| (if_id, probe)),
+                );
             }
         }
         for (if_id, probe) in probes {

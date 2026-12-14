@@ -1032,7 +1032,7 @@ impl NetworkStack {
             let mut nonce = [0; 6];
             crate::net::runtime::entropy::fill_secure_random(&mut nonce)
                 .map_err(|_| NetworkError::ResourceExhausted)?;
-            let packet = NdpProcessor::build_dad_ns(address, &nonce)
+            let packet = NdpProcessor::build_dad_ns(self.runtime, address, &nonce)
                 .ok_or(NetworkError::ResourceExhausted)?;
             let (receipt, reporter) = crate::net::runtime::device::tx::TxReceipt::reserve()?;
             if manager::update_ipv6_dad_in(

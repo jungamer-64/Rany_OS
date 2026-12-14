@@ -3,7 +3,8 @@
 // ============================================================================
 
 use super::*;
-use crate::net::payload::alloc_packet_with_headroom;
+use crate::net::payload::alloc_packet_with_headroom_in;
+use crate::net::runtime::NetRuntimeHandle;
 use kernel_api::resource::net::PacketPayload;
 
 impl NdpProcessor {
@@ -115,17 +116,23 @@ impl NdpProcessor {
     ///
     /// Returns the ICMPv6 payload (caller wraps in IPv6)
     pub fn build_ns(
+        runtime: NetRuntimeHandle,
         src: &Ipv6Address,
         dst: &Ipv6Address,
         target: &Ipv6Address,
         src_mac: &[u8; 6],
     ) -> Option<PacketPayload> {
-        Self::build_ns_with_option(src, dst, target, 1, src_mac)
+        Self::build_ns_with_option(runtime, src, dst, target, 1, src_mac)
     }
 
-    pub(crate) fn build_dad_ns(target: Ipv6Address, nonce: &[u8; 6]) -> Option<PacketPayload> {
+    pub(crate) fn build_dad_ns(
+        runtime: NetRuntimeHandle,
+        target: Ipv6Address,
+        nonce: &[u8; 6],
+    ) -> Option<PacketPayload> {
         // RFC 7527 uses the SEND Nonce option for DAD loopback detection.
         Self::build_ns_with_option(
+            runtime,
             &Ipv6Address::UNSPECIFIED,
             &target.solicited_node(),
             &target,
@@ -135,6 +142,7 @@ impl NdpProcessor {
     }
 
     fn build_ns_with_option(
+        runtime: NetRuntimeHandle,
         src: &Ipv6Address,
         dst: &Ipv6Address,
         target: &Ipv6Address,
@@ -143,7 +151,7 @@ impl NdpProcessor {
     ) -> Option<PacketPayload> {
         // ICMPv6 header, target, and one eight-byte option.
         let total_len = 32;
-        let mut packet = alloc_packet_with_headroom(total_len, 0)?;
+        let mut packet = alloc_packet_with_headroom_in(runtime, total_len, 0)?;
         let msg = &mut packet.data_mut()[..total_len];
 
         msg[0] = u8::from(Icmpv6Type::NeighborSolicitation);
@@ -171,6 +179,7 @@ impl NdpProcessor {
     ///
     /// Returns the ICMPv6 payload
     pub fn build_na(
+        runtime: NetRuntimeHandle,
         src: &Ipv6Address,
         dst: &Ipv6Address,
         target: &Ipv6Address,
@@ -179,7 +188,7 @@ impl NdpProcessor {
     ) -> Option<PacketPayload> {
         // NA: type(1) + code(1) + checksum(2) + flags(4) + target(16) + TLLA option(8) = 32
         let total_len = 32;
-        let mut packet = alloc_packet_with_headroom(total_len, 0)?;
+        let mut packet = alloc_packet_with_headroom_in(runtime, total_len, 0)?;
         let msg = &mut packet.data_mut()[..total_len];
 
         msg[0] = u8::from(Icmpv6Type::NeighborAdvertisement);
@@ -214,6 +223,7 @@ impl NdpProcessor {
 
     pub(crate) fn resolve_for_send(
         &mut self,
+        runtime: NetRuntimeHandle,
         ip: Ipv6Address,
         now: u64,
     ) -> Result<NeighborResolution, crate::net::types::NetworkError> {
@@ -230,7 +240,7 @@ impl NdpProcessor {
         }
 
         let probe = self
-            .prepare_probe(source, Solicitation::Resolve(ip))
+            .prepare_probe(runtime, source, Solicitation::Resolve(ip))
             .ok_or(NetworkError::ResourceExhausted)?;
         let mut entry = NeighborEntry::new_incomplete(ip, now);
         entry.probes_sent = 1;
@@ -240,6 +250,7 @@ impl NdpProcessor {
 
     fn prepare_probe(
         &self,
+        runtime: NetRuntimeHandle,
         source: Ipv6Address,
         solicitation: Solicitation,
     ) -> Option<NeighborProbe> {
@@ -250,7 +261,7 @@ impl NdpProcessor {
             }
             Solicitation::Verify { target, mac } => (target, target, mac),
         };
-        let payload = Self::build_ns(&source, &destination, &target, &self.our_mac)?;
+        let payload = Self::build_ns(runtime, &source, &destination, &target, &self.our_mac)?;
         self.stats.ns_sent.fetch_add(1, Ordering::Relaxed);
         Some(NeighborProbe {
             source,
@@ -260,7 +271,7 @@ impl NdpProcessor {
         })
     }
 
-    pub(crate) fn tick(&mut self, now: u64) -> Vec<NeighborProbe> {
+    pub(crate) fn tick(&mut self, runtime: NetRuntimeHandle, now: u64) -> Vec<NeighborProbe> {
         self.cache.expire_reachable(now);
         self.cache.expire_old(now);
         let Some(source) = self.link_local() else {
@@ -269,7 +280,7 @@ impl NdpProcessor {
         self.cache
             .process_nud_timers(now)
             .into_iter()
-            .filter_map(|solicitation| self.prepare_probe(source, solicitation))
+            .filter_map(|solicitation| self.prepare_probe(runtime, source, solicitation))
             .collect()
     }
 }

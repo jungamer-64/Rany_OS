@@ -828,6 +828,7 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
     };
     stack.transmit_fn = capture_icmpv6::<32, 136>;
     let na = NdpProcessor::build_na(
+        runtime,
         &link_local,
         &ROUTER,
         &link_local,

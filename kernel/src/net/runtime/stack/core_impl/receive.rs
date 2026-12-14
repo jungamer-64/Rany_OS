@@ -629,9 +629,14 @@ impl NetworkStack {
                     .and_then(|cfg| cfg.ipv6)
                     .and_then(|cfg| cfg.addresses.link_local());
                 if let Some(our_addr) = our_addr {
-                    let Some(na_msg) =
-                        NdpProcessor::build_na(&our_addr, &na_dst, &target, &our_mac, solicited)
-                    else {
+                    let Some(na_msg) = NdpProcessor::build_na(
+                        self.runtime,
+                        &our_addr,
+                        &na_dst,
+                        &target,
+                        &our_mac,
+                        solicited,
+                    ) else {
                         self.record_dropped_on(ingress_if_id);
                         return;
                     };
@@ -648,7 +653,11 @@ impl NetworkStack {
                 if let Some(our_addr) = our_addr {
                     let mcast_dst = Ipv6Address::ALL_NODES_LINK_LOCAL;
                     let Some(na_msg) = NdpProcessor::build_na(
-                        &our_addr, &mcast_dst, &target, &our_mac,
+                        self.runtime,
+                        &our_addr,
+                        &mcast_dst,
+                        &target,
+                        &our_mac,
                         false, // solicited = false for multicast defense
                     ) else {
                         self.record_dropped_on(ingress_if_id);

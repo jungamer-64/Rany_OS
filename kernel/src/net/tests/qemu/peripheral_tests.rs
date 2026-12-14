@@ -69,12 +69,12 @@ pub fn ethernet_owned_ipv4_payload_smoke() -> bool {
 }
 
 pub fn ndp_build_ns_smoke() -> bool {
-    crate::net::l3::ndp::tests::test_build_ns();
+    crate::net::l3::ndp::tests::test_build_ns(crate::net::runtime::default_runtime());
     true
 }
 
 pub fn ndp_build_na_smoke() -> bool {
-    crate::net::l3::ndp::tests::test_build_na();
+    crate::net::l3::ndp::tests::test_build_na(crate::net::runtime::default_runtime());
     true
 }
 
@@ -794,6 +794,7 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
     dhcp::qemu_v4_tests::verify_payload_pool(runtime);
     crate::net::services::ntp::tests::verify_request_pool(runtime);
     crate::net::l3::icmp::IcmpProcessor::verify_error_pool(runtime);
+    crate::net::l3::ndp::tests::verify_message_pool(runtime);
     let mut pending_stack = crate::net::runtime::stack::NetworkStack::new_in(runtime);
     verify_unavailable_egress_rejection(runtime, &mut pending_stack)?;
     log::info!(target: "qemu::net", "egress rejection before topology publication verified");
