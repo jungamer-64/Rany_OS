@@ -113,6 +113,15 @@ struct NvmeCell {
     namespace_handle: Option<u64>,
 }
 
+fn registration_target(phase: &Phase) -> KapiResult<(&NvmeController, &NamespaceInfo)> {
+    match phase {
+        Phase::Ready(controller, namespace) => Ok((controller, namespace)),
+        // Only a fresh probe can provision the queues retired by stop.
+        Phase::Closed => Err(KapiError::NotSupported),
+        _ => Err(KapiError::Busy),
+    }
+}
+
 impl NvmeCell {
     fn new() -> Self {
         Self {
@@ -447,9 +456,7 @@ impl AsyncDriver for NvmeCell {
         let runtime = self.runtime.as_ref().ok_or(KapiError::NotFound)?;
         let (registration, namespace_registration) = {
             let state = runtime.state.lock();
-            let Phase::Ready(controller, namespace) = &state.phase else {
-                return Err(KapiError::Busy);
-            };
+            let (controller, namespace) = registration_target(&state.phase)?;
             let queue = controller.queue(1).ok_or(KapiError::NotFound)?;
             let max_blocks = u32::try_from(PAGE_BYTES).map_err(|_| KapiError::InvalidHandle)?
                 / namespace.block_size();
@@ -871,6 +878,18 @@ mod exports {
     }
 }
 pub use exports::standalone_driver_vtable;
+
+#[cfg(test)]
+#[test]
+fn closed_controller_cannot_be_registered_again() {
+    assert_eq!(
+        registration_target(&Phase::Closed).err(),
+        Some(KapiError::NotSupported)
+    );
+    for phase in [Phase::Acquiring, Phase::Transitioning] {
+        assert_eq!(registration_target(&phase).err(), Some(KapiError::Busy));
+    }
+}
 
 #[cfg(test)]
 #[test]
