@@ -528,10 +528,50 @@ fn tx_options_for_metadata(
     })
 }
 
-fn init_slot_ring<T>() -> Vec<Option<T>> {
-    let mut ring = Vec::with_capacity(MLX5_WQ_DEPTH as usize);
-    ring.resize_with(MLX5_WQ_DEPTH as usize, || None);
-    ring
+struct StandalonePacketTables {
+    tx_slots: Vec<Vec<Option<TxLeaseRecord>>>,
+    rx_slots: Vec<Vec<Option<RxLeaseRecord>>>,
+    poll_scratch: Vec<crate::cq::CqeInfo>,
+}
+
+impl StandalonePacketTables {
+    fn prepare(plan: &BootstrapDmaPlan) -> Result<Self, Mlx5Error> {
+        use crate::bootstrap::BootstrapQueueKind as Kind;
+
+        fn rings<T>(count: u16, depth: usize) -> Result<Vec<Vec<Option<T>>>, Mlx5Error> {
+            let mut queues = Vec::new();
+            queues
+                .try_reserve_exact(usize::from(count))
+                .map_err(|_| Mlx5Error::OutOfMemory)?;
+            // LOOP_PROOF: mode=bounded; reason=The validated plan bounds the number of queues.;
+            for _ in 0..count {
+                let mut slots = Vec::new();
+                slots
+                    .try_reserve_exact(depth)
+                    .map_err(|_| Mlx5Error::OutOfMemory)?;
+                slots.resize_with(depth, || None);
+                queues.push(slots);
+            }
+            Ok(queues)
+        }
+
+        // Bootstrap creates every planned queue or fails. TX tracks a fixed
+        // lease window; RX needs one slot per entry in the planned RQ.
+        let rx_depth = 1usize
+            .checked_shl(u32::from(plan.ring_log_size(Kind::Receive)))
+            .ok_or(Mlx5Error::NotSupported)?;
+        let tx_slots = rings(plan.queue_count(Kind::Send), MLX5_WQ_DEPTH as usize)?;
+        let rx_slots = rings(plan.queue_count(Kind::Receive), rx_depth)?;
+        let mut poll_scratch = Vec::new();
+        poll_scratch
+            .try_reserve_exact(MLX5_POLL_BATCH as usize)
+            .map_err(|_| Mlx5Error::OutOfMemory)?;
+        Ok(Self {
+            tx_slots,
+            rx_slots,
+            poll_scratch,
+        })
+    }
 }
 
 fn lease_runtime_rx_buffer(runtime: AbiNetPortRuntime) -> Result<CpuRxLease, AbiError> {
@@ -1441,6 +1481,7 @@ impl AsyncDriver for Mlx5AsyncDriver {
 
             let request = kernel_api::mmio::PciMmioRequest::whole_bar(pci_locator, 0)
                 .map_err(|_| kernel_api::error::KapiError::InvalidHandle)?;
+            let tables = StandalonePacketTables::prepare(&plan).map_err(map_driver_error)?;
             let mapping = kernel_api::service::kernel::instance()
                 .acquire_pci_mmio(request)
                 .map_err(kernel_api::error::KapiError::Mmio)?;
@@ -1503,15 +1544,6 @@ impl AsyncDriver for Mlx5AsyncDriver {
                 return Err(map_driver_error(err));
             }
 
-            let mut tx_slots = Vec::with_capacity(device.num_sqs());
-            tx_slots.resize_with(device.num_sqs(), init_slot_ring::<TxLeaseRecord>);
-            let mut rx_slots = Vec::with_capacity(device.num_rqs());
-            for rq in &device.rqs {
-                let mut slots = Vec::with_capacity(rq.depth());
-                slots.resize_with(rq.depth(), || None);
-                rx_slots.push(slots);
-            }
-
             let last_link_up = device
                 .port(0)
                 .map(|port| port.is_link_up())
@@ -1533,9 +1565,9 @@ impl AsyncDriver for Mlx5AsyncDriver {
                 rx_packets: 0,
                 tx_errors: 0,
                 rx_errors: 0,
-                tx_slots,
-                rx_slots,
-                poll_scratch: Vec::with_capacity(MLX5_POLL_BATCH as usize),
+                tx_slots: tables.tx_slots,
+                rx_slots: tables.rx_slots,
+                poll_scratch: tables.poll_scratch,
             };
             *MLX5_STANDALONE_STATE.lock() = Mlx5Slot::Live(state);
             Ok(())
@@ -1661,6 +1693,37 @@ mod tests {
     use super::*;
     use kernel_api::abi::driver::{AbiNetTxSegment, AbiNetTxSegments};
     use kernel_api::resource::net::PacketByteCount;
+
+    #[test]
+    fn standalone_packet_tables_match_the_validated_dma_plan() {
+        let asymmetric = Mlx5QueueProfile {
+            tx_queue_count: 2,
+            rx_queue_count: 3,
+            log_sq_size: 6,
+            log_rq_size: 7,
+            ..Mlx5QueueProfile::default()
+        };
+        for (profile, tx_count, rx_count, rx_depth) in [
+            (Mlx5QueueProfile::default(), 4, 4, 256),
+            (asymmetric, 2, 3, 128),
+        ] {
+            let plan = BootstrapDmaPlan::new(profile).unwrap();
+            let tables = StandalonePacketTables::prepare(&plan).unwrap();
+            assert_eq!(tables.tx_slots.len(), tx_count);
+            assert_eq!(tables.rx_slots.len(), rx_count);
+            assert!(tables.tx_slots.iter().all(|slots| {
+                slots.len() == MLX5_WQ_DEPTH as usize && slots.iter().all(Option::is_none)
+            }));
+            assert!(
+                tables
+                    .rx_slots
+                    .iter()
+                    .all(|slots| slots.len() == rx_depth && slots.iter().all(Option::is_none))
+            );
+            assert!(tables.poll_scratch.is_empty());
+            assert!(tables.poll_scratch.capacity() >= MLX5_POLL_BATCH as usize);
+        }
+    }
 
     #[test]
     fn registration_receipt_reports_a_stopped_worker_as_retained() {
