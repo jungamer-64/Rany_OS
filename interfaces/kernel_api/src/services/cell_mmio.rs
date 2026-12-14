@@ -55,9 +55,11 @@ pub(super) fn acquire(request: PciMmioRequest) -> Result<hal::MappedMmio, MmioAc
     if grant.identity == 0 {
         return Err(MmioAcquireError::MappingFailed);
     }
-    let owner = Arc::new(CellMappingOwner {
+    // If allocation fails, the unshared owner drops and returns the grant once.
+    let owner = Arc::try_new(CellMappingOwner {
         identity: grant.identity,
-    });
+    })
+    .map_err(|_| MmioAcquireError::OutOfMemory)?;
     // SAFETY: success transfers a resource-pinned, cache-correct installed
     // aperture. Owner drop releases it after the final HAL-derived register.
     unsafe { hal::MappedMmio::from_raw_parts(owner, grant.base, grant.length) }
