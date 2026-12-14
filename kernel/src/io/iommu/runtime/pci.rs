@@ -80,6 +80,7 @@ pub fn setup_iommu_for_pci_device(
         crate::io::iommu::runtime::backend::IommuBackend::Intel(_) => {
             let registry =
                 get_iommu_registry().expect("Intel registry must exist if backend is Intel");
+            // Require the same coverage as attach_device before reserving a group or domain.
             registry
                 .find_controller_index_for_device(
                     device_id.segment,
@@ -87,7 +88,7 @@ pub fn setup_iommu_for_pci_device(
                     device_id.device,
                     device_id.function,
                 )
-                .unwrap_or(0)
+                .ok_or(crate::io::iommu::types::IommuError::DeviceNotFound)?
         }
         crate::io::iommu::runtime::backend::IommuBackend::Amd(_) => 0, // AMD driver manages multiple units internally
     };
