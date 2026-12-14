@@ -844,6 +844,37 @@ impl ResetNvmeQueue {
         self.identity
     }
 
+    pub(crate) fn first_pending_command(&self) -> Option<usize> {
+        self.pending.iter().position(Option::is_some)
+    }
+
+    pub(crate) fn retained_idle_unmap(&self) -> Option<(DmaQueueIdentity, ResetDmaPhase)> {
+        // Idle close advances SQ before CQ. A quiesce failure restores Shared,
+        // which is not evidence that the failed allocation reached unmap.
+        let phase = match (&self.submission, &self.completion) {
+            (ResetLease::UnmapFailed(_), ResetLease::Shared(_)) => ResetDmaPhase::Submission,
+            (ResetLease::Closed, ResetLease::UnmapFailed(_)) => ResetDmaPhase::Completion,
+            _ => return None,
+        };
+        Some((self.identity, phase))
+    }
+
+    pub(crate) fn retry_idle_unmap(
+        &mut self,
+        target: (DmaQueueIdentity, ResetDmaPhase),
+    ) -> Result<bool, DmaLeaseError> {
+        if self.first_pending_command().is_some() || self.retained_idle_unmap() != Some(target) {
+            return Ok(false);
+        }
+        let owner = match target.1 {
+            ResetDmaPhase::Submission => &mut self.submission,
+            ResetDmaPhase::Completion => &mut self.completion,
+            ResetDmaPhase::Transfer { .. } => return Ok(false),
+        };
+        close_shared(owner, target.1).map_err(|error| error.cause)?;
+        Ok(true)
+    }
+
     /// # Safety
     /// The controller's CC.EN is clear and CSTS.RDY has been observed clear.
     /// No hardware consumer can reach either unique queue allocation.
@@ -852,7 +883,7 @@ impl ResetNvmeQueue {
         reason = "controller reset observation supplies quiescence for each owned queue allocation"
     )]
     pub(crate) unsafe fn close_idle_metadata(&mut self) -> Result<(), QueueResetError> {
-        if let Some(command_id) = self.pending.iter().position(Option::is_some) {
+        if let Some(command_id) = self.first_pending_command() {
             return Err(QueueResetError {
                 cause: DmaLeaseError::InvalidState,
                 phase: ResetDmaPhase::Transfer {
@@ -1456,6 +1487,24 @@ mod tests {
     fn queue() -> DmaQueueIdentity {
         DmaQueueIdentity::new(PackedPciLocation::new(0, 0, 1, 0), 4, 7)
             .expect("non-null device and generation")
+    }
+
+    #[test]
+    fn closed_metadata_stays_closed_without_an_idle_unmap() {
+        let mut reset = ResetNvmeQueue {
+            identity: queue(),
+            submission: ResetLease::Closed,
+            completion: ResetLease::Closed,
+            pending: Vec::new(),
+        };
+        assert_eq!(reset.first_pending_command(), None);
+        assert_eq!(
+            reset.retry_idle_unmap((queue(), ResetDmaPhase::Submission)),
+            Ok(false)
+        );
+        assert!(reset.close_metadata().is_ok());
+        assert!(reset.is_closed());
+        assert_eq!(reset.retained_idle_unmap(), None);
     }
 
     fn completion(submission_head: u16, submission_queue: u16, command_id: u16) -> NvmeCompletion {

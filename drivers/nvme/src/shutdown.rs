@@ -373,6 +373,71 @@ pub struct IdleControllerCloseError {
     pub controller: ControllerReset,
 }
 
+impl IdleControllerCloseError {
+    /// Resume only the retained region. False leaves the failed owner untouched.
+    pub(crate) fn retry_unmap(
+        &mut self,
+        device: PackedPciLocation,
+        generation: u64,
+    ) -> Result<bool, DmaLeaseError> {
+        let reset = &mut self.controller;
+        if reset.device != device
+            || reset.admin_queue.first_pending_command().is_some()
+            || reset
+                .io_queues
+                .iter()
+                .any(|queue| queue.first_pending_command().is_some())
+        {
+            return Ok(false);
+        }
+
+        let queue = match self.location.queue.index().checked_sub(1) {
+            None => Some(&mut reset.admin_queue),
+            Some(index) => reset.io_queues.get_mut(usize::from(index)),
+        };
+        let Some(queue) = queue else {
+            return Ok(false);
+        };
+        let Some(target) = queue.retained_idle_unmap() else {
+            return Ok(false);
+        };
+        if !self.location.matches_idle_unmap(
+            self.cause,
+            device,
+            generation,
+            reset.generation,
+            target,
+        ) {
+            return Ok(false);
+        }
+        queue.retry_idle_unmap(target)
+    }
+}
+
+impl ControllerDmaLocation {
+    fn matches_idle_unmap(
+        self,
+        cause: DmaLeaseError,
+        device: PackedPciLocation,
+        generation: u64,
+        reset_generation: u64,
+        (queue, phase): (DmaQueueIdentity, ResetDmaPhase),
+    ) -> bool {
+        // The standalone runtime reserves consecutive generations for the
+        // live queues and their one-way reset. The queues keep the former.
+        cause == DmaLeaseError::IommuFailure
+            && self.queue.device() == device
+            && self.queue.generation() == generation
+            && generation.checked_add(1) == Some(reset_generation)
+            && matches!(
+                self.phase,
+                ControllerDmaPhase::Submission | ControllerDmaPhase::Completion
+            )
+            && queue == self.queue
+            && map_phase(phase) == self.phase
+    }
+}
+
 impl core::fmt::Debug for IdleControllerCloseError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -568,4 +633,45 @@ const fn map_phase(phase: ResetDmaPhase) -> ControllerDmaPhase {
         ResetDmaPhase::Completion => ControllerDmaPhase::Completion,
         ResetDmaPhase::Transfer { command_id } => ControllerDmaPhase::Transfer { command_id },
     }
+}
+
+#[cfg(test)]
+#[test]
+fn idle_unmap_requires_the_exact_retained_queue_region_and_generation() {
+    let device = PackedPciLocation::new(0, 0, 1, 0);
+    let admin = DmaQueueIdentity::new(device, 0, 7).unwrap();
+    let io = admin.with_index(1);
+    let failure = DmaLeaseError::IommuFailure;
+    let submission = ControllerDmaLocation {
+        queue: admin,
+        phase: ControllerDmaPhase::Submission,
+    };
+    let completion = ControllerDmaLocation {
+        queue: io,
+        phase: ControllerDmaPhase::Completion,
+    };
+    let sq = (admin, ResetDmaPhase::Submission);
+    let cq = (io, ResetDmaPhase::Completion);
+    assert!(submission.matches_idle_unmap(failure, device, 7, 8, sq));
+    assert!(completion.matches_idle_unmap(failure, device, 7, 8, cq));
+    assert!(!completion.matches_idle_unmap(DmaLeaseError::InvalidState, device, 7, 8, cq));
+    assert!(!completion.matches_idle_unmap(failure, device, 7, 10, cq));
+    assert!(!completion.matches_idle_unmap(failure, device, 9, 10, cq));
+    assert!(!completion.matches_idle_unmap(failure, PackedPciLocation::new(0, 0, 2, 0), 7, 8, cq));
+    for other in [
+        (admin, ResetDmaPhase::Completion),
+        (io, ResetDmaPhase::Submission),
+        (
+            DmaQueueIdentity::new(device, 1, 5).unwrap(),
+            ResetDmaPhase::Completion,
+        ),
+    ] {
+        assert!(!completion.matches_idle_unmap(failure, device, 7, 8, other));
+    }
+    let transfer = ResetDmaPhase::Transfer { command_id: 3 };
+    let location = ControllerDmaLocation {
+        queue: io,
+        phase: map_phase(transfer),
+    };
+    assert!(!location.matches_idle_unmap(failure, device, 7, 8, (io, transfer)));
 }

@@ -561,6 +561,21 @@ impl Runtime {
                 kernel_api::service::time::TimerError::ClockExhausted,
             ))?;
         let phase = core::mem::replace(&mut state.phase, Phase::Transitioning);
+        // Only a later stop may resume a retained idle unmap. Keep the same
+        // acknowledged reset owner; never issue a second controller reset.
+        let phase = match phase {
+            Phase::Failed(Failure::IdleClose(mut error)) => {
+                match error.retry_unmap(self.device, self.generation) {
+                    Ok(true) => Phase::Reset(error.controller),
+                    Ok(false) => Phase::Failed(Failure::IdleClose(error)),
+                    Err(cause) => {
+                        error.cause = cause;
+                        return Err(state.fail(Failure::IdleClose(error)));
+                    }
+                }
+            }
+            other => other,
+        };
         state.phase = match phase {
             Phase::Ready(controller, namespace) => {
                 if controller.admin_queue.outstanding() != 0
@@ -856,3 +871,26 @@ mod exports {
     }
 }
 pub use exports::standalone_driver_vtable;
+
+#[cfg(test)]
+#[test]
+fn stop_retains_unrelated_failures_and_acknowledges_only_closed() {
+    let mut runtime = Runtime {
+        device: PackedPciLocation::new(0, 0, 1, 0),
+        generation: 7,
+        state: Mutex::new(OwnedState {
+            phase: Phase::Failed(Failure::Service(KapiError::NotFound)),
+            depth: QUEUE_DEPTH,
+            controller_timeout_ms: 500,
+            retained_close: None,
+        }),
+    };
+    assert_eq!(runtime.advance_stop(100), Err(KapiError::Busy));
+    assert!(matches!(
+        runtime.state.get_mut().phase,
+        Phase::Failed(Failure::Service(KapiError::NotFound))
+    ));
+    runtime.state.get_mut().phase = Phase::Closed;
+    assert_eq!(runtime.advance_stop(101), Ok(()));
+    assert!(matches!(runtime.state.get_mut().phase, Phase::Closed));
+}
