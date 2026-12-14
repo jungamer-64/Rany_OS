@@ -211,11 +211,22 @@ fn init_controllers_from_drhd(
     Ok(controllers)
 }
 
-/// Initialize IOVA allocator for a single controller (cap at 36 bits).
+/// Return the base and size of the controller's IOVA window. The selected
+/// page-table width can be narrower than MGAW. Exclude page zero and retain
+/// the 36-bit bitmap cap even when the selected tables cover more.
+fn iova_window(max_guest_bits: u8, selected_bits: u8) -> (u64, u64) {
+    let bits = max_guest_bits.min(selected_bits).clamp(12, 36);
+    let base = crate::mm::types::PAGE_SIZE_4K as u64;
+    (base, (1u64 << bits) - base)
+}
+
+/// Initialize the IOVA allocator for a single controller.
 unsafe fn init_controller_iova(controller: &IommuController) -> Result<(), IommuError> {
-    let iova_bits = controller.max_guest_address_width().clamp(12, 36);
-    let iova_base = crate::mm::types::PAGE_SIZE_4K as u64;
-    controller.init_iova(iova_base, (1u64 << iova_bits) - iova_base)
+    let (base, size) = iova_window(
+        controller.max_guest_address_width(),
+        controller.selected_addr_bits(),
+    );
+    controller.init_iova(base, size)
 }
 
 unsafe fn init_controller_qi(controller: &IommuController) -> Result<(), IommuError> {
@@ -362,4 +373,21 @@ fn finalize_iommu_setup(backend: Arc<IommuBackend>) -> Result<(), IommuError> {
         early_stage_marker("runtime services deferred");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::iova_window;
+
+    #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+    #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+    fn iova_window_respects_selected_width_and_bitmap_cap() {
+        let narrow = (4096, (1u64 << 30) - 4096);
+        let capped = (4096, (1u64 << 36) - 4096);
+        assert_eq!(iova_window(30, 30), narrow);
+        assert_eq!(iova_window(36, 30), narrow);
+        assert_eq!(iova_window(39, 39), capped);
+        assert_eq!(iova_window(48, 48), capped);
+        assert_eq!(iova_window(57, 57), capped);
+    }
 }
