@@ -263,7 +263,11 @@ pub enum IcmpResult {
         data_len: usize,
     },
     /// Received echo reply
-    EchoReplyReceived { sequence: u16 },
+    EchoReplyReceived {
+        code: u8,
+        identifier: u16,
+        sequence: u16,
+    },
     /// Error message
     Error { icmp_type: IcmpType, code: u8 },
     /// ICMP Redirect message (RFC 792)

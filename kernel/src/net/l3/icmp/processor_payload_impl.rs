@@ -127,6 +127,8 @@ impl IcmpProcessor {
         };
 
         IcmpResult::EchoReplyReceived {
+            code: echo[1],
+            identifier: u16::from_be_bytes([echo[4], echo[5]]),
             sequence: u16::from_be_bytes([echo[6], echo[7]]),
         }
     }

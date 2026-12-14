@@ -18,6 +18,11 @@ fn tcp_ipv6_destination(destination: Ipv6Address) -> bool {
     !destination.is_unspecified() && !destination.is_multicast()
 }
 
+fn is_ipv4_ping_reply(code: u8, identifier: u16) -> bool {
+    // RFC 792, Echo or Echo Reply: code zero and the sender's identifier.
+    code == 0 && identifier == crate::net::runtime::icmp::PING_IDENTIFIER
+}
+
 impl NetworkStack {
     pub fn process_icmp_payload(
         &mut self,
@@ -69,7 +74,14 @@ impl NetworkStack {
                     current_time,
                 );
             }
-            IcmpResult::EchoReplyReceived { sequence } => {
+            IcmpResult::EchoReplyReceived {
+                code,
+                identifier,
+                sequence,
+            } => {
+                if !is_ipv4_ping_reply(code, identifier) {
+                    return;
+                }
                 // The waiter is runtime-wide. A queued second delivery could
                 // complete a different ping after this key has been reused.
                 crate::net::api::icmp::notify_icmp_echo_reply_in(
@@ -1024,6 +1036,13 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_ping_matches_the_echo_code_and_its_own_identifier() {
+        assert!(is_ipv4_ping_reply(0, 0x1234));
+        assert!(!is_ipv4_ping_reply(0, 0));
+        assert!(!is_ipv4_ping_reply(1, 0x1234));
+    }
+
+    #[test]
     fn ipv4_echo_reply_completes_without_a_command_worker() {
         use kernel_api::resource::net::PacketPayload;
 
@@ -1037,6 +1056,14 @@ mod tests {
         stack.register_interface_state(if_id, config);
         assert_echo_reply_is_immediate(&mut stack, if_id, peer, local, |bytes| {
             PacketPayload::try_single(packet_fixture_with_data(bytes)).unwrap()
+        });
+        // A normal reply may have its identifier split between RX segments.
+        assert_echo_reply_is_immediate(&mut stack, if_id, peer, local, |bytes| {
+            PacketPayload::try_pair(
+                packet_fixture_with_data(&bytes[..5]),
+                packet_fixture_with_data(&bytes[5..]),
+            )
+            .unwrap()
         });
     }
 

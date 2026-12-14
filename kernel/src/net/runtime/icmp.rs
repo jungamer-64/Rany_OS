@@ -21,6 +21,10 @@ pub struct IcmpEchoResult {
 
 type EchoKey = (u32, u16);
 
+/// The IPv4 ping service's wire identifier, shared by TX and RX. It does
+/// not distinguish successive requests that reuse the same sequence.
+pub(crate) const PING_IDENTIFIER: u16 = 0x1234;
+
 /// Local command identity, not the ICMP identifier on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EchoOwner(u64);

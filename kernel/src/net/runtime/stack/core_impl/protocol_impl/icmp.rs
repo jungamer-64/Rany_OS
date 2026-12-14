@@ -9,7 +9,7 @@ use crate::net::l3::icmp::{IcmpBuilder, IcmpType};
 use crate::net::l3::ipv4::Ipv4Header;
 use crate::net::l4::tcp::EndpointAddr as TcpEndpointAddr;
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::icmp::{EchoOwner, icmp_runtime_in};
+use crate::net::runtime::icmp::{EchoOwner, PING_IDENTIFIER, icmp_runtime_in};
 use crate::net::runtime::transport::tcp_table_in;
 
 fn checksum_payload_span(span: crate::net::payload::PayloadSpanRef<'_>, initial: u32) -> u16 {
@@ -844,8 +844,6 @@ impl NetworkStack {
         sequence: u16,
         owner: Option<EchoOwner>,
     ) -> Result<(), ()> {
-        let identifier = 0x1234u16; // Fixed identifier for now
-
         let (config, local_ip) = self.resolve_ipv4_egress_on(if_id, None).map_err(|_| ())?;
         if !crate::net::security::firewall::check_egress_in(
             self.runtime,
@@ -897,7 +895,7 @@ impl NetworkStack {
                         .set_ttl(64);
 
                     if let Some(mut icmp) = IcmpEchoBuilder::new(ip_packet.payload_mut()) {
-                        icmp.build_request(identifier, sequence);
+                        icmp.build_request(PING_IDENTIFIER, sequence);
                         let icmp_len = icmp.finalize();
                         ip_packet.finalize(icmp_len);
 
