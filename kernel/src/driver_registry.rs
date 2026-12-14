@@ -65,7 +65,6 @@ fn cleanup_runtime_resources_for_driver_handle(_handle: DriverHandle) -> Result<
     Ok(())
 }
 
-#[derive(Clone)]
 struct IrqBinding {
     owner: crate::domain::DomainId,
     stop: Arc<AtomicBool>,
@@ -98,27 +97,36 @@ fn resolve_single_driver_handle_for_domain(
     Err(KapiError::NotSupported)
 }
 
+fn take_owned_irq_binding(
+    bindings: &mut BTreeMap<u8, IrqBinding>,
+    owner: crate::domain::DomainId,
+    vector: u8,
+) -> KapiResult<IrqBinding> {
+    use alloc::collections::btree_map::Entry;
+
+    let Entry::Occupied(entry) = bindings.entry(vector) else {
+        return Err(KapiError::NotFound);
+    };
+    if entry.get().owner != owner {
+        return Err(KapiError::PermissionDenied);
+    }
+    Ok(entry.remove())
+}
+
 #[cfg(any(not(test), feature = "full_mm_tests", feature = "qemu-test-export"))]
-fn force_unbind_irq(vector: u8) -> Option<IrqBinding> {
-    let binding = IRQ_BINDINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&vector)?;
+fn unbind_irq_for_owner(owner: crate::domain::DomainId, vector: u8) -> KapiResult<()> {
+    let binding = {
+        let mut bindings = IRQ_BINDINGS.lock().unwrap_or_else(|e| e.into_inner());
+        take_owned_irq_binding(&mut bindings, owner, vector)?
+    };
+    let _ = binding.cookie;
     binding
         .stop
         .store(true, core::sync::atomic::Ordering::Release);
     crate::task::interrupt_waker::wake_from_interrupt(
         crate::task::interrupt_waker::InterruptSource::Irq(vector),
     );
-    Some(binding)
-}
-
-#[cfg(not(any(not(test), feature = "full_mm_tests", feature = "qemu-test-export")))]
-fn force_unbind_irq(vector: u8) -> Option<IrqBinding> {
-    IRQ_BINDINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&vector)
+    Ok(())
 }
 
 #[cfg(any(not(test), feature = "full_mm_tests", feature = "qemu-test-export"))]
@@ -190,24 +198,7 @@ pub(crate) fn bind_irq_for_current_domain(_irq: u32, _cookie: u64) -> KapiResult
 pub(crate) fn unbind_irq_for_current_domain(irq: u32) -> KapiResult<()> {
     let vector = u8::try_from(irq).map_err(|_| KapiError::InvalidHandle)?;
     let owner = crate::task::current_subject().domain;
-    let binding = IRQ_BINDINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&vector)
-        .cloned();
-    match binding {
-        Some(binding) if binding.owner == owner => {
-            let _ = binding.cookie;
-        }
-        Some(_) => return Err(KapiError::PermissionDenied),
-        None => return Err(KapiError::NotFound),
-    }
-
-    if force_unbind_irq(vector).is_some() {
-        Ok(())
-    } else {
-        Err(KapiError::NotFound)
-    }
+    unbind_irq_for_owner(owner, vector)
 }
 
 #[cfg(not(any(not(test), feature = "full_mm_tests", feature = "qemu-test-export")))]
@@ -218,15 +209,7 @@ pub(crate) fn unbind_irq_for_current_domain(_irq: u32) -> KapiResult<()> {
 #[cfg(any(not(test), feature = "full_mm_tests", feature = "qemu-test-export"))]
 pub(crate) fn unbind_irqs_for_owner(owner: crate::domain::DomainId, vectors: &[u8]) {
     for &vector in vectors {
-        let should_unbind = IRQ_BINDINGS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&vector)
-            .map(|binding| binding.owner == owner)
-            .unwrap_or(false);
-        if should_unbind {
-            let _ = force_unbind_irq(vector);
-        }
+        let _ = unbind_irq_for_owner(owner, vector);
     }
 }
 
@@ -2147,6 +2130,39 @@ pub(crate) fn prepare_driver_exports(
             import_state: exports_ref.import_state,
         },
     })
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn irq_binding_take_selects_only_the_live_owner() {
+    use crate::domain::DomainId;
+
+    let owner = DomainId::new(17);
+    let other = DomainId::new(23);
+    let mut bindings = BTreeMap::new();
+    for (vector, domain) in [(4, owner), (7, other)] {
+        bindings.insert(
+            vector,
+            IrqBinding {
+                owner: domain,
+                stop: Arc::new(AtomicBool::new(false)),
+                cookie: u64::from(vector),
+            },
+        );
+    }
+    assert!(matches!(
+        take_owned_irq_binding(&mut bindings, owner, 7),
+        Err(KapiError::PermissionDenied)
+    ));
+    let taken = take_owned_irq_binding(&mut bindings, owner, 4).unwrap();
+    assert_eq!(taken.cookie, 4);
+    assert!(!taken.stop.load(core::sync::atomic::Ordering::Relaxed));
+    assert!(matches!(
+        take_owned_irq_binding(&mut bindings, owner, 4),
+        Err(KapiError::NotFound)
+    ));
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[&7].owner, other);
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
