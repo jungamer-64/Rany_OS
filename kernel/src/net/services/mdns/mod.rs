@@ -81,6 +81,9 @@ const MDNS_MAX_CACHE_ENTRIES: usize = 64;
 // with a later request, even for the same name and link.
 const MDNS_MAX_PENDING_QUERIES: usize = MDNS_MAX_CACHE_ENTRIES;
 
+// Do not wait on a reply send for longer than one idle receive turn.
+const MDNS_RESPONDER_TURN_MS: u64 = 100;
+
 // ============================================================================
 // Types and Enums
 // ============================================================================
@@ -315,7 +318,7 @@ impl MdnsService {
                 }
                 ResponderBinding::Explicit(_) => None,
             };
-            match crate::task::with_timeout(socket.recv(), 100).await {
+            match crate::task::with_timeout(socket.recv(), MDNS_RESPONDER_TURN_MS).await {
                 crate::task::TimeoutResult::Completed(Ok((if_id, src, ttl, packet))) => {
                     if self.binding() != Some(binding) {
                         return Ok(());
@@ -326,7 +329,7 @@ impl MdnsService {
                     let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
                         continue;
                     };
-                    let now = crate::task::current_tick() / 1000;
+                    let received_ms = crate::task::current_tick();
 
                     // SECURITY: RFC 6762 Section 11 に従い、IP TTL / Hop Limit が
                     // 255 以外の Multicast DNS query を破棄する。
@@ -344,16 +347,13 @@ impl MdnsService {
                     }
 
                     // 受信パケットを処理
-                    let result = self.process_packet_on(packet, origin, now);
-
-                    match result {
-                        MdnsResult::SendResponse { payload } => {
-                            let dst = UdpAddr::new(MDNS_MULTICAST_GROUP, MDNS_PORT);
-                            let _ = socket
-                                .send(crate::net::l4::udp::UdpPayload::Data(payload), dst)
-                                .await;
-                        }
-                        _ => {}
+                    if let MdnsResult::SendResponse { payload } =
+                        self.process_packet_on(packet, origin, received_ms / 1000)
+                    {
+                        // The answer contains the address of this particular binding.
+                        let deadline = received_ms.saturating_add(MDNS_RESPONDER_TURN_MS);
+                        self.send_multicast(socket, binding, payload, deadline)
+                            .await;
                     }
                 }
                 crate::task::TimeoutResult::Completed(Err(
@@ -400,36 +400,53 @@ impl MdnsService {
         binding: ResponderBinding,
         query: PendingQuery,
     ) {
-        use core::future::{Future, poll_fn};
-        use core::task::Poll;
-
+        if !query.active_on(binding, crate::task::current_tick()) {
+            return;
+        }
         let Some(payload) = DnsNameOwned::parse_ascii(query.name.as_str())
             .ok()
             .and_then(|name| Self::build_query_payload(&name))
         else {
             return;
         };
-        let dst = UdpAddr::new(MDNS_MULTICAST_GROUP, MDNS_PORT);
-        let remaining = query
-            .deadline_ms
-            .saturating_sub(crate::task::current_tick());
+        self.send_multicast(socket, binding, payload, query.deadline_ms)
+            .await;
+    }
+
+    async fn send_multicast(
+        &mut self,
+        socket: &crate::net::l4::udp::UdpEndpoint,
+        binding: ResponderBinding,
+        payload: PacketPayload,
+        deadline_ms: u64,
+    ) {
+        let remaining = deadline_ms.saturating_sub(crate::task::current_tick());
         if remaining == 0 {
             return;
         }
-        let mut send =
-            core::pin::pin!(socket.send(crate::net::l4::udp::UdpPayload::Data(payload), dst));
+        let dst = UdpAddr::new(MDNS_MULTICAST_GROUP, MDNS_PORT);
+        let send = socket.send(crate::net::l4::udp::UdpPayload::Data(payload), dst);
+        let guarded = self.send_while_bound(binding, deadline_ms, send);
+        let _ = crate::task::with_timeout(guarded, remaining).await;
+    }
+
+    async fn send_while_bound(
+        &mut self,
+        binding: ResponderBinding,
+        deadline_ms: u64,
+        send: impl core::future::Future,
+    ) {
+        let mut send = core::pin::pin!(send);
         // with_timeout polls its inner future first. Recheck before every
         // admission attempt, including when UDP wakes after queue backpressure.
         // Dropping an already admitted send abandons only its reply.
-        let guarded = poll_fn(|cx| {
-            if self.binding() != Some(binding)
-                || !query.active_on(binding, crate::task::current_tick())
-            {
-                return Poll::Ready(());
+        core::future::poll_fn(|cx| {
+            if self.binding() != Some(binding) || crate::task::current_tick() >= deadline_ms {
+                return core::task::Poll::Ready(());
             }
             send.as_mut().poll(cx).map(|_| ())
-        });
-        let _ = crate::task::with_timeout(guarded, remaining).await;
+        })
+        .await;
     }
 
     /// ローカルIPを設定
@@ -1413,6 +1430,66 @@ fn one_shot_queries_expire_and_stay_on_the_requesting_link() {
             .next_query_on(manual, later + 2 + deadline)
             .is_none()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn pending_multicast_send_rechecks_the_address_and_link_but_not_dns() {
+    use crate::net::runtime::{manager as m, stack::NetworkConfig};
+    use core::cell::Cell;
+    use core::future::{Future, poll_fn};
+    use core::task::{Context, Poll, Waker};
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    m::init_network_manager_in(runtime);
+    let id = m::register_interface_in(runtime, "first", m::PrimaryPreference::Auto).unwrap();
+    let mut config = NetworkConfig::default();
+    config.ipv4.address = Ipv4Address::new([192, 0, 2, 8]);
+    m::set_interface_config_in(runtime, id, config).unwrap();
+    m::set_interface_link_state_in(runtime, id, m::LinkState::Up).unwrap();
+    init_primary_in(runtime, "fixture".into());
+    let mut service = take_service_for_task_in(runtime).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Model a UDP sender waiting for command admission. An obsolete answer
+    // must never reach the inner sender's second poll.
+    let mut attempts = |change: &mut dyn FnMut()| {
+        let binding = service.binding().unwrap();
+        let polls = Cell::new(0);
+        let send = poll_fn(|_| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 1 {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        });
+        let mut guarded = core::pin::pin!(service.send_while_bound(binding, u64::MAX, send));
+        assert!(guarded.as_mut().poll(&mut cx).is_pending());
+        change();
+        assert!(guarded.as_mut().poll(&mut cx).is_ready());
+        polls.get()
+    };
+    let dns_only = attempts(&mut || {
+        config.ipv4.dns = Some(Ipv4Address::new([192, 0, 2, 53]));
+        m::set_interface_config_in(runtime, id, config).unwrap();
+    });
+    assert_eq!(dns_only, 2);
+    let renumbered = attempts(&mut || {
+        config.ipv4.address = Ipv4Address::new([192, 0, 2, 9]);
+        m::set_interface_config_in(runtime, id, config).unwrap();
+    });
+    assert_eq!(renumbered, 1);
+    let reconnected = attempts(&mut || {
+        m::set_interface_link_state_in(runtime, id, m::LinkState::Down).unwrap();
+        m::set_interface_link_state_in(runtime, id, m::LinkState::Up).unwrap();
+    });
+    assert_eq!(reconnected, 1);
+
+    // An expired deadline wins even if the timeout wrapper polls us first.
+    let binding = service.binding().unwrap();
+    let expired = service.send_while_bound(binding, 0, core::future::pending::<()>());
+    assert!(core::pin::pin!(expired).as_mut().poll(&mut cx).is_ready());
 }
 
 #[cfg(test)]
