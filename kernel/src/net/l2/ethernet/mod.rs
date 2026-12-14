@@ -205,6 +205,18 @@ impl<'a> EthernetFrame<'a> {
     pub fn payload(&self) -> &'a [u8] {
         &self.data[EthernetHeader::SIZE..]
     }
+
+    /// The same L3 view for queue selection and receive dispatch. Consume
+    /// exactly one supported 802.1Q header, without moving packet bytes.
+    pub(crate) fn network_payload(&self) -> Option<(EtherType, &'a [u8])> {
+        match (self.ether_type(), self.payload()) {
+            (EtherType::Vlan, [_, _, hi, lo, payload @ ..]) => {
+                Some((EtherType::from(u16::from_be_bytes([*hi, *lo])), payload))
+            }
+            (EtherType::Vlan, _) => None,
+            other => Some(other),
+        }
+    }
 }
 
 /// Mutable Ethernet frame for building frames
@@ -349,7 +361,7 @@ impl EthernetProcessor {
 
     /// Process an incoming Ethernet frame by consuming the packet owner.
     pub fn process_packet(&mut self, packet: PacketRef) -> EthernetIngress {
-        let (frame_len, src_mac, ether_type, payload_len) = {
+        let (src_mac, ether_type, offset, payload_len) = {
             let data = packet.data();
             let frame = match EthernetFrame::parse(data) {
                 Some(f) => f,
@@ -366,82 +378,32 @@ impl EthernetProcessor {
                 return EthernetIngress::Dropped;
             }
 
+            self.stats.rx_packets += 1;
+            self.stats.rx_bytes += data.len() as u64;
+            let Some((ether_type, payload)) = frame.network_payload() else {
+                self.stats.rx_errors += 1;
+                return EthernetIngress::Error;
+            };
             (
-                data.len(),
                 frame.source(),
-                frame.ether_type(),
-                frame.payload().len(),
+                ether_type,
+                data.len() - payload.len(),
+                payload.len(),
             )
         };
 
-        // Update stats
-        self.stats.rx_packets += 1;
-        self.stats.rx_bytes += frame_len as u64;
-
-        // Dispatch by EtherType
         match ether_type {
-            EtherType::Ipv4 => self.finish_payload_packet(
-                packet,
-                EthernetHeader::SIZE,
-                payload_len,
-                EthernetIngress::Ipv4,
-            ),
-            EtherType::Ipv6 => {
-                self.finish_payload_packet(packet, EthernetHeader::SIZE, payload_len, |packet| {
-                    EthernetIngress::Ipv6 { packet, src_mac }
-                })
+            EtherType::Ipv4 => {
+                self.finish_payload_packet(packet, offset, payload_len, EthernetIngress::Ipv4)
             }
-            EtherType::Arp => {
-                self.finish_payload_packet(packet, EthernetHeader::SIZE, payload_len, |packet| {
-                    EthernetIngress::Arp { packet, src_mac }
-                })
-            }
-            EtherType::Vlan => self.process_vlan_packet(packet, src_mac),
+            EtherType::Ipv6 => self.finish_payload_packet(packet, offset, payload_len, |packet| {
+                EthernetIngress::Ipv6 { packet, src_mac }
+            }),
+            EtherType::Arp => self.finish_payload_packet(packet, offset, payload_len, |packet| {
+                EthernetIngress::Arp { packet, src_mac }
+            }),
             _ => EthernetIngress::Dropped,
         }
-    }
-
-    /// Process a VLAN-tagged frame (802.1Q)
-    fn process_vlan_packet(&mut self, packet: PacketRef, src_mac: MacAddress) -> EthernetIngress {
-        let Some((inner_type, inner_payload_len)) = self.parse_vlan_payload(packet.data()) else {
-            return EthernetIngress::Error;
-        };
-
-        let inner_payload_offset = EthernetHeader::SIZE + 4;
-        match inner_type {
-            EtherType::Ipv4 => self.finish_payload_packet(
-                packet,
-                inner_payload_offset,
-                inner_payload_len,
-                EthernetIngress::Ipv4,
-            ),
-            EtherType::Ipv6 => self.finish_payload_packet(
-                packet,
-                inner_payload_offset,
-                inner_payload_len,
-                |packet| EthernetIngress::Ipv6 { packet, src_mac },
-            ),
-            EtherType::Arp => self.finish_payload_packet(
-                packet,
-                inner_payload_offset,
-                inner_payload_len,
-                |packet| EthernetIngress::Arp { packet, src_mac },
-            ),
-            _ => EthernetIngress::Dropped,
-        }
-    }
-
-    fn parse_vlan_payload(&mut self, frame_data: &[u8]) -> Option<(EtherType, usize)> {
-        let payload = frame_data.get(EthernetHeader::SIZE..)?;
-        // Payload starts after the outer 0x8100 EtherType: TCI (2 bytes),
-        // inner EtherType (2 bytes), then the inner payload.
-        if payload.len() < 4 {
-            self.stats.rx_errors += 1;
-            return None;
-        }
-        let inner_ethertype = u16::from_be_bytes([payload[2], payload[3]]);
-        let inner_type = EtherType::from(inner_ethertype);
-        Some((inner_type, payload.len() - 4))
     }
 
     fn finish_payload_packet(

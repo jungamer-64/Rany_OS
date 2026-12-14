@@ -181,27 +181,28 @@ pub(super) fn enqueue_received_frame(
 }
 
 fn compute_and_set_flow_hash(packet: &mut crate::net::datapath::mempool::PacketRef) {
-    let data = packet.data();
-    if data.len() < 14 {
+    use crate::net::l2::ethernet::{EtherType, EthernetFrame};
+    let Some((ethertype, data)) =
+        EthernetFrame::parse(packet.data()).and_then(|frame| frame.network_payload())
+    else {
+        packet.meta_mut().flow_hash = 0;
         return;
-    }
-    // Check EtherType (IPv4 = 0x0800, IPv6 = 0x86DD)
-    let ethertype = u16::from_be_bytes([data[12], data[13]]);
-    let flow_hash = if ethertype == 0x0800 && data.len() >= 34 {
-        let ihl = (data[14] & 0x0F) as usize * 4;
-        let proto = data[23];
-        let frag_id = u16::from_be_bytes([data[18], data[19]]);
-        let src_ip = u32::from_be_bytes([data[26], data[27], data[28], data[29]]);
-        let dst_ip = u32::from_be_bytes([data[30], data[31], data[32], data[33]]);
-        let frag_off = u16::from_be_bytes([data[20], data[21]]) & 0x3FFF;
-        let is_frag = frag_off != 0 || (data[20] & 0x20 != 0);
+    };
+    let flow_hash = if ethertype == EtherType::Ipv4 && data.len() >= 20 {
+        let ihl = (data[0] & 0x0F) as usize * 4;
+        let proto = data[9];
+        let frag_id = u16::from_be_bytes([data[4], data[5]]);
+        let src_ip = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
+        let dst_ip = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let frag_off = u16::from_be_bytes([data[6], data[7]]) & 0x3FFF;
+        let is_frag = frag_off != 0; // More Fragments bit or a non-zero offset
 
         if is_frag {
             crate::net::datapath::optimization::FlowAffinity::hash_5tuple(
                 src_ip, dst_ip, frag_id, frag_id, proto,
             )
-        } else if (proto == 6 || proto == 17) && data.len() >= 14 + ihl + 4 {
-            let l4_offset = 14 + ihl;
+        } else if (proto == 6 || proto == 17) && data.len() >= ihl + 4 {
+            let l4_offset = ihl;
             let src_port = u16::from_be_bytes([data[l4_offset], data[l4_offset + 1]]);
             let dst_port = u16::from_be_bytes([data[l4_offset + 2], data[l4_offset + 3]]);
             crate::net::datapath::optimization::FlowAffinity::hash_5tuple(
@@ -212,19 +213,18 @@ fn compute_and_set_flow_hash(packet: &mut crate::net::datapath::mempool::PacketR
                 src_ip, dst_ip, 0, 0, proto,
             )
         }
-    } else if ethertype == 0x86DD && data.len() >= 54 {
-        // IPv6: 14 (Ethernet) + 40 (IPv6 header) = 54 bytes minimum
+    } else if ethertype == EtherType::Ipv6 && data.len() >= 40 {
         // XOR-fold 128-bit addresses into u32 for Toeplitz hash
-        let src_folded = u32::from_be_bytes([data[22], data[23], data[24], data[25]])
-            ^ u32::from_be_bytes([data[26], data[27], data[28], data[29]])
-            ^ u32::from_be_bytes([data[30], data[31], data[32], data[33]])
-            ^ u32::from_be_bytes([data[34], data[35], data[36], data[37]]);
-        let dst_folded = u32::from_be_bytes([data[38], data[39], data[40], data[41]])
-            ^ u32::from_be_bytes([data[42], data[43], data[44], data[45]])
-            ^ u32::from_be_bytes([data[46], data[47], data[48], data[49]])
-            ^ u32::from_be_bytes([data[50], data[51], data[52], data[53]]);
-        let mut next_header = data[20];
-        let mut offset = 54usize; // past IPv6 base header
+        let src_folded = u32::from_be_bytes([data[8], data[9], data[10], data[11]])
+            ^ u32::from_be_bytes([data[12], data[13], data[14], data[15]])
+            ^ u32::from_be_bytes([data[16], data[17], data[18], data[19]])
+            ^ u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        let dst_folded = u32::from_be_bytes([data[24], data[25], data[26], data[27]])
+            ^ u32::from_be_bytes([data[28], data[29], data[30], data[31]])
+            ^ u32::from_be_bytes([data[32], data[33], data[34], data[35]])
+            ^ u32::from_be_bytes([data[36], data[37], data[38], data[39]]);
+        let mut next_header = data[6];
+        let mut offset = 40usize; // past IPv6 base header
 
         // Walk extension headers to find Fragment Header or L4 header
         // Extension headers: Hop-by-Hop(0), Routing(43), Destination(60)
@@ -350,4 +350,69 @@ pub(crate) fn remove_stack_glue_interface_in(runtime: NetRuntimeHandle, if_id: N
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&if_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_and_set_flow_hash;
+    use crate::net::datapath::optimization::FlowAffinity;
+    use crate::net::l4::test_support::packet_fixture_with_data;
+
+    fn check_affinity(ether_type: u16, ip: &[u8], expected: u32) {
+        for tagged in [false, true] {
+            let mut frame = [0u8; 96];
+            let offset = if tagged {
+                frame[12..16].copy_from_slice(&[0x81, 0, 0, 7]);
+                16
+            } else {
+                12
+            };
+            frame[offset..offset + 2].copy_from_slice(&ether_type.to_be_bytes());
+            frame[offset + 2..offset + 2 + ip.len()].copy_from_slice(ip);
+            let mut packet = packet_fixture_with_data(&frame);
+            compute_and_set_flow_hash(&mut packet);
+            assert_eq!(packet.meta().flow_hash, expected);
+            assert_eq!(packet.data(), &frame);
+        }
+    }
+
+    #[test]
+    fn vlan_ipv4_options_and_fragments_keep_flow_affinity() {
+        let mut ip = [0u8; 40];
+        ip[0] = 0x46;
+        ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ip[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+        ip[9] = 17;
+        ip[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        ip[16..20].copy_from_slice(&[224, 0, 0, 251]);
+        ip[24..28].copy_from_slice(&[0x12, 0x34, 0x14, 0xe9]);
+        let expected = |a, b| FlowAffinity::hash_5tuple(0x0a00_0001, 0xe000_00fb, a, b, 17);
+        check_affinity(0x0800, &ip, expected(0x1234, 5353));
+        for field in [0x2000u16, 2] {
+            ip[6..8].copy_from_slice(&field.to_be_bytes());
+            check_affinity(0x0800, &ip, expected(0x1234, 0x1234));
+        }
+    }
+
+    #[test]
+    fn vlan_ipv6_extensions_and_fragments_keep_flow_affinity() {
+        let mut ip = [0u8; 72];
+        ip[0] = 0x60;
+        ip[4..6].copy_from_slice(&32u16.to_be_bytes());
+        ip[23] = 1;
+        ip[39] = 2;
+        ip[40] = 6; // Hop-by-Hop header followed by TCP.
+        ip[48..52].copy_from_slice(&[0x12, 0x34, 0, 80]);
+        check_affinity(0x86dd, &ip, FlowAffinity::hash_5tuple(1, 2, 0x1234, 80, 6));
+        ip[40] = 44; // Hop-by-Hop followed by Fragment.
+        ip[48..56].copy_from_slice(&[6, 0, 0, 1, 0x12, 0x34, 0x56, 0x78]);
+        for field in [1u16, 16] {
+            ip[50..52].copy_from_slice(&field.to_be_bytes());
+            check_affinity(
+                0x86dd,
+                &ip,
+                FlowAffinity::hash_5tuple(1, 2, 0x1234 ^ 0x5678, 0x5678, 6),
+            );
+        }
+    }
 }

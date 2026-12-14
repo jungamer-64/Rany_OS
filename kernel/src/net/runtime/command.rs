@@ -893,9 +893,8 @@ fn uses_bootstrap_stack(command: &RuntimeCommand) -> bool {
             let Some(frame) = EthernetFrame::parse(packet.data()) else {
                 return false;
             };
-            let ip = match (frame.ether_type(), frame.payload()) {
-                (EtherType::Ipv4, ip) | (EtherType::Vlan, [_, _, 0x08, 0x00, ip @ ..]) => ip,
-                _ => return false,
+            let Some((EtherType::Ipv4, ip)) = frame.network_payload() else {
+                return false;
             };
             crate::util::get_ref::<Ipv4Header>(ip, 0).is_some_and(|header| {
                 header.version() == 4 && header.protocol() == IpProtocol::Igmp
