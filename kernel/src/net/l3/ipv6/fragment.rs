@@ -576,6 +576,19 @@ pub struct Ipv6FragmentStats {
     pub dropped_invalid: u64,
 }
 
+impl super::Ipv6Processor {
+    /// Retire the old link's datagrams without timing them out or losing
+    /// cumulative counters. Dropping each segment returns its RX reservation.
+    pub(crate) fn discard_incomplete_datagrams(&mut self) {
+        self.reassembler.buffers.clear();
+    }
+
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    pub(crate) fn reassembly_for_test(&mut self) -> &mut Ipv6FragmentReassembler {
+        &mut self.reassembler
+    }
+}
+
 impl Ipv6FragmentReassembler {
     /// Default maximum concurrent reassembly buffers
     pub const DEFAULT_MAX_BUFFERS: usize = 64;
@@ -602,7 +615,10 @@ impl Ipv6FragmentReassembler {
         }
     }
 
-    #[cfg(feature = "qemu-test-export")]
+    #[cfg(any(
+        feature = "qemu-test-export",
+        all(test, any(feature = "std", target_os = "linux"))
+    ))]
     /// Get statistics
     pub fn stats(&self) -> &Ipv6FragmentStats {
         &self.stats
@@ -711,7 +727,10 @@ impl Ipv6FragmentReassembler {
         expired_with_first
     }
 
-    #[cfg(feature = "qemu-test-export")]
+    #[cfg(any(
+        feature = "qemu-test-export",
+        all(test, any(feature = "std", target_os = "linux"))
+    ))]
     /// Number of active reassembly buffers
     pub fn active_buffers(&self) -> usize {
         self.buffers.len()

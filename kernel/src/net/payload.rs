@@ -26,6 +26,11 @@ impl RxSlotBudget {
         }
     }
 
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    pub(crate) fn remaining_for_test(&self) -> usize {
+        self.remaining.load(Ordering::Acquire)
+    }
+
     pub(crate) fn reserve(&'static self, payload: &PacketPayload) -> Option<RxSlotReservation> {
         let slots = payload.segments().len();
         self.remaining

@@ -681,6 +681,10 @@ impl NetworkStack {
                 // on actual down, before an address change can trigger ARP.
                 state.ipv4.reset_path_mtu();
                 state.ipv6_pmtu_cache = Ipv6PmtuCache::new(Ipv6PmtuCache::DEFAULT_MAX_ENTRIES);
+                state.ipv4.discard_incomplete_datagrams();
+                if let Some(ipv6) = state.ipv6.as_mut() {
+                    ipv6.discard_incomplete_datagrams();
+                }
                 state.igmp = IgmpProcessor::new(entry.config.ipv4.address);
                 state.arp = ArpProcessor::new(entry.config.mac, entry.config.ipv4.address);
                 state.arp_pending_queue = ArpPendingQueue::new();
@@ -1102,8 +1106,7 @@ impl NetworkStack {
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
-#[test]
-fn path_mtu_estimates_follow_the_link_epoch_of_each_interface() {
+fn dual_link_fixture() -> (NetworkStack, NetIfId, NetIfId, NetworkConfig) {
     use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
 
     let runtime = crate::net::runtime::context::tests::runtime_fixture();
@@ -1120,10 +1123,19 @@ fn path_mtu_estimates_follow_the_link_epoch_of_each_interface() {
         manager::set_interface_link_state_in(runtime, id, LinkState::Up).unwrap();
         (id, config)
     };
-    let (first, mut config) = activate("path-a", 1);
+    let (first, config) = activate("path-a", 1);
     let (second, _) = activate("path-b", 2);
     let mut stack = NetworkStack::new_in(runtime);
     stack.refresh_interface_topology();
+    (stack, first, second, config)
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn path_mtu_estimates_follow_the_link_epoch_of_each_interface() {
+    use crate::net::runtime::manager::{self, LinkState};
+    let (mut stack, first, second, mut config) = dual_link_fixture();
+    let runtime = stack.runtime;
     let original = stack.interfaces[&first].link_epoch;
     let v4 = Ipv4Address::new([192, 0, 2, 5]);
     let v6 = Ipv6Address::parse_text("2001:db8::5").unwrap();
@@ -1157,6 +1169,117 @@ fn path_mtu_estimates_follow_the_link_epoch_of_each_interface() {
     assert_eq!(estimates(&mut stack, second), (1150, 1350));
     learn(&mut stack, first, 1400, 1450);
     assert_eq!(estimates(&mut stack, first), (1400, 1450));
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn incomplete_datagrams_release_only_the_changed_links_rx_slots() {
+    use crate::net::l3::ipv4::Ipv4Header;
+    use crate::net::l3::ipv6::Ipv6FragmentHeader;
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::runtime::manager::{self, LinkState};
+
+    let (mut stack, first, second, mut config) = dual_link_fixture();
+    let runtime = stack.runtime;
+    let available = || {
+        (
+            runtime.context().ipv4_fragments.remaining_for_test(),
+            runtime.context().ipv6_fragments.remaining_for_test(),
+        )
+    };
+    let (initial4, initial6) = available();
+    let payload =
+        |bytes: &[u8]| PacketPayload::try_single(packet_fixture_with_data(bytes)).unwrap();
+    let retain = |stack: &mut NetworkStack, id: NetIfId, identification: u16| {
+        let state = stack.interfaces.get_mut(&id).unwrap();
+        // Only the first fragment of each UDP datagram has arrived. The
+        // remaining eight data bytes ("12345678") are not submitted.
+        let mut header4 = [0; Ipv4Header::MIN_SIZE];
+        let mut ip = Ipv4PacketMut::new(&mut header4).unwrap();
+        ip.init_header()
+            .set_source(Ipv4Address::new([192, 0, 2, 5]))
+            .set_destination(state.config.ipv4.address)
+            .set_protocol(IpProtocol::Udp)
+            .set_identification(identification)
+            .set_total_length(28);
+        ip.header_mut().unwrap().set_fragmentation(false, true, 0);
+        ip.update_checksum();
+        let header = Ipv4Header::parse_prefix(&header4, 28).unwrap();
+        assert!(
+            state
+                .ipv4
+                .reassembly_for_test()
+                .process_fragment(
+                    header,
+                    payload(&header4),
+                    payload(&[0x13, 0x89, 0x13, 0x8a, 0, 16, 0, 0]),
+                    100
+                )
+                .is_none()
+        );
+
+        let source = Ipv6Address::parse_text("fe80::9").unwrap();
+        let destination = Ipv6Address::ALL_NODES_LINK_LOCAL;
+        let mut header6 = [0; IPV6_HEADER_SIZE];
+        let mut ip = Ipv6PacketMut::new(&mut header6).unwrap();
+        ip.init_header();
+        ip.set_source(&source);
+        ip.set_destination(&destination);
+        ip.set_next_header(IpProtocol::Unknown(44));
+        ip.set_payload_length(16);
+        let fragment = Ipv6FragmentHeader {
+            next_header: 17,
+            fragment_offset: 0,
+            more_fragments: true,
+            identification: u32::from(identification),
+        };
+        assert!(matches!(
+            state
+                .ipv6
+                .as_mut()
+                .unwrap()
+                .reassembly_for_test()
+                .process_fragment(
+                    source,
+                    destination,
+                    Some(payload(&header6)),
+                    &fragment,
+                    payload(&[0x13, 0x89, 0x13, 0x8a, 0, 16, 0x0a, 0x59]),
+                    100
+                ),
+            Ok(None)
+        ));
+    };
+    let check = |stack: &mut NetworkStack, id: NetIfId, active: usize, received: u64| {
+        let state = stack.interfaces.get_mut(&id).unwrap();
+        let v4 = state.ipv4.reassembly_for_test();
+        let v6 = state.ipv6.as_mut().unwrap().reassembly_for_test();
+        assert_eq!((v4.active_buffers(), v6.active_buffers()), (active, active));
+        assert_eq!(
+            (v4.stats().fragments_received, v6.stats().fragments_received),
+            (received, received)
+        );
+        assert_eq!((v4.stats().timeouts, v6.stats().timeouts), (0, 0));
+    };
+
+    retain(&mut stack, first, 1);
+    retain(&mut stack, second, 2);
+    config.ipv4.dns = Some(Ipv4Address::new([10, 0, 1, 53]));
+    manager::set_interface_config_in(runtime, first, config).unwrap();
+    stack.refresh_interface_topology();
+    check(&mut stack, first, 1, 1);
+    assert_eq!(available(), (initial4 - 2, initial6 - 2));
+
+    manager::set_interface_link_state_in(runtime, first, LinkState::Down).unwrap();
+    manager::set_interface_link_state_in(runtime, first, LinkState::Up).unwrap();
+    stack.refresh_interface_topology();
+    check(&mut stack, first, 0, 1);
+    check(&mut stack, second, 1, 1);
+    assert_eq!(available(), (initial4 - 1, initial6 - 1));
+    retain(&mut stack, first, 3);
+    check(&mut stack, first, 1, 2);
+    drop(stack);
+    assert_eq!(available(), (initial4, initial6));
 }
 
 #[cfg(feature = "qemu-test-export")]
