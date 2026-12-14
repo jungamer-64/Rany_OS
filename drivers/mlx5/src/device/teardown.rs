@@ -234,9 +234,13 @@ impl Mlx5Device {
             // SAFETY: the stored QP is an owned firmware grant retained on failure.
             unsafe { self.destroy_qp_hw(number) }?;
         }
-        if self.pd != 0 {
+        if let Some(number) = self.pd_allocation.owned_number() {
             // SAFETY: owned PD consumers were destroyed before this release.
-            unsafe { self.dealloc_pd_hw(self.pd) }?;
+            unsafe { self.dealloc_pd_hw(number) }?;
+        } else {
+            // A compatibility PD (including a later MKEY selection of 1)
+            // carries no release authority.
+            self.pd_allocation = super::PdAllocation::Unassigned;
             self.pd = 0;
         }
         if self.td != 0 {
@@ -488,18 +492,21 @@ impl Mlx5Device {
     ///
     /// Returns an error if the resource is invalid, still in use, or cannot be released.
     pub unsafe fn dealloc_pd_hw(&mut self, pd: u32) -> Mlx5Result<()> {
-        self.cmd
-            .as_ref()
+        let consumers_retired = self.sqs.is_empty()
+            && self.rqs.is_empty()
+            && self.cqs.is_empty()
+            && self.eqs.is_empty()
+            && self.tis_list.is_empty()
+            && self.tir_list.is_empty()
+            && self.owned_mkey.index().is_none()
+            && self.underlay_qp.number().is_none();
+        let command = self
+            .cmd
+            .as_mut()
             .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        build_dealloc_pd_input(in_mbox, pd);
-        self.execute_command(
-            CmdOpcode::DeallocPd,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
+        self.pd_allocation
+            .release(pd, consumers_retired, command, &mut self.cmd_output)?;
+        self.pd = 0;
         Ok(())
     }
 

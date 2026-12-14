@@ -1093,52 +1093,15 @@ impl Mlx5Device {
     pub unsafe fn alloc_pd(&mut self) -> Mlx5Result<u32> {
         let is_vf = self.is_vf();
         let cmd = self.cmd.as_mut().ok_or(Mlx5Error::DeviceNotReady)?;
-        let prev_uid = cmd.uid();
-        let (uids, len) = Self::uid_candidates(prev_uid, is_vf);
-
-        let mut last_err: Mlx5Result<u32> = Err(Mlx5Error::NotSupported);
-        let mut fallback_pd = None;
-        for &uid in &uids[..len] {
-            cmd.set_uid(uid);
-            let mut command_input = CmdMailbox::zeroed();
-            let in_mbox = &mut command_input;
-            build_alloc_pd_input(in_mbox);
-
-            match cmd.execute(
-                CmdOpcode::AllocPd,
-                in_mbox,
-                0x10,
-                &mut self.cmd_output,
-                0x10,
-            ) {
-                Ok(()) => {
-                    let out_mbox = &*self.cmd_output;
-                    self.pd = parse_alloc_pd_output(out_mbox);
-                    log::info!(target: "mlx5", "ALLOC_PD assigned pd={}", self.pd);
-                    cmd.set_uid(prev_uid);
-                    return Ok(self.pd);
-                }
-                Err(crate::error::CommandFailure::Rejected(status)) if status == 0x04 => {
-                    fallback_pd = Some(0);
-                    last_err = Err(Mlx5Error::CommandFailed(status));
-                    continue;
-                }
-                Err(crate::error::CommandFailure::Rejected(status)) => {
-                    last_err = Err(Mlx5Error::CommandFailed(status));
-                }
-                Err(failure) => {
-                    cmd.set_uid(prev_uid);
-                    return Err(failure.cause());
-                }
-            }
-        }
-        cmd.set_uid(prev_uid);
-        if let Some(pd) = fallback_pd {
-            self.pd = pd;
+        self.pd = self
+            .pd_allocation
+            .acquire(cmd, is_vf, &mut self.cmd_output)?;
+        if self.pd_allocation.owned_number().is_some() {
+            log::info!(target: "mlx5", "ALLOC_PD assigned pd={}", self.pd);
+        } else {
             log::warn!(target: "mlx5", "ALLOC_PD fell back to pd={}", self.pd);
-            return Ok(self.pd);
         }
-        last_err
+        Ok(self.pd)
     }
 
     /// Transport Domain を割り当て

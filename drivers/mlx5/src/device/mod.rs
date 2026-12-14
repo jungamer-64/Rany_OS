@@ -74,7 +74,9 @@ pub struct Mlx5Device {
 
     // Resources
     pub(crate) uar: Option<crate::registers::UarRegisters>,
+    // The PD selected for MKEY/queues may not be the one ALLOC_PD granted.
     pub(crate) pd: u32,
+    pd_allocation: PdAllocation,
     pub(crate) td: u32,
     pub(crate) mkey: u32,
     pub(crate) tx_mkey: u32,
@@ -166,6 +168,92 @@ impl GrantCommand for CmdQueue {
         out_len: u32,
     ) -> Result<(), CommandFailure> {
         self.execute(opcode, input, in_len, output, out_len)
+    }
+}
+
+/// A compatibility selection of zero is not a grant. A successful ALLOC_PD
+/// can also return zero; only that case requires DEALLOC_PD.
+#[derive(Default)]
+enum PdAllocation {
+    #[default]
+    Unassigned,
+    Compatibility,
+    Owned {
+        number: u32,
+        uid: u16,
+    },
+}
+
+impl PdAllocation {
+    fn owned_number(&self) -> Option<u32> {
+        match self {
+            Self::Owned { number, .. } => Some(*number),
+            Self::Unassigned | Self::Compatibility => None,
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        command: &mut impl GrantCommand,
+        is_vf: bool,
+        output: &mut CmdMailbox,
+    ) -> Mlx5Result<u32> {
+        if !matches!(self, Self::Unassigned) || !command.idle() {
+            return Err(Mlx5Error::DeviceNotReady);
+        }
+        let previous = command.uid();
+        let (uids, count) = Mlx5Device::uid_candidates(previous, is_vf);
+        let mut input = CmdMailbox::zeroed();
+        crate::cmd::res::build_alloc_pd_input(&mut input);
+        let mut saw_bad_sys_state = false;
+        let result = try_uid_candidates(&uids[..count], |uid| {
+            command.select(uid);
+            let completion = command.submit(CmdOpcode::AllocPd, &input, 0x10, output, 0x10);
+            saw_bad_sys_state |= matches!(completion, Err(CommandFailure::Rejected(0x04)));
+            completion.map(|()| uid)
+        });
+        command.select(previous);
+        match result {
+            Ok(uid) => {
+                let number = crate::cmd::res::parse_alloc_pd_output(output);
+                *self = Self::Owned { number, uid };
+                Ok(number)
+            }
+            // Preserve the existing status-4 compatibility path only after
+            // every attempted UID was explicitly rejected.
+            Err(CommandFailure::Rejected(_)) if saw_bad_sys_state && command.idle() => {
+                *self = Self::Compatibility;
+                Ok(0)
+            }
+            Err(failure) => Err(failure.cause()),
+        }
+    }
+
+    fn release(
+        &mut self,
+        requested: u32,
+        consumers_retired: bool,
+        command: &mut impl GrantCommand,
+        output: &mut CmdMailbox,
+    ) -> Mlx5Result<()> {
+        let Self::Owned { number, uid } = self else {
+            return Err(Mlx5Error::InvalidParameter);
+        };
+        if *number != requested {
+            return Err(Mlx5Error::InvalidParameter);
+        }
+        if !consumers_retired || !command.idle() {
+            return Err(Mlx5Error::DeviceNotReady);
+        }
+        let mut input = CmdMailbox::zeroed();
+        crate::cmd::res::build_dealloc_pd_input(&mut input, *number);
+        let previous = command.uid();
+        command.select(*uid);
+        let result = command.submit(CmdOpcode::DeallocPd, &input, 0x10, output, 0x10);
+        command.select(previous);
+        result?;
+        *self = Self::Unassigned;
+        Ok(())
     }
 }
 
@@ -413,6 +501,7 @@ impl Mlx5Device {
             pending_events: alloc::collections::VecDeque::new(),
             uar: None,
             pd: 0,
+            pd_allocation: PdAllocation::default(),
             td: 0,
             mkey: 0,
             tx_mkey: 0,
@@ -881,13 +970,20 @@ mod underlay_tests {
             // Linux adc218676eef mlx5_ifc_create_qp_out_bits,
             // mlx5_ifc_destroy_qp_in_bits, mlx5_ifc_create_mkey_out_bits and
             // mlx5_ifc_destroy_mkey_in_bits: raw number at bit 72, not op_mod.
-            if matches!(op, 0x500 | 0x200) {
-                assert_eq!(in_len, 0x110);
+            // The same field position holds for mlx5_ifc_alloc_pd_out_bits
+            // and mlx5_ifc_dealloc_pd_in_bits, with a 16-byte ALLOC input.
+            if matches!(op, 0x500 | 0x200 | 0x800) {
+                if op == 0x800 {
+                    assert_eq!(in_len, 16);
+                    assert_eq!(&input.data[..16], &[0; 16]);
+                } else {
+                    assert_eq!(in_len, 0x110);
+                }
                 // Even a rejected command may leave plausible stale output.
                 output.data[8..12].copy_from_slice(&number.to_be_bytes());
                 output.data[8] = 0xee;
             } else {
-                assert!(matches!(op, 0x501 | 0x202));
+                assert!(matches!(op, 0x501 | 0x202 | 0x801));
                 assert_eq!(in_len, 16);
                 let mut expected = [0u8; 16];
                 expected[9..12].copy_from_slice(&number.to_be_bytes()[1..]);
@@ -895,6 +991,102 @@ mod underlay_tests {
             }
             self.terminal = matches!(result, Err(CommandFailure::OutcomeUnknown(_)));
             result
+        }
+    }
+
+    #[test]
+    fn pd_release_uses_the_owned_number_and_uid_not_the_mkey_selection() {
+        for granted in [0, 0x123456, 0xffffff] {
+            let mut pd = PdAllocation::default();
+            let mut cmd = Script::new(
+                7,
+                [
+                    (0x800, 7, 0xdead, Err(CommandFailure::Rejected(4))),
+                    (0x800, 0xffff, granted, Ok(())),
+                    (0x801, 0xffff, granted, Ok(())),
+                ],
+            );
+            let mut output = CmdMailbox::zeroed();
+            assert_eq!(pd.acquire(&mut cmd, true, &mut output), Ok(granted));
+            output.data.fill(0);
+            assert_eq!((cmd.uid(), pd.owned_number()), (7, Some(granted)));
+            assert!(pd.acquire(&mut cmd, true, &mut output).is_err());
+            // CREATE_MKEY may have selected candidate 1 rather than the grant.
+            assert!(pd.release(1, true, &mut cmd, &mut output).is_err());
+            assert!(pd.release(granted, false, &mut cmd, &mut output).is_err());
+            cmd.select(9);
+            pd.release(pd.owned_number().unwrap(), true, &mut cmd, &mut output)
+                .unwrap();
+            assert_eq!((cmd.uid(), pd.owned_number()), (9, None));
+            assert!(pd.release(granted, true, &mut cmd, &mut output).is_err());
+            assert!(cmd.steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn pd_compatibility_zero_is_not_owned_and_never_overrides_uncertainty() {
+        for (last, expected) in [
+            (CommandFailure::Rejected(3), Ok(0)),
+            (
+                CommandFailure::NotPublished(Mlx5Error::InvalidResponse),
+                Err(Mlx5Error::InvalidResponse),
+            ),
+            (
+                CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout),
+                Err(Mlx5Error::CommandTimeout),
+            ),
+        ] {
+            let mut pd = PdAllocation::default();
+            let mut cmd = Script::new(
+                7,
+                [
+                    (0x800, 7, 0xdead, Err(CommandFailure::Rejected(4))),
+                    (0x800, 0, 0xbeef, Err(last)),
+                ],
+            );
+            let mut output = CmdMailbox::zeroed();
+            assert_eq!(pd.acquire(&mut cmd, false, &mut output), expected);
+            assert_eq!(matches!(pd, PdAllocation::Compatibility), expected.is_ok());
+            assert_eq!((cmd.uid(), pd.owned_number()), (7, None));
+            for candidate in [0, 1, 0xbeef] {
+                assert!(pd.release(candidate, true, &mut cmd, &mut output).is_err());
+            }
+            assert!(cmd.steps.is_empty());
+        }
+        let mut pd = PdAllocation::default();
+        let mut cmd = Script::new(0, [(0x800, 0, 0, Err(CommandFailure::Rejected(3)))]);
+        assert_eq!(
+            pd.acquire(&mut cmd, false, &mut CmdMailbox::zeroed()),
+            Err(Mlx5Error::CommandFailed(3))
+        );
+        assert_eq!(pd.owned_number(), None);
+    }
+
+    #[test]
+    fn pd_release_only_consumes_the_grant_on_acknowledgement() {
+        for failure in [
+            CommandFailure::Rejected(3),
+            CommandFailure::NotPublished(Mlx5Error::DeviceNotReady),
+            CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout),
+        ] {
+            let mut pd = PdAllocation::default();
+            let mut cmd = Script::new(7, [(0x800, 7, 42, Ok(())), (0x801, 7, 42, Err(failure))]);
+            let mut output = CmdMailbox::zeroed();
+            pd.acquire(&mut cmd, false, &mut output).unwrap();
+            cmd.select(9);
+            assert_eq!(
+                pd.release(42, true, &mut cmd, &mut output),
+                Err(failure.cause())
+            );
+            assert_eq!((cmd.uid(), pd.owned_number()), (9, Some(42)));
+            if cmd.idle() {
+                cmd.steps.push_back((0x801, 7, 42, Ok(())));
+                pd.release(42, true, &mut cmd, &mut output).unwrap();
+                assert_eq!((cmd.uid(), pd.owned_number()), (9, None));
+            } else {
+                assert!(pd.release(42, true, &mut cmd, &mut output).is_err());
+            }
+            assert!(cmd.steps.is_empty());
         }
     }
 
