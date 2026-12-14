@@ -697,16 +697,18 @@ impl RxLeaseTable {
         let index = if let Some(index) = self.free.pop() {
             usize::from(index)
         } else {
-            if self.slots.len() == ABI_RX_LEASE_SLOT_LIMIT {
+            let index = self.slots.len();
+            if index >= ABI_RX_LEASE_SLOT_LIMIT {
                 return Err(RxLeaseAdmissionError::Exhausted);
             }
             self.slots
                 .try_reserve(1)
                 .map_err(|_| RxLeaseAdmissionError::Allocation)?;
+            // The free list is empty here. Every outstanding slot, including
+            // this one, must be returnable without allocating during claim.
             self.free
-                .try_reserve(1)
+                .try_reserve(index + 1)
                 .map_err(|_| RxLeaseAdmissionError::Allocation)?;
-            let index = self.slots.len();
             self.slots.push(RxLeaseSlot {
                 generation: 0,
                 buffer: None,
@@ -1554,6 +1556,36 @@ mod tests {
     use super::*;
     use crate::domain::DomainId;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn rx_lease_admission_reserves_all_return_indices_before_claim() {
+        use crate::net::l4::test_support::packet_fixture;
+
+        let buffer = |size| RxBuffer::try_from_empty_packet(packet_fixture(size)).unwrap();
+        let mut table = RxLeaseTable::default();
+        let leases: [_; 16] = core::array::from_fn(|i| table.admit(buffer(64 + i)).unwrap());
+        let capacity = table.free.capacity();
+        assert!(table.free.is_empty());
+        assert!(capacity >= leases.len());
+
+        for (i, lease) in leases.into_iter().enumerate() {
+            let returned = table.claim(lease).unwrap();
+            assert_eq!(returned.writable_region().len().get(), 64 + i);
+            assert_eq!(table.free.capacity(), capacity);
+        }
+        assert_eq!(table.free.len(), leases.len());
+
+        let last = leases.last().unwrap().get();
+        let reused = table.admit(buffer(64)).unwrap();
+        assert_eq!(
+            reused.get() & ABI_RX_LEASE_INDEX_MASK,
+            last & ABI_RX_LEASE_INDEX_MASK
+        );
+        assert_ne!(reused.get(), last);
+        assert!(table.claim(reused).is_some());
+        assert_eq!(table.free.capacity(), capacity);
+    }
 
     #[test]
     fn packet_dma_admission_preserves_abi_failure_semantics() {
