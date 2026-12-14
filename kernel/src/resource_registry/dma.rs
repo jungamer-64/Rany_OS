@@ -1094,6 +1094,7 @@ mod retirement_tests {
 
     struct RetirementLease {
         id: DmaLeaseId,
+        retired_by_owner: AtomicBool,
         failed: AtomicBool,
         released: AtomicBool,
         attempts: AtomicUsize,
@@ -1103,7 +1104,8 @@ mod retirement_tests {
     // SAFETY: this private authority admits only CPU-owned close and failed
     // retirement. It publishes no DMA descriptor, never arms hardware, and
     // rejects byte access and all transfer transitions. Failed retirement
-    // preserves the same owner; successful retirement consumes it once.
+    // preserves the same owner; successful retirement consumes it once. A
+    // generation already retired by the owner has no remaining allocation.
     unsafe impl DmaLeaseAuthority for RetirementLease {
         fn lease_id(&self) -> DmaLeaseId {
             self.id
@@ -1151,6 +1153,9 @@ mod retirement_tests {
             Err(DmaLeaseError::InvalidState)
         }
         fn close(&self) -> Result<(), DmaLeaseError> {
+            if self.retired_by_owner.load(Ordering::Acquire) {
+                return Err(DmaLeaseError::StaleLease);
+            }
             Err(DmaLeaseError::IommuFailure)
         }
         fn prepare_shared(&self, _: DmaQueueIdentity) -> Result<(), DmaLeaseError> {
@@ -1175,6 +1180,9 @@ mod retirement_tests {
         }
         fn retry_close(&self) -> Result<(), DmaLeaseError> {
             self.attempts.fetch_add(1, Ordering::Relaxed);
+            if self.retired_by_owner.load(Ordering::Acquire) {
+                return Err(DmaLeaseError::StaleLease);
+            }
             if self.failed.load(Ordering::Acquire) {
                 return Err(DmaLeaseError::IommuFailure);
             }
@@ -1186,20 +1194,56 @@ mod retirement_tests {
         }
     }
 
-    fn retained_lease(scheduler: &crate::io::io_scheduler::IoScheduler) -> Arc<RetirementLease> {
-        let owner = Arc::new(RetirementLease {
+    fn retirement_lease() -> Arc<RetirementLease> {
+        Arc::new(RetirementLease {
             id: DmaLeaseId::from_parts(NEXT_LEASE.fetch_add(1, Ordering::Relaxed), 1).unwrap(),
+            retired_by_owner: AtomicBool::new(false),
             failed: AtomicBool::new(true),
             released: AtomicBool::new(false),
             attempts: AtomicUsize::new(0),
             abandoned: AtomicUsize::new(0),
-        });
+        })
+    }
+
+    fn retained_lease(scheduler: &crate::io::io_scheduler::IoScheduler) -> Arc<RetirementLease> {
+        let owner = retirement_lease();
         let authority: Arc<dyn DmaLeaseAuthority> = owner.clone();
         assert_eq!(
             scheduler.finalize_transfer(CpuDmaLease::from_authority(authority)),
             Err(DmaLeaseError::IommuFailure)
         );
         owner
+    }
+
+    #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+    #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+    fn owner_retired_generations_leave_the_scheduler_retry_queue() {
+        let scheduler = crate::io::io_scheduler::IoScheduler::new();
+        let initial = retirement_lease();
+        let buffer = CpuDmaLease::from_authority(initial.clone());
+        initial.retired_by_owner.store(true, Ordering::Release);
+        assert_eq!(
+            scheduler.finalize_transfer(buffer),
+            Err(DmaLeaseError::StaleLease)
+        );
+        assert_eq!(initial.abandoned.load(Ordering::Relaxed), 1);
+
+        let pending = retained_lease(&scheduler);
+        let live = retained_lease(&scheduler);
+        pending.retired_by_owner.store(true, Ordering::Release);
+        scheduler.reap_abandoned();
+        assert_eq!(pending.abandoned.load(Ordering::Relaxed), 1);
+        assert_eq!(live.attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(live.abandoned.load(Ordering::Relaxed), 0);
+
+        live.failed.store(false, Ordering::Release);
+        scheduler.reap_abandoned();
+        scheduler.reap_abandoned();
+        assert_eq!(initial.attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(pending.attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(live.attempts.load(Ordering::Relaxed), 2);
+        assert!(live.released.load(Ordering::Acquire));
+        assert_eq!(live.abandoned.load(Ordering::Relaxed), 0);
     }
 
     #[cfg_attr(any(feature = "std", target_os = "linux"), test)]

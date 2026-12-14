@@ -470,8 +470,20 @@ impl IoScheduler {
             .push(completion);
     }
 
-    /// Consume a returned CPU lease. A failed unmap stays with this scheduler's
-    /// reconciliation owner; callers receive the cause, never an implied retry.
+    fn retain_failed_close(&self, failure: kernel_api::dma::DmaCloseError) {
+        // Owner cleanup may already have retired this generation. It cannot
+        // become current again; drop the stale token outside the queue lock.
+        if failure.cause() == kernel_api::dma::DmaLeaseError::StaleLease {
+            return;
+        }
+        self.failed_closes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push_back(failure);
+    }
+
+    /// Consume a returned CPU lease. Incomplete retirement stays with this
+    /// scheduler; callers receive the original cause even for stale leases.
     pub(crate) fn finalize_transfer(
         &self,
         buffer: CpuDmaLease,
@@ -480,10 +492,7 @@ impl IoScheduler {
             Ok(()) => Ok(()),
             Err(failure) => {
                 let cause = failure.cause();
-                self.failed_closes
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push_back(failure);
+                self.retain_failed_close(failure);
                 Err(cause)
             }
         }
@@ -504,10 +513,7 @@ impl IoScheduler {
         for failure in retiring.into_iter().flatten() {
             let (_, lease) = failure.into_parts();
             if let Err(failure) = lease.retry_close() {
-                self.failed_closes
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push_back(failure);
+                self.retain_failed_close(failure);
             }
         }
         let completions = core::mem::take(
@@ -518,9 +524,12 @@ impl IoScheduler {
         );
         for completion in completions {
             if let IoCompletion::TransferReturned { buffer, .. } = completion {
-                // The reconciliation owner retains the entire failed close.
-                if let Err(cause) = self.finalize_transfer(buffer) {
-                    log::warn!("abandoned I/O transfer close retained: {cause:?}");
+                match self.finalize_transfer(buffer) {
+                    Ok(()) => {}
+                    Err(kernel_api::dma::DmaLeaseError::StaleLease) => {
+                        log::warn!("abandoned I/O transfer close not retained: StaleLease");
+                    }
+                    Err(cause) => log::warn!("abandoned I/O transfer close retained: {cause:?}"),
                 }
             }
         }
