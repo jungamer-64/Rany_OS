@@ -1,6 +1,7 @@
 //! Authoritative DMA allocation, mapping, and transfer registry.
 
 use alloc::sync::Arc;
+use core::alloc::Layout;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel_api::abi::driver::PackedPciLocation;
@@ -849,6 +850,13 @@ fn kernel_direction(direction: DmaDirection) -> crate::io::iommu::api::DmaDirect
     }
 }
 
+fn dma_backing_layout(logical_len: DmaByteCount) -> Result<Layout, DmaAllocationError> {
+    // The logical count fits a slice, but its page-rounded backing must fit one too.
+    let layout = Layout::from_size_align(logical_len.get(), crate::mm::types::PAGE_SIZE_4K)
+        .map_err(|_| DmaAllocationError::InvalidSize)?;
+    Ok(layout.pad_to_align())
+}
+
 pub(crate) fn allocate(
     owner: DomainId,
     device: PackedPciLocation,
@@ -860,18 +868,17 @@ pub(crate) fn allocate(
     // successfully published lease because of bookkeeping allocation failure.
     let mut authority = Arc::<KernelDmaLeaseAuthority>::try_new_uninit()
         .map_err(|_| DmaAllocationError::MetadataAllocationFailed)?;
-    let len = request.byte_count().get();
-    let page = crate::mm::types::PAGE_SIZE_4K;
-    let capacity = len
-        .checked_add(page - 1)
-        .map(|end| end & !(page - 1))
-        .ok_or(DmaAllocationError::InvalidSize)?;
-    let backing =
-        crate::ipc::RRef::new_slice_default_aligned(crate::ipc::DomainId::KERNEL, capacity, page)
-            .ok_or(DmaAllocationError::AllocationFailed)?;
+    let logical_len = request.byte_count();
+    let layout = dma_backing_layout(logical_len)?;
+    let backing = crate::ipc::RRef::new_slice_default_aligned(
+        crate::ipc::DomainId::KERNEL,
+        layout.size(),
+        layout.align(),
+    )
+    .ok_or(DmaAllocationError::AllocationFailed)?;
     let mapping = DmaBytes::map(
         backing,
-        len,
+        logical_len.get(),
         &iommu_device,
         kernel_direction(request.direction()),
     )
@@ -888,7 +895,6 @@ pub(crate) fn allocate(
         }
     })?;
 
-    let logical_len = request.byte_count();
     let direction = request.direction();
     let entry = DmaEntry {
         storage: DmaStorage::Mapped(MappedDma {
@@ -1079,6 +1085,20 @@ pub(crate) fn cleanup_owner(owner: DomainId) -> DmaCleanupStats {
         }
     }
     stats
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn dma_backing_layout_rounds_logical_bytes_to_pages() {
+    let page = crate::mm::types::PAGE_SIZE_4K;
+    let check = |bytes, expected| {
+        let layout = dma_backing_layout(DmaByteCount::new(bytes).unwrap()).unwrap();
+        assert_eq!(layout.size(), expected);
+        assert_eq!(layout.align(), page);
+    };
+    check(1, page);
+    check(page, page);
+    check(page + 1, 2 * page);
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
