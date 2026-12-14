@@ -41,10 +41,12 @@ impl IoScheduler {
         device: DeviceId,
         controller: Arc<DeviceIoModeController>,
     ) {
-        self.mode_controllers
+        let retired_mode = self
+            .mode_controllers
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .insert(device, controller);
+        drop(retired_mode);
     }
 
     pub fn register_device_ops(&self, device: DeviceId, ops: Arc<dyn DeviceOps>) {
@@ -57,10 +59,12 @@ impl IoScheduler {
     }
 
     pub fn unregister_device(&self, device: DeviceId) -> bool {
-        self.mode_controllers
+        let retired_mode = self
+            .mode_controllers
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&device);
+        drop(retired_mode);
         let retired = self
             .device_ops
             .write()

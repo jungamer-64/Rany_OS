@@ -31,9 +31,15 @@ fn registered_scheduler() -> Arc<IoScheduler> {
 fn registered_block_keeps_the_prepared_mode_controller_until_unregister() {
     let scheduler = IoScheduler::new();
     let device = DeviceId::RegisteredBlock { handle: 1 };
+    let previous = Arc::try_new(DeviceIoModeController::new(device, Default::default())).unwrap();
+    let previous_weak = Arc::downgrade(&previous);
+    scheduler.register_prepared_mode(device, previous);
+    assert!(previous_weak.upgrade().is_some());
+
     let mode = Arc::try_new(DeviceIoModeController::new(device, Default::default())).unwrap();
     let weak = Arc::downgrade(&mode);
     scheduler.register_prepared_mode(device, mode.clone());
+    assert!(previous_weak.upgrade().is_none());
     {
         let modes = scheduler
             .mode_controllers
