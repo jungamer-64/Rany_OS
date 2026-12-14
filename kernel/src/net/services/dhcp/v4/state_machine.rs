@@ -72,13 +72,14 @@ impl DhcpClient {
     fn apply_ack(
         &self,
         expected_state: DhcpState,
+        xid: u32,
         ack: super::DhcpAckResult,
         current_tick: u64,
     ) -> Result<DhcpResponseResult, &'static str> {
         let mut active = self.lease.lock().map_err(|_| "DHCP lease lock poisoned")?;
         let mut state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
-        if *state != expected_state {
-            return Err("DHCP state changed before ACK");
+        if *state != expected_state || self.xid.load(Ordering::SeqCst) != xid {
+            return Err("DHCP transaction changed before ACK");
         }
         *active = Some(ack.lease);
         *state = DhcpState::Bound;
@@ -148,11 +149,11 @@ impl DhcpClient {
         let header = self.validate_header_payload(&payload)?;
         let opts = Self::parse_options_payload(payload);
         let msg_type = opts.message_type.ok_or("No message type in response")?;
-        let current_state = self.state();
+        let current_state = self.lock_dhcp_state()?;
 
         if matches!(msg_type, DhcpMessageType::Offer | DhcpMessageType::Ack) {
             let sid = opts.server_id.ok_or("No server identifier in response")?;
-            self.validate_offer_ack(msg_type, &header, sid)?;
+            self.validate_offer_ack(current_state, msg_type, &header, sid)?;
         }
 
         match msg_type {
@@ -167,7 +168,7 @@ impl DhcpClient {
                     dns_servers: opts.dns_servers,
                     domain_name: opts.domain_name,
                 };
-                self.apply_ack(current_state, ack, current_tick)
+                self.apply_ack(current_state, header.xid(), ack, current_tick)
             }
             DhcpMessageType::Nak => self.apply_nak(
                 current_state,
@@ -469,11 +470,16 @@ impl DhcpClient {
 
     fn inform_bound(&self, current_tick: u64) -> Result<bool, &'static str> {
         // INFORM は既存アドレスを前提にする
-        let _ = self.get_active_lease()?;
-
-        self.transition_state(DhcpState::Informing);
-        self.state_time.store(current_tick, Ordering::SeqCst);
-        self.retry_count.store(0, Ordering::SeqCst);
+        {
+            let active = self.lease.lock().map_err(|_| "DHCP lease lock poisoned")?;
+            if active.is_none() {
+                return Err("No active lease available");
+            }
+            let mut state = self.state.lock().map_err(|_| "DHCP state lock poisoned")?;
+            *state = DhcpState::Informing;
+            self.state_time.store(current_tick, Ordering::SeqCst);
+            self.retry_count.store(0, Ordering::SeqCst);
+        }
 
         self.send_inform_packet_on(current_tick)
     }
@@ -549,13 +555,18 @@ impl DhcpClient {
 
     /// Force immediate renew (when bound) or restart discovery.
     pub fn force_renew_or_restart(&self, current_tick: u64) {
-        let state = self.state();
-        match state {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        match *state {
             DhcpState::Bound | DhcpState::Renewing | DhcpState::Rebinding => {
-                self.transition_state(DhcpState::Renewing);
+                *state = DhcpState::Renewing;
             }
-            _ => {
-                self.reset_leases(Some(state));
+            expected => {
+                drop(state);
+                if !self.reset_leases(Some(expected)) {
+                    return;
+                }
             }
         }
         self.state_time.store(current_tick, Ordering::SeqCst);
@@ -583,6 +594,14 @@ impl DhcpClient {
         if expected_state.is_some_and(|expected| *state != expected) {
             return false;
         }
+        self.withdraw_lease(&mut active, &mut state);
+        drop(state);
+        drop(active);
+        self.clear_offer();
+        true
+    }
+
+    fn withdraw_lease(&self, active: &mut Option<DhcpLease>, state: &mut DhcpState) {
         if let Some(lease) = *active {
             let updated = crate::net::runtime::manager::withdraw_dhcp_ipv4_in(
                 self.runtime,
@@ -596,20 +615,21 @@ impl DhcpClient {
         }
         *active = None;
         *state = DhcpState::Init;
-        drop(state);
-        drop(active);
+    }
+
+    fn clear_offer(&self) {
         match self.offered_lease.lock() {
             Ok(mut g) => *g = None,
             Err(_) => log::error!("[NET] DHCP Offer lock poisoned - cannot clear offer"),
         }
         self.offered_probe_at.store(0, Ordering::SeqCst);
-        true
     }
 
     // --- check_timeout helper: common retry-or-transition pattern ---
     pub(super) fn check_retry_or_transition(
         &self,
         elapsed_secs: u64,
+        expected_state: DhcpState,
         max_retry_state: DhcpState,
     ) -> bool {
         let retry = self.retry_count.load(Ordering::SeqCst);
@@ -633,10 +653,20 @@ impl DhcpClient {
         let interval = (base_interval as i64 + jitter).max(1) as u64;
 
         if elapsed_secs >= interval {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            if *state != expected_state {
+                return false;
+            }
             let actual_retry = self.retry_count.fetch_add(1, Ordering::SeqCst);
             if actual_retry >= Self::MAX_RETRIES {
-                self.transition_state(max_retry_state);
                 self.retry_count.store(0, Ordering::SeqCst);
+                if expected_state == DhcpState::Rebinding {
+                    drop(state);
+                    return self.reset_leases(Some(expected_state));
+                }
+                *state = max_retry_state;
             }
             return true;
         }
@@ -769,104 +799,67 @@ impl DhcpClient {
             return result;
         }
         // No offer yet or fallback to retransmit DISCOVER
-        self.check_retry_or_transition(elapsed_secs, DhcpState::Init)
+        self.check_retry_or_transition(elapsed_secs, DhcpState::Selecting, DhcpState::Init)
     }
 
-    // --- check_timeout helper: handle Bound state ---
-    pub(super) fn handle_bound_timeout(&self, current_tick: u64, tick_rate: u64) -> bool {
-        if let Ok(guard) = self.lease.lock() {
-            if let Some(lease) = guard.as_ref()
-                && lease.needs_renewal(current_tick, tick_rate)
-            {
-                self.transition_state(DhcpState::Renewing);
-                // initialize retry counter and timestamp
-                self.state_time.store(current_tick, Ordering::SeqCst);
-                self.retry_count.store(0, Ordering::SeqCst);
-                return true;
-            }
-        } else {
-            log::error!("[NET] DHCP Lease lock poisoned (check_timeout) - skipping renewal check");
-        }
-        false
-    }
-
-    // --- check_timeout helper: handle Renewing state ---
-    pub(super) fn handle_renewing_timeout(
+    fn handle_lease_timeout(
         &self,
+        expected: DhcpState,
         current_tick: u64,
         tick_rate: u64,
         elapsed_secs: u64,
     ) -> bool {
-        // If T2 is reached, move to Rebinding
-        if let Ok(guard) = self.lease.lock()
-            && let Some(lease) = guard.as_ref()
-            && lease.needs_rebind(current_tick, tick_rate)
-        {
-            self.transition_state(DhcpState::Rebinding);
-            self.state_time.store(current_tick, Ordering::SeqCst);
-            self.retry_count.store(0, Ordering::SeqCst);
-            return true;
-        }
-
-        // Retransmit renewal requests at retry interval
-        self.check_retry_or_transition(elapsed_secs, DhcpState::Rebinding)
-    }
-
-    // --- check_timeout helper: handle Rebinding state ---
-    pub(super) fn handle_rebinding_timeout(
-        &self,
-        current_tick: u64,
-        tick_rate: u64,
-        elapsed_secs: u64,
-    ) -> bool {
-        // RFC 2131 Section 4.4.5: once the lease expires the address must not be used.
-        let expired = match self.lease.lock() {
-            Ok(guard) => guard
-                .as_ref()
-                .is_some_and(|lease| lease.is_expired(current_tick, tick_rate)),
-            Err(_) => false,
+        // Serialize the deadline decision and withdrawal with ACK acceptance
+        // and publication. A delayed poll may cross T1, T2 and expiry at once.
+        let Ok(mut active) = self.lease.lock() else {
+            return false;
         };
-        if expired {
-            log::warn!("[NET] DHCP lease expired while rebinding, restarting discovery");
-            if self.reset_leases(Some(DhcpState::Rebinding)) {
-                self.state_time.store(current_tick, Ordering::SeqCst);
-                self.retry_count.store(0, Ordering::SeqCst);
-                return true;
-            }
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if *state != expected {
             return false;
         }
-
-        // RFC 2131: Retransmit rebind requests with exponential backoff.
-        // If retried too many times, give up and start over.
-        let retry = self.retry_count.load(Ordering::SeqCst);
-
-        // Exponential backoff: 4s * 2^retry, clamped at 64s (matching check_retry_or_transition)
-        let base_interval = (4u64 << core::cmp::min(retry, 4)).min(64);
-
-        // Add jitter ±1s
-        let jitter = if retry > 0 {
-            let Ok(random_bytes) = crate::net::security::tls::crypto::generate_random() else {
-                log::warn!("[NET] DHCPv4: secure rebind jitter entropy unavailable");
-                return false;
-            };
-            let rnd = random_bytes[0] as i64;
-            (rnd % 3) - 1 // -1, 0, or 1
-        } else {
-            0
+        let Some(lease) = *active else {
+            return false;
         };
-        let interval = (base_interval as i64 + jitter).max(1) as u64;
-
-        if elapsed_secs >= interval {
-            let actual_retry = self.retry_count.fetch_add(1, Ordering::SeqCst);
-            if actual_retry >= Self::MAX_RETRIES {
-                // Give up
-                if self.reset_leases(Some(DhcpState::Rebinding)) {
-                    self.retry_count.store(0, Ordering::SeqCst);
-                }
-            }
+        if lease.is_expired(current_tick, tick_rate) {
+            self.withdraw_lease(&mut active, &mut state);
+            self.state_time.store(current_tick, Ordering::SeqCst);
+            self.retry_count.store(0, Ordering::SeqCst);
+            drop(state);
+            drop(active);
+            self.clear_offer();
             return true;
         }
-        false
+        let next = match expected {
+            DhcpState::Bound | DhcpState::Renewing
+                if lease.needs_rebind(current_tick, tick_rate) =>
+            {
+                DhcpState::Rebinding
+            }
+            DhcpState::Bound if lease.needs_renewal(current_tick, tick_rate) => DhcpState::Renewing,
+            _ => {
+                drop(state);
+                drop(active);
+                return match expected {
+                    DhcpState::Informing => {
+                        self.check_retry_or_transition(elapsed_secs, expected, DhcpState::Bound)
+                    }
+                    DhcpState::Renewing => {
+                        self.check_retry_or_transition(elapsed_secs, expected, DhcpState::Rebinding)
+                    }
+                    DhcpState::Rebinding => {
+                        self.check_retry_or_transition(elapsed_secs, expected, DhcpState::Init)
+                    }
+                    _ => false,
+                };
+            }
+        };
+        *state = next;
+        self.state_time.store(current_tick, Ordering::SeqCst);
+        self.retry_count.store(0, Ordering::SeqCst);
+        true
     }
 
     /// タイムアウトをチェック
@@ -886,14 +879,14 @@ impl DhcpClient {
                 self.handle_selecting_timeout(current_tick, tick_rate, elapsed_secs)
                     .await
             }
-            DhcpState::Requesting => self.check_retry_or_transition(elapsed_secs, DhcpState::Init),
-            DhcpState::Bound => self.handle_bound_timeout(current_tick, tick_rate),
-            DhcpState::Informing => self.check_retry_or_transition(elapsed_secs, DhcpState::Bound),
-            DhcpState::Renewing => {
-                self.handle_renewing_timeout(current_tick, tick_rate, elapsed_secs)
+            DhcpState::Requesting => {
+                self.check_retry_or_transition(elapsed_secs, state, DhcpState::Init)
             }
-            DhcpState::Rebinding => {
-                self.handle_rebinding_timeout(current_tick, tick_rate, elapsed_secs)
+            DhcpState::Bound
+            | DhcpState::Informing
+            | DhcpState::Renewing
+            | DhcpState::Rebinding => {
+                self.handle_lease_timeout(state, current_tick, tick_rate, elapsed_secs)
             }
             _ => false,
         }

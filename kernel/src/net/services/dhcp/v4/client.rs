@@ -96,7 +96,7 @@ impl DhcpClient {
     }
 
     /// Acquire the current DHCP state (internal helper)
-    fn lock_dhcp_state(&self) -> Result<DhcpState, &'static str> {
+    pub(super) fn lock_dhcp_state(&self) -> Result<DhcpState, &'static str> {
         match self.state.lock() {
             Ok(g) => Ok(*g),
             Err(_) => {
@@ -813,27 +813,18 @@ impl DhcpClient {
                 self.validate_ack_renewing(server_id, yiaddr)
             }
             DhcpState::Informing => self.validate_ack_informing(server_id, yiaddr),
-            _ => Ok(()),
+            _ => Err("No outstanding DHCP request for ACK"),
         }
     }
 
     /// OFFER / ACK の整合性を検証する
     pub(super) fn validate_offer_ack(
         &self,
+        current_state: DhcpState,
         msg_type: DhcpMessageType,
         header: &DhcpHeader,
         server_id: Ipv4Address,
     ) -> Result<(), &'static str> {
-        let current_state = match self.state.lock() {
-            Ok(g) => *g,
-            Err(_) => {
-                log::error!(
-                    "[NET] DHCP State lock poisoned (process_response) - cannot verify response"
-                );
-                return Err("State lock poisoned");
-            }
-        };
-
         if msg_type == DhcpMessageType::Offer && header.yiaddr() == Ipv4Address::new([0, 0, 0, 0]) {
             return Err("Missing yiaddr in Offer");
         }

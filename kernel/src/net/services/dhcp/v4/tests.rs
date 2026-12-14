@@ -536,6 +536,17 @@ pub async fn test_parse_t1_t2_and_timeout_transitions() {
         crate::net::runtime::manager::NetIfId(1),
         crate::net::l2::ethernet::MacAddress::ZERO,
     );
+    *client.state.lock().unwrap() = DhcpState::Requesting;
+    *client.offered_lease.lock().unwrap() = Some(DhcpLease {
+        ip_address: Ipv4Address::new([10, 0, 0, 8]),
+        subnet_mask: Ipv4Address::new([255, 255, 255, 0]),
+        gateway: None,
+        server_ip: Ipv4Address::new([10, 0, 0, 1]),
+        lease_time: 100,
+        t1: 30,
+        t2: 60,
+        obtained_at: 0,
+    });
     client.xid.store(0x1111_2222, Ordering::SeqCst);
 
     let mut buf = [0u8; DhcpHeader::SIZE + 64];
@@ -603,9 +614,88 @@ pub async fn test_parse_t1_t2_and_timeout_transitions() {
             // advance past T2 -> Rebinding
             assert!(client.check_timeout(61, 1).await);
             assert_eq!(client.state(), DhcpState::Rebinding);
+            assert!(client.check_timeout(100, 1).await);
+            assert_eq!(client.state(), DhcpState::Init);
+            assert!(
+                client
+                    .process_response_payload(response_payload(&buf), 101)
+                    .is_err()
+            );
+            assert!(client.lease().is_none());
         }
         _ => panic!("expected Ack"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn lease_deadline_withdraws_published_address_before_retries() {
+    use crate::net::runtime::{context::tests::runtime_fixture, manager};
+    use core::task::{Context, Poll, Waker};
+
+    let runtime = runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let id =
+        manager::register_interface_in(runtime, "lease", manager::PrimaryPreference::Auto).unwrap();
+    let config = crate::net::runtime::stack::NetworkConfig::default();
+    manager::set_interface_config_in(runtime, id, config).unwrap();
+    manager::set_interface_link_state_in(runtime, id, manager::LinkState::Up).unwrap();
+    let client = DhcpClient::new(runtime, id, config.mac);
+    let lease = DhcpLease {
+        ip_address: Ipv4Address::new([192, 168, 10, 10]),
+        subnet_mask: Ipv4Address::new([255, 255, 255, 0]),
+        gateway: None,
+        server_ip: Ipv4Address::new([192, 168, 10, 1]),
+        lease_time: 10,
+        t1: 5,
+        t2: 8,
+        obtained_at: 123,
+    };
+    let ack = || DhcpAckResult {
+        lease,
+        dns_servers: Vec::new(),
+        domain_name: None,
+    };
+    let address = || {
+        manager::get_interface_in(runtime, id)
+            .unwrap()
+            .unwrap()
+            .config
+            .unwrap()
+            .ipv4
+            .address
+    };
+    let poll_timeout = |now| {
+        let mut future = core::pin::pin!(client.check_timeout(now, 1000));
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+    };
+    for state in [
+        DhcpState::Bound,
+        DhcpState::Renewing,
+        DhcpState::Rebinding,
+        DhcpState::Informing,
+    ] {
+        *client.lease.lock().unwrap() = Some(lease);
+        *client.state.lock().unwrap() = state;
+        client.publish_ack(ack());
+        assert_eq!(address(), lease.ip_address);
+        assert_eq!(poll_timeout(10_123), Poll::Ready(true));
+        assert_eq!(client.state(), DhcpState::Init);
+        assert!(client.lease().is_none());
+        client.publish_ack(ack());
+        assert_eq!(address(), Ipv4Address::ANY);
+    }
+
+    *client.lease.lock().unwrap() = Some(lease);
+    *client.state.lock().unwrap() = DhcpState::Bound;
+    client.publish_ack(ack());
+    assert_eq!(poll_timeout(10_122), Poll::Ready(true));
+    assert_eq!(client.state(), DhcpState::Rebinding);
+    assert_eq!(address(), lease.ip_address);
+    assert_eq!(poll_timeout(10_124), Poll::Ready(true));
+    assert_eq!(address(), Ipv4Address::ANY);
 }
 
 #[cfg(test)]
@@ -643,6 +733,7 @@ pub fn test_build_lease_defaults_large_timers_without_overflow() {
     let lease = DhcpClient::build_lease(&header, &opts, 123);
 
     assert_eq!(lease.lease_time, u32::MAX);
+    assert!(!lease.is_expired(u64::MAX, 1));
     assert_eq!(lease.t1, u32::MAX / 2);
     assert_eq!(lease.t2, ((u32::MAX as u64 * 7) / 8) as u32);
     assert_eq!(lease.ip_address, Ipv4Address::new([10, 0, 0, 42]));

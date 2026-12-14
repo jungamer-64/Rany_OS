@@ -201,7 +201,7 @@ pub enum DhcpResponseResult {
 impl DhcpLease {
     pub fn is_expired(&self, current_tick: u64, tick_rate: u64) -> bool {
         let elapsed_secs = (current_tick.saturating_sub(self.obtained_at)) / tick_rate;
-        elapsed_secs > self.lease_time as u64
+        self.lease_time != u32::MAX && elapsed_secs >= u64::from(self.lease_time)
     }
 
     pub fn needs_renewal(&self, current_tick: u64, tick_rate: u64) -> bool {
