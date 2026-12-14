@@ -7,7 +7,7 @@ extern crate alloc;
 
 use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::command::CommandDispatch;
+use crate::net::runtime::command::{self, CommandDispatch};
 pub use crate::net::runtime::icmp::IcmpEchoResult;
 use crate::net::runtime::icmp::{EchoOwner, EchoWaiter, icmp_runtime_in};
 use core::future::Future;
@@ -21,19 +21,26 @@ use kernel_api::service::time::SleepFuture;
 ///
 /// ICMP Echoリクエストをイベントキュー経由で送信する。
 /// エグゼキュータが起動しているasyncコンテキストから呼び出す。
+/// 戻り値はキューが要求を受理したかどうかのみを示し、送信や応答の成功は保証しない。
 /// 応答を待機するには `ping_in(runtime, ...)` または `IcmpEchoFuture` を使用すること。
 pub fn enqueue_icmp_echo_in(runtime: NetRuntimeHandle, target: [u8; 4], seq: u16) -> bool {
-    let _ = crate::net::runtime::command::try_enqueue_command_in(
-        runtime,
-        crate::net::runtime::command::RuntimeCommand::Control(
-            crate::net::runtime::command::ControlCommand::IcmpEchoRequest {
-                target,
-                sequence: seq,
-                owner: None,
-            },
-        ),
-    );
-    true
+    enqueue_untracked_echo(target, seq, |request| {
+        command::try_enqueue_command_in(runtime, request).is_ok()
+    })
+}
+
+fn enqueue_untracked_echo(
+    target: [u8; 4],
+    sequence: u16,
+    enqueue: impl FnOnce(command::RuntimeCommand) -> bool,
+) -> bool {
+    enqueue(command::RuntimeCommand::Control(
+        command::ControlCommand::IcmpEchoRequest {
+            target,
+            sequence,
+            owner: None,
+        },
+    ))
 }
 
 pub(crate) fn notify_icmp_echo_reply_in(
@@ -209,6 +216,36 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn untracked_echo_reports_admission_without_a_command_worker() {
+        let runtime = runtime_fixture();
+        let cpu = runtime
+            .context()
+            .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
+            .unwrap();
+        let queue = &cpu.command_queue;
+        // The host has no global CurrentCpu. Select the fixture's only
+        // queue directly; the real admission and drain operations still run.
+        let enqueue = || enqueue_untracked_echo(PEER, 12, |command| queue.send(command));
+        assert!(enqueue());
+        queue.begin_drain();
+        assert!(!enqueue());
+        // The public path can also fail before queue selection if no CPU
+        // is available. Neither failure admits another request.
+        assert!(!enqueue_icmp_echo_in(runtime, PEER, 12));
+        assert!(matches!(
+            queue.recv(),
+            Some(command::RuntimeCommand::Control(
+                command::ControlCommand::IcmpEchoRequest {
+                    target: PEER,
+                    sequence: 12,
+                    owner: None,
+                }
+            ))
+        ));
+        assert!(queue.is_quiescent());
     }
 
     #[test]
