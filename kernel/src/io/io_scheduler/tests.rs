@@ -292,6 +292,40 @@ fn completion_wakes_only_the_current_observer() {
     assert_eq!(ready_result(&mut future), IoResult::Success(0));
 }
 
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn poll_snapshot_visits_every_queue_in_device_and_registration_order() {
+    struct OrderedPoller {
+        next: Arc<AtomicU32>,
+        ordinal: u32,
+    }
+    impl PollHandler for OrderedPoller {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        fn poll_completions(&self) -> Vec<DeviceCompletion> {
+            assert_eq!(self.next.fetch_add(1, Ordering::Relaxed), self.ordinal);
+            Vec::new()
+        }
+    }
+
+    let executor = PollingExecutor::new(registered_scheduler());
+    assert_eq!(executor.try_snapshot_handlers().unwrap().capacity(), 0);
+    let next = Arc::new(AtomicU32::new(0));
+    for (device, ordinal) in [(2, 2), (1, 0), (1, 1)] {
+        executor.register_handler(
+            DeviceId::Custom(device),
+            Arc::new(OrderedPoller {
+                next: next.clone(),
+                ordinal,
+            }),
+        );
+    }
+    executor.start();
+    assert_eq!(executor.poll_once(), 0);
+    assert_eq!(next.load(Ordering::Relaxed), 3);
+}
+
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 fn poll_callback_can_unregister_without_losing_completion() {

@@ -891,19 +891,31 @@ impl PollingExecutor {
         self.poll_round(PollOrigin::Standalone)
     }
 
+    fn try_snapshot_handlers(&self) -> Option<Vec<Arc<dyn PollHandler + Send + Sync>>> {
+        let groups = self
+            .poll_handlers
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        // One device can own several queue pollers. Size and copy under the
+        // same read guard, then drop it before any driver callback.
+        let count = groups
+            .values()
+            .try_fold(0usize, |total, group| total.checked_add(group.len()))?;
+        let mut handlers = Vec::new();
+        handlers.try_reserve_exact(count).ok()?;
+        for handler in groups.values().flatten() {
+            handlers.push(Arc::clone(handler));
+        }
+        Some(handlers)
+    }
+
     fn poll_round(&self, origin: PollOrigin) -> usize {
         if !self.active.load(Ordering::Acquire) {
             return 0;
         }
         let mut current_cpu = None;
-        let handlers: Vec<_> = self
-            .poll_handlers
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .values()
-            .flatten()
-            .cloned()
-            .collect();
+        // Defer polling as a unit on allocation failure, not retirement.
+        let handlers = self.try_snapshot_handlers().unwrap_or_default();
         let mut completed = 0;
         for handler in handlers {
             match handler.affinity() {
