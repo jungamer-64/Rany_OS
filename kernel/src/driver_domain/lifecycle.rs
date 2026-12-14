@@ -473,7 +473,7 @@ pub fn stop(id: DriverDomainId) -> Result<(), DriverDomainError> {
             });
         }
         stop_preflight(cell.state, &cell.driver_handles, observed)?;
-        let handles = cell.driver_handles.clone();
+        let handles = handle_snapshot(&cell.driver_handles)?;
         cell.transition_to(DriverDomainState::Stopping);
         Ok((handles, cell.domain_id))
     })??;
@@ -513,15 +513,20 @@ pub fn stop(id: DriverDomainId) -> Result<(), DriverDomainError> {
     Ok(())
 }
 
+fn handle_snapshot(source: &[DriverHandle]) -> Result<Vec<DriverHandle>, DriverDomainError> {
+    let mut handles = Vec::new();
+    handles
+        .try_reserve_exact(source.len())
+        .map_err(|_| DriverDomainError::OutOfMemory)?;
+    handles.extend_from_slice(source);
+    Ok(handles)
+}
+
 // Keep the live owner intact until each individual unload is acknowledged.
 fn unload_snapshot(
     cell: &DriverDomain,
 ) -> Result<(Vec<DriverHandle>, Option<CellId>, Option<DomainId>), DriverDomainError> {
-    let mut handles = Vec::new();
-    handles
-        .try_reserve_exact(cell.driver_handles.len())
-        .map_err(|_| DriverDomainError::OutOfMemory)?;
-    handles.extend_from_slice(&cell.driver_handles);
+    let handles = handle_snapshot(&cell.driver_handles)?;
     Ok((handles, cell.cell_id, cell.domain_id))
 }
 
