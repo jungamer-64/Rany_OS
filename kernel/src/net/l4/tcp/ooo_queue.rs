@@ -72,11 +72,14 @@ impl ConnectionOooQueue {
                 "[NET-TCP] overlapping OOO segment at seq {}, dropping the connection queue",
                 seq
             );
-            // Preserve the overlap policy for payloads. A repeated FIN
-            // at the same sequence cannot replace the original FIN's ACK.
-            let original = fin.and_then(|fin| self.fin_at(fin.seq));
-            self.clear();
-            self.fin = original;
+            // Drop overlapping payloads and release their permits. A
+            // duplicate ending at or before a queued FIN does not conflict
+            // with that FIN, even when this copy carries no FIN itself.
+            self.segments.clear();
+            self.fin = self.fin.filter(|original| {
+                !seq_before(original.seq, fragment_end)
+                    && fin.is_none_or(|repeat| repeat.seq == original.seq)
+            });
             return;
         }
 

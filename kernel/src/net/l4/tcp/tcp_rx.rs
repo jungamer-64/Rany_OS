@@ -2196,6 +2196,16 @@ fn tcp_header_bounds_exclude_frame_padding() {
 
 #[test]
 fn crossed_ooo_fin_keeps_its_ack_across_wrap_and_gap_fill() {
+    check_crossed_ooo_fin(false);
+}
+
+#[test]
+fn duplicate_payload_before_queued_fin_keeps_eof_and_original_ack() {
+    check_crossed_ooo_fin(true);
+}
+
+#[cfg(test)]
+fn check_crossed_ooo_fin(repeat_data: bool) {
     use crate::net::l4::test_support::packet_fixture_with_data;
     let runtime = crate::net::runtime::context::tests::runtime_fixture();
     let table = tcp_table_in(runtime);
@@ -2248,10 +2258,19 @@ fn crossed_ooo_fin_keeps_its_ack_across_wrap_and_gap_fill() {
         );
     };
     let flags = tcp_flags::ACK | tcp_flags::FIN;
-    // A two-byte gap precedes FIN. A repeat updates its ACK, then the
-    // gap-filler acknowledges our FIN. Neither owns the first FIN's ACK.
+    // A two-byte gap precedes FIN. Neither a duplicate nor the
+    // gap-filler acknowledging our FIN owns the first FIN's ACK.
     receive(0, original_ack, flags, None);
-    receive(0, local_fin.seq, flags, None);
+    if repeat_data {
+        // The same last byte arrives twice, without a second FIN. Even
+        // if the overlap discards both copies, the FIN is independent.
+        for _ in 0..2 {
+            let byte = PacketPayload::try_single(packet_fixture_with_data(b"b")).unwrap();
+            receive(u32::MAX, local_fin.seq, tcp_flags::ACK, Some(byte));
+        }
+    } else {
+        receive(0, local_fin.seq, flags, None);
+    }
     let body = PacketPayload::try_single(packet_fixture_with_data(b"ab")).unwrap();
     receive(
         u32::MAX - 1,
