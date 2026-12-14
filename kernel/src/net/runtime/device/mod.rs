@@ -1320,7 +1320,18 @@ pub fn port_stats_for_interface_in(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
 ) -> Option<NetPortStats> {
-    with_port_handle_in(runtime, if_id, |handle| handle.driver().stats())
+    with_port_handle_in(runtime, if_id, |handle| {
+        // The handle pins the adapter, not the driver's borrowed instance.
+        // Do not wait on stop or call the driver after admission closes.
+        let Some(guard) = handle.driver_gate.try_read() else {
+            return NetPortStats::default();
+        };
+        let _driver_guard = guard.unwrap_or_else(|error| error.into_inner());
+        if !handle.lifecycle().accepts_events() {
+            return NetPortStats::default();
+        }
+        handle.driver().stats()
+    })
 }
 
 pub fn list_port_ids_in(runtime: NetRuntimeHandle) -> Vec<NetPortId> {
@@ -1393,6 +1404,16 @@ pub(crate) mod qemu_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn stats_admission_closes_when_port_shutdown_begins() {
+        assert!(PortLifecycle::Starting.accepts_events());
+        assert!(PortLifecycle::Running.accepts_events());
+        assert!(!PortLifecycle::Stopping.accepts_events());
+        assert!(!PortLifecycle::StopFailed.accepts_events());
+        assert!(!PortLifecycle::Stopped.accepts_events());
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
