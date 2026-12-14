@@ -81,10 +81,26 @@ impl<T, const N: usize> ReclaimSlots<T, N> {
             consumer: AtomicU64::new(0),
         }
     }
+    /// Preserve the rotating first choice, but spread the bounded retries
+    /// across the pool instead of probing only its immediate neighbours.
+    fn probe_indices(ticket: u64) -> impl ExactSizeIterator<Item = usize> {
+        let start = ticket as usize % N;
+        let probes = N.min(MAX_PROBES);
+        (0..probes).map(move |offset| {
+            // floor(offset * N / probes) is below N. Split N first so the
+            // remainder product is below 64² and neither product overflows.
+            let delta = (N / probes) * offset + (N % probes) * offset / probes;
+            let to_end = N - start;
+            if delta >= to_end {
+                delta - to_end
+            } else {
+                start + delta
+            }
+        })
+    }
     fn reserve(&self) -> Option<SlotReservation<'_, T, N>> {
-        let start = self.producer.fetch_add(1, Ordering::Relaxed) as usize % N;
-        for offset in 0..N.min(MAX_PROBES) {
-            let index = (start + offset) % N;
+        let ticket = self.producer.fetch_add(1, Ordering::Relaxed);
+        for index in Self::probe_indices(ticket) {
             if self.slots[index]
                 .state
                 .compare_exchange(EMPTY, RESERVED, Ordering::Acquire, Ordering::Relaxed)
@@ -271,5 +287,28 @@ pub fn zombie_stats() -> ZombieQueueStats {
         admission_refused: REJECTED.load(Ordering::Relaxed),
     }
 }
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn retirement_probes_cover_the_pool_across_successive_start_positions() {
+    // Check only the index projection, without reserving production slots.
+    type Pool = ReclaimSlots<(), DMA_RETIREMENT_CAPACITY>;
+    let mut seen = [false; DMA_RETIREMENT_CAPACITY];
+    for ticket in 0..DMA_RETIREMENT_CAPACITY.div_ceil(MAX_PROBES) {
+        let indices = Pool::probe_indices(ticket as u64);
+        assert_eq!(indices.len(), MAX_PROBES);
+        for index in indices {
+            assert!(!seen[index]);
+            seen[index] = true;
+        }
+    }
+    assert!(seen.into_iter().all(|visited| visited));
+    assert!(
+        ReclaimSlots::<(), 96>::probe_indices(95)
+            .take(5)
+            .eq([95, 0, 2, 3, 5])
+    );
+    assert!(ReclaimSlots::<(), 3>::probe_indices(2).eq([2, 0, 1]));
+}
+
 #[cfg(test)]
 mod tests;
