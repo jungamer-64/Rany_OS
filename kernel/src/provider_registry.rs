@@ -620,16 +620,28 @@ mod tests {
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     fn unregister_driver_only_removes_matching_owner() {
         let registry = ProviderRegistry::new();
-        let handle = DriverHandle::from_index(42);
-        let registered = registry.insert_or_replace(
-            ProviderOwner::Driver(handle),
-            ProviderKind::Time,
-            ProviderRef::Time(&FAKE_TIME),
-        );
-        assert!(registry.contains(registered));
+        let a = DriverHandle::from_index(42);
+        let b = DriverHandle::from_index(43);
+        let builtin = registry.register_builtin_time(&FakeTime);
+        let a_time = registry.register_driver_time(a, &FakeTime);
+        let b_time = registry.register_driver_time(b, &FakeTime);
+        let a_storage = registry.register_driver_storage(a, &FakeStorage);
+        assert_ne!(a_time, a_storage);
+        for handle in [builtin, a_time, b_time, a_storage] {
+            assert!(registry.contains(handle));
+        }
 
-        registry.unregister_driver(handle);
+        // Stop and removal can both retire the same owner's providers.
+        for _ in 0..2 {
+            registry.unregister_driver(a);
+            assert!(!registry.contains(a_time));
+            assert!(!registry.contains(a_storage));
+            assert!(registry.contains(b_time));
+            assert!(registry.contains(builtin));
+        }
 
-        assert!(!registry.contains(registered));
+        registry.unregister_driver(b);
+        assert!(!registry.contains(b_time));
+        assert!(registry.contains(builtin));
     }
 }
