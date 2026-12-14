@@ -441,14 +441,16 @@ fn start_inner(
     Ok(result)
 }
 
-// Startup and restart both resume probe_and_start on the first retained handle.
-fn startup_owner(
+// Startup resumes the first handle; restart removal erases each acknowledged
+// handle, leaving the first outstanding removal at the head.
+fn stop_owner(
     phase: DriverDomainState,
     handles: &[DriverHandle],
 ) -> Option<(DriverDomainState, DriverHandle)> {
+    use super::RestartPhase;
     match phase {
         DriverDomainState::Starting
-        | DriverDomainState::Restarting(super::RestartPhase::Starting) => {
+        | DriverDomainState::Restarting(RestartPhase::Starting | RestartPhase::Removing) => {
             Some((phase, *handles.first()?))
         }
         _ => None,
@@ -460,9 +462,16 @@ fn stop_preflight(
     handles: &[DriverHandle],
     observed: Option<(DriverDomainState, DriverHandle, DriverState)>,
 ) -> Result<(), DriverDomainError> {
-    if let Some((owner_phase, handle, DriverState::Probing | DriverState::Starting)) = observed
-        && startup_owner(phase, handles) == Some((owner_phase, handle))
-    {
+    let Some((owner_phase, handle, state)) = observed else {
+        return Ok(());
+    };
+    let pending = match owner_phase {
+        DriverDomainState::Restarting(super::RestartPhase::Removing) => {
+            state == DriverState::Removing
+        }
+        _ => matches!(state, DriverState::Probing | DriverState::Starting),
+    };
+    if pending && stop_owner(phase, handles) == Some((owner_phase, handle)) {
         return Err(DriverDomainError::DriverOperation(DriverError::Busy {
             operation: DriverOperation::Stop,
         }));
@@ -476,8 +485,8 @@ fn stop_preflight(
 /// 2. DomainをStopped状態に
 /// 3. DriverCellをStopped状態に
 ///
-/// If the current startup owner still has a pending probe or start, Busy(Stop)
-/// leaves that owner able to collect its result. The caller must retry stop.
+/// Busy(Stop) leaves a pending startup or restart removal with its current
+/// owner to collect the result. The caller must retry stop.
 pub fn stop(id: DriverDomainId) -> Result<(), DriverDomainError> {
     let manager = driver_domain_manager();
     let _invocation = manager.reserve_call(id, super::LifecycleOperation::Stop)?;
@@ -486,7 +495,7 @@ pub fn stop(id: DriverDomainId) -> Result<(), DriverDomainError> {
     // Release the cell lock before consulting the driver registry. A fault can
     // still change the cell phase while the stop invocation is reserved.
     let observed = manager
-        .with_cell(id, |cell| startup_owner(cell.state, &cell.driver_handles))?
+        .with_cell(id, |cell| stop_owner(cell.state, &cell.driver_handles))?
         .and_then(|(phase, handle)| registry.state(handle).map(|state| (phase, handle, state)));
 
     // 状態チェック
@@ -804,13 +813,10 @@ fn stop_preflight_preserves_uncollected_startup_owners() {
     let other = DriverHandle::from_index(4);
     let starting = DriverDomainState::Starting;
     let restarting = DriverDomainState::Restarting(super::RestartPhase::Starting);
-    assert_eq!(startup_owner(DriverDomainState::Faulted, &[handle]), None);
+    assert_eq!(stop_owner(DriverDomainState::Faulted, &[handle]), None);
     for (phase, changed) in [(starting, restarting), (restarting, starting)] {
-        assert_eq!(
-            startup_owner(phase, &[handle, other]),
-            Some((phase, handle))
-        );
-        assert_eq!(startup_owner(phase, &[]), None);
+        assert_eq!(stop_owner(phase, &[handle, other]), Some((phase, handle)));
+        assert_eq!(stop_owner(phase, &[]), None);
         for state in [DriverState::Probing, DriverState::Starting] {
             let observed = Some((phase, handle, state));
             assert!(matches!(
@@ -823,9 +829,38 @@ fn stop_preflight_preserves_uncollected_startup_owners() {
             assert!(stop_preflight(changed, &[handle], observed).is_ok());
             assert!(stop_preflight(DriverDomainState::Faulted, &[handle], observed).is_ok());
         }
-        for state in [DriverState::Running, DriverState::Error] {
+        for state in [
+            DriverState::Running,
+            DriverState::Error,
+            DriverState::Removing,
+        ] {
             assert!(stop_preflight(phase, &[handle], Some((phase, handle, state))).is_ok());
         }
         assert!(stop_preflight(phase, &[handle], None).is_ok());
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn stop_preflight_preserves_pending_restart_removal() {
+    let handle = DriverHandle::from_index(3);
+    let other = DriverHandle::from_index(4);
+    let phase = DriverDomainState::Restarting(super::RestartPhase::Removing);
+    let observed = Some((phase, handle, DriverState::Removing));
+    assert_eq!(stop_owner(phase, &[handle, other]), Some((phase, handle)));
+    assert!(matches!(
+        stop_preflight(phase, &[handle, other], observed),
+        Err(DriverDomainError::DriverOperation(DriverError::Busy {
+            operation: DriverOperation::Stop
+        }))
+    ));
+    assert!(stop_preflight(phase, &[other, handle], observed).is_ok());
+    assert!(stop_preflight(DriverDomainState::Faulted, &[handle], observed).is_ok());
+    for state in [
+        DriverState::Probing,
+        DriverState::Starting,
+        DriverState::Stopped,
+    ] {
+        assert!(stop_preflight(phase, &[handle], Some((phase, handle, state))).is_ok());
     }
 }
