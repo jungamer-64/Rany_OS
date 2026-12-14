@@ -123,7 +123,7 @@ impl RouteFlags {
 
 /// A lease replaces all of its options, including omitted options. Share the
 /// bounded set with readers so topology snapshots never copy search strings.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LeaseDns<A> {
     pub servers: Vec<A>,
     pub domains: Vec<DnsNormalizedName>,
@@ -229,6 +229,9 @@ pub(crate) struct NetworkManager {
     routes_v6: Vec<Ipv6Route>,
     next_if_id: Option<u16>,
     primary: Option<NetIfId>,
+    // Distinguish DNS ownership changes even if the same settings return
+    // between two queries. Unrelated route maintenance is not a DNS change.
+    dns_revision: u64,
 }
 
 impl NetworkManager {
@@ -239,6 +242,7 @@ impl NetworkManager {
             routes_v6: Vec::new(),
             next_if_id: Some(0),
             primary: None,
+            dns_revision: 0,
         }
     }
 
@@ -375,6 +379,16 @@ impl NetworkManager {
             } else {
                 Ipv6Discovery::default()
             };
+        }
+        if self.primary == Some(if_id)
+            && iface.config.is_some_and(|old| {
+                old.mac != config.mac
+                    || old.ipv4.address != config.ipv4.address
+                    || old.ipv4.dns != config.ipv4.dns
+                    || old.ipv6.is_some() != config.ipv6.is_some()
+            })
+        {
+            self.dns_revision = self.dns_revision.wrapping_add(1);
         }
         if iface.config.map(|old| (old.mac, old.ipv4)) != Some((config.mac, config.ipv4)) {
             iface.dhcp_v4 = None;
@@ -900,22 +914,19 @@ fn mutate_topology_in<F, R>(runtime: NetRuntimeHandle, f: F) -> Result<R, Networ
 where
     F: FnOnce(&mut NetworkManager) -> Result<(R, TopologyChange), NetworkError>,
 {
-    let (result, revision) = match manager_slot_in(runtime).lock() {
-        Ok(mut guard) => {
-            let manager = guard.as_mut().ok_or(NetworkError::Unknown)?;
-            let (result, change) = f(manager)?;
-            let revision = matches!(change, TopologyChange::Changed)
-                .then(|| record_interface_topology_change(runtime));
-            (result, revision)
+    let (result, revision) = {
+        let mut guard = manager_slot_in(runtime)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let manager = guard.as_mut().ok_or(NetworkError::Unknown)?;
+        let previous = manager.primary;
+        let (result, change) = f(manager)?;
+        if previous != manager.primary {
+            manager.dns_revision = manager.dns_revision.wrapping_add(1);
         }
-        Err(poisoned) => {
-            let mut manager_opt = poisoned.into_inner();
-            let manager = manager_opt.as_mut().ok_or(NetworkError::Unknown)?;
-            let (result, change) = f(manager)?;
-            let revision = matches!(change, TopologyChange::Changed)
-                .then(|| record_interface_topology_change(runtime));
-            (result, revision)
-        }
+        let revision = matches!(change, TopologyChange::Changed)
+            .then(|| record_interface_topology_change(runtime));
+        (result, revision)
     };
     if let Some(revision) = revision {
         publish_interface_topology_change(runtime, revision);
@@ -936,6 +947,10 @@ pub fn unregister_interface_in(
         };
         Ok((removed, change))
     })
+}
+
+pub(crate) fn dns_revision_in(runtime: NetRuntimeHandle) -> Option<u64> {
+    with_manager_in(runtime, |manager| manager.dns_revision).ok()
 }
 
 /// Read the current owner and both lease families under one topology lock.
@@ -974,8 +989,13 @@ pub(crate) fn apply_dhcp_ipv4_in(
             .dhcp_v4
             .as_ref()
             .map_or(config.ipv4, |lease| lease.previous);
+        let changed_dns = manager.primary == Some(if_id)
+            && iface.dhcp_v4.as_ref().is_none_or(|lease| lease.dns != dns);
         config.ipv4 = ipv4;
         let change = manager.set_interface_config(if_id, config)?;
+        if changed_dns {
+            manager.dns_revision = manager.dns_revision.wrapping_add(1);
+        }
         manager
             .interfaces
             .get_mut(&if_id)
@@ -1002,6 +1022,9 @@ pub(crate) fn withdraw_dhcp_ipv4_in(
         let Some(lease) = iface.dhcp_v4.take() else {
             return Ok(((), TopologyChange::Unchanged));
         };
+        if manager.primary == Some(if_id) {
+            manager.dns_revision = manager.dns_revision.wrapping_add(1);
+        }
         config.ipv4 = lease.previous;
         Ok(((), manager.set_interface_config(if_id, config)?))
     })

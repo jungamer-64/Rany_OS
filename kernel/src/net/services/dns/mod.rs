@@ -11,6 +11,7 @@ use crate::net::runtime::NetRuntimeHandle;
 use crate::sync::PoisonLock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -456,11 +457,21 @@ struct DnsCacheEntry<A> {
     expires_at_tick: u64,
 }
 
+/// One immutable view per resolution, including suffix retries and TCP
+/// fallback. The revision distinguishes a return to an earlier primary.
+#[derive(Debug, PartialEq, Eq)]
+struct ResolverPolicy {
+    revision: Option<u64>,
+    servers: Vec<DnsServerAddr>,
+    domains: Vec<DnsNormalizedName>,
+}
+
 /// TTL-bounded cache of decoded DNS address answers.
 ///
 /// Admission evicts expired entries first and then the entry closest to
 /// expiry, so the cache never exceeds [`DnsCache::MAX_ENTRIES`].
 pub struct DnsCache<A> {
+    policy: Option<Arc<ResolverPolicy>>,
     entries: BTreeMap<DnsNormalizedName, DnsCacheEntry<A>>,
     tick_rate: u64,
 }
@@ -471,17 +482,31 @@ impl<A: Copy> DnsCache<A> {
 
     pub const fn new(tick_rate: u64) -> Self {
         Self {
+            policy: None,
             entries: BTreeMap::new(),
             tick_rate,
         }
     }
 
+    /// Only a new request can rotate the active view. An old completion
+    /// must never evict a newer answer, including by returning TTL zero.
+    fn select_policy(&mut self, policy: &Arc<ResolverPolicy>) {
+        if self.policy.as_deref() != Some(policy) {
+            self.entries.clear();
+            self.policy = Some(policy.clone());
+        }
+    }
+
     /// Returns the live answer for `key`, if any.
-    pub fn lookup(
+    fn lookup(
         &self,
+        policy: &ResolverPolicy,
         key: &DnsNormalizedName,
         current_tick: u64,
     ) -> Option<&DnsCachedAnswer<A>> {
+        if self.policy.as_deref() != Some(policy) {
+            return None;
+        }
         self.entries
             .get(key)
             .filter(|entry| entry.expires_at_tick > current_tick)
@@ -490,13 +515,17 @@ impl<A: Copy> DnsCache<A> {
 
     /// Stores `answer` for `ttl_secs`. A zero TTL is not cached (RFC 1035
     /// Section 3.2.1).
-    pub fn insert(
+    fn insert(
         &mut self,
+        policy: &ResolverPolicy,
         key: DnsNormalizedName,
         answer: DnsCachedAnswer<A>,
         ttl_secs: u32,
         current_tick: u64,
     ) {
+        if self.policy.as_deref() != Some(policy) {
+            return;
+        }
         if ttl_secs == 0 {
             self.entries.remove(&key);
             return;
@@ -531,8 +560,14 @@ impl<A: Copy> DnsCache<A> {
             .retain(|_, entry| entry.expires_at_tick > current_tick);
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
+    fn live_len(&self, policy: &ResolverPolicy, now: u64) -> usize {
+        if self.policy.as_deref() != Some(policy) {
+            return 0;
+        }
+        self.entries
+            .values()
+            .filter(|entry| entry.expires_at_tick > now)
+            .count()
     }
 }
 
@@ -602,6 +637,8 @@ pub(crate) fn compare_dns_name_view_to_owned(
 
 /// DNSクライアント
 pub struct DnsClient {
+    /// Serialize sampling and both family rotations. Never held across await.
+    policy_selection: PoisonLock<()>,
     /// Runtime that owns this DNS client.
     runtime: NetRuntimeHandle,
     /// IPv4 DNSサーバーアドレス

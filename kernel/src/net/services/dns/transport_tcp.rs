@@ -14,6 +14,7 @@ impl DnsClient {
         server: DnsServerAddr,
         mut name: DnsNameOwned,
         qtype: DnsQueryType,
+        policy: &ResolverPolicy,
     ) -> Result<DnsResponseView, (DnsNameOwned, &'static str)> {
         let dest = Self::udp_addr_for_server(server);
         let id = match self.next_query_id() {
@@ -21,7 +22,9 @@ impl DnsClient {
             Err(error) => return Err((name, error)),
         };
         for _ in 0..DNS_MAX_RETRIES {
-            if !server.is_live(self.runtime) {
+            if !server.is_live(self.runtime)
+                || !self.policy_is_current(policy, crate::task::current_tick())
+            {
                 return Err((name, "DNS server no longer active"));
             }
             let payload = match self.build_query_payload_for_name_with_id(&name, qtype, id) {
@@ -53,6 +56,7 @@ impl DnsClient {
                             id,
                             name: &*question_name,
                             kind: qtype,
+                            policy,
                         };
                         match self.parse_reply(packet, &question) {
                             DnsReply::Unrelated => {}
@@ -67,7 +71,7 @@ impl DnsClient {
                     return result.map_err(|_| (name, "DNS answer rejected"));
                 }
                 TimeoutResult::Completed(Ok(DnsReply::Truncated)) => {
-                    return self.query_tcp(server, name, qtype).await;
+                    return self.query_tcp(server, name, qtype, policy).await;
                 }
                 TimeoutResult::Completed(Err(
                     crate::net::types::NetworkError::ResourceExhausted,
@@ -91,6 +95,7 @@ impl DnsClient {
         server: DnsServerAddr,
         name: DnsNameOwned,
         qtype: DnsQueryType,
+        policy: &ResolverPolicy,
     ) -> Result<DnsResponseView, (DnsNameOwned, &'static str)> {
         async fn read_exact_payload(
             connection: &mut crate::net::l4::tcp::TcpConnection,
@@ -145,7 +150,9 @@ impl DnsClient {
 
         let dest = Self::endpoint_addr_for_server(server);
 
-        if !server.is_live(self.runtime) {
+        if !server.is_live(self.runtime)
+            || !self.policy_is_current(policy, crate::task::current_tick())
+        {
             return Err((name, "DNS server no longer active"));
         }
         let connection =
@@ -212,6 +219,7 @@ impl DnsClient {
             id: query_id,
             name: &name,
             kind: qtype,
+            policy,
         };
         match self.parse_reply(msg_data, &question) {
             DnsReply::Answer(Ok(response)) => Ok(response),

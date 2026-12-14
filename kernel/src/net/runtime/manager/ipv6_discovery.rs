@@ -353,6 +353,16 @@ impl NetworkManager {
         if routes_changed {
             Self::replace_ipv6_routes(&mut self.routes_v6, if_id, config, &state);
         }
+        // Compare at the new time so renewing a still-live advertisement
+        // does not flush caches, but reviving an expired one changes ownership.
+        if old
+            .advertised_dns(state.now)
+            .ne(state.advertised_dns(state.now))
+            || (self.primary == Some(if_id)
+                && old.lease_dns(state.now) != state.lease_dns(state.now))
+        {
+            self.dns_revision = self.dns_revision.wrapping_add(1);
+        }
         interface.ipv6_discovery = state;
         if routes_changed {
             self.sort_ipv6_routes();

@@ -84,16 +84,45 @@ impl DnsClient {
         servers
     }
 
+    pub(super) fn sample_policy(&self, now: u64) -> Option<ResolverPolicy> {
+        let revision = manager::dns_revision_in(self.runtime);
+        let primary = manager::primary_services_in(self.runtime, now);
+        let policy = ResolverPolicy {
+            revision,
+            servers: self.resolver_servers(primary.as_ref(), now),
+            domains: Self::search_domains_snapshot(primary.as_ref()),
+        };
+        // Do not publish a mixed view if topology changed between the
+        // primary and advertised-server reads.
+        (revision == manager::dns_revision_in(self.runtime)).then_some(policy)
+    }
+
+    pub(super) fn resolver_policy(&self) -> Option<Arc<ResolverPolicy>> {
+        // Serialize *before* reading the clock and topology. Otherwise a
+        // suspended reader can rotate both caches back to an older view.
+        // Manager and manual locks are released before taking cache locks.
+        let _selection = self.policy_selection.lock().ok()?;
+        let policy = Arc::new(self.sample_policy(crate::task::current_tick())?);
+        if let Ok(mut cache) = self.ipv4_cache.lock() {
+            cache.select_policy(&policy);
+        }
+        if let Ok(mut cache) = self.ipv6_cache.lock() {
+            cache.select_policy(&policy);
+        }
+        Some(policy)
+    }
+
+    pub(super) fn policy_is_current(&self, policy: &ResolverPolicy, now: u64) -> bool {
+        self.sample_policy(now).as_ref() == Some(policy)
+    }
+
     pub(super) async fn query_internal_name(
         &self,
         name: DnsNameOwned,
         qtype: DnsQueryType,
     ) -> Result<DnsResponseView, &'static str> {
-        let now = crate::task::current_tick();
-        let primary = manager::primary_services_in(self.runtime, now);
-        let servers = self.resolver_servers(primary.as_ref(), now);
-        self.query_servers_with_failover(&servers, name, qtype)
-            .await
+        let policy = self.resolver_policy().ok_or("DNS settings changed")?;
+        self.query_servers_with_failover(&policy, name, qtype).await
     }
 
     fn bind_udp_socket(
@@ -106,17 +135,17 @@ impl DnsClient {
 
     pub(super) async fn query_servers_with_failover(
         &self,
-        servers: &[DnsServerAddr],
+        policy: &ResolverPolicy,
         name: DnsNameOwned,
         qtype: DnsQueryType,
     ) -> Result<DnsResponseView, &'static str> {
-        if servers.is_empty() {
+        if policy.servers.is_empty() {
             return Err("No DNS server configured");
         }
         let mut last_error = "DNS query timed out";
         let mut retained_name = name;
 
-        for &server in servers {
+        for &server in &policy.servers {
             let socket = match self.bind_udp_socket(server.scope()) {
                 Ok(socket) => socket,
                 Err(error) => {
@@ -125,10 +154,13 @@ impl DnsClient {
                 }
             };
             match self
-                .query_single_server(&socket, server, retained_name, qtype)
+                .query_single_server(&socket, server, retained_name, qtype, policy)
                 .await
             {
-                Ok(response) => return Ok(response),
+                Ok(response) if self.policy_is_current(policy, crate::task::current_tick()) => {
+                    return Ok(response);
+                }
+                Ok(_) => return Err("DNS settings changed"),
                 Err((name, err)) => {
                     retained_name = name;
                     last_error = err;
@@ -158,6 +190,127 @@ mod tests {
         m::set_interface_config_in(runtime, id, config).unwrap();
         m::set_interface_link_state_in(runtime, id, m::LinkState::Up).unwrap();
         id
+    }
+
+    #[test]
+    fn dns_cache_rejects_late_answers_after_primary_aba_and_override() {
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        m::init_network_manager_in(runtime);
+        let client = DnsClient::new(runtime, 1000);
+        let ip = Ipv4Address::new([192, 0, 2, 1]);
+        let config = Ipv4Config {
+            dns: Some(ip),
+            ..Ipv4Config::default()
+        };
+        let a = add(runtime, "first", config);
+        let b = add(runtime, "second", config);
+        let name = DnsNormalizedName::parse_ascii("host.test").unwrap();
+        let old = client.resolver_policy().unwrap();
+        {
+            let mut cache = client
+                .ipv4_cache
+                .lock()
+                .unwrap_or_else(|_| panic!("DNS cache lock poisoned"));
+            cache.insert(
+                &old,
+                name.clone(),
+                DnsCachedAnswer::Positive(alloc::vec![ip]),
+                1,
+                100,
+            );
+            assert!(matches!(
+                cache.lookup(&old, &name, 1099),
+                Some(DnsCachedAnswer::Positive(_))
+            ));
+            assert!(cache.lookup(&old, &name, 1100).is_none());
+        }
+        client
+            .ipv6_cache
+            .lock()
+            .unwrap_or_else(|_| panic!("DNS cache lock poisoned"))
+            .insert(&old, name.clone(), DnsCachedAnswer::Negative, 60, 100);
+        m::set_primary_interface_in(runtime, b).unwrap();
+        m::set_primary_interface_in(runtime, a).unwrap();
+        let new = client.resolver_policy().unwrap();
+        assert_eq!(old.servers, new.servers);
+        assert!(!client.policy_is_current(&old, 101));
+        assert!(
+            client
+                .ipv6_cache
+                .lock()
+                .unwrap_or_else(|_| panic!("DNS cache lock poisoned"))
+                .lookup(&new, &name, 101)
+                .is_none()
+        );
+        {
+            let mut cache = client
+                .ipv4_cache
+                .lock()
+                .unwrap_or_else(|_| panic!("DNS cache lock poisoned"));
+            assert!(cache.lookup(&new, &name, 101).is_none());
+            cache.insert(&new, name.clone(), DnsCachedAnswer::Negative, 60, 101);
+            for ttl in [0, 60] {
+                cache.insert(
+                    &old,
+                    name.clone(),
+                    DnsCachedAnswer::Positive(alloc::vec![ip]),
+                    ttl,
+                    102,
+                );
+            }
+            assert!(matches!(
+                cache.lookup(&new, &name, 102),
+                Some(DnsCachedAnswer::Negative)
+            ));
+        }
+        client.add_ipv4_server(ip);
+        let manual = client.resolver_policy().unwrap();
+        assert_ne!(new.servers, manual.servers);
+        assert!(
+            client
+                .ipv4_cache
+                .lock()
+                .unwrap_or_else(|_| panic!("DNS cache lock poisoned"))
+                .lookup(&manual, &name, 103)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dns_policy_tracks_secondary_rdnss_expiry_and_link_reuse() {
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        m::init_network_manager_in(runtime);
+        let client = DnsClient::new(runtime, 1000);
+        let _primary = add(runtime, "first", Ipv4Config::default());
+        let second = add(runtime, "second", Ipv4Config::default());
+        let server = Ipv6Address::from_eui64(&[2, 1, 2, 3, 4, 5]);
+        let router = Ipv6Address::from_eui64(&[4, 1, 2, 3, 4, 5]);
+        let announce = |now| {
+            m::learn_ipv6_ra_in(
+                runtime,
+                second,
+                router,
+                0,
+                &[NdpOption::RecursiveDnsServer {
+                    lifetime: 1,
+                    servers: alloc::vec![server],
+                }],
+                now,
+            )
+            .unwrap()
+        };
+        announce(100);
+        let old = client.sample_policy(100).unwrap();
+        announce(200);
+        assert!(client.policy_is_current(&old, 1199));
+        assert!(!client.policy_is_current(&old, 1200));
+        announce(1300);
+        let revived = client.sample_policy(1300).unwrap();
+        assert_ne!(old, revived);
+        m::set_interface_link_state_in(runtime, second, m::LinkState::Down).unwrap();
+        m::set_interface_link_state_in(runtime, second, m::LinkState::Up).unwrap();
+        announce(1400);
+        assert!(!client.policy_is_current(&revived, 1400));
     }
 
     #[test]

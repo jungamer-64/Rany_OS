@@ -36,6 +36,7 @@ pub(super) struct DnsQuestion<'a> {
     pub(super) id: u16,
     pub(super) name: &'a DnsNameOwned,
     pub(super) kind: DnsQueryType,
+    pub(super) policy: &'a ResolverPolicy,
 }
 
 pub(super) enum DnsReply {
@@ -84,7 +85,7 @@ impl DnsClient {
         DnsReply::Answer(self.parse_matched_response(
             payload,
             crate::task::current_tick(),
-            question.name,
+            question,
             reply.flags,
             reply.answer_offset,
         ))
@@ -93,7 +94,7 @@ impl DnsClient {
     fn handle_response_code_payload(
         &self,
         flags: u16,
-        expected_name: &DnsNameOwned,
+        question: &DnsQuestion<'_>,
         current_tick: u64,
     ) -> Result<(), DnsResponseCode> {
         let rcode = DnsResponseCode::from_u8((flags & 0x0F) as u8);
@@ -102,7 +103,7 @@ impl DnsClient {
         }
 
         self.stats.errors.fetch_add(1, Ordering::Relaxed);
-        self.cache_negative_response_for_name(expected_name, rcode, current_tick);
+        self.cache_negative_response_for_name(question.policy, question.name, rcode, current_tick);
         Err(rcode)
     }
 
@@ -168,7 +169,7 @@ impl DnsClient {
         &self,
         payload: PacketPayload,
         current_tick: u64,
-        expected_name: &DnsNameOwned,
+        question: &DnsQuestion<'_>,
         flags: u16,
         mut offset: usize,
     ) -> Result<DnsResponseView, DnsResponseCode> {
@@ -184,7 +185,7 @@ impl DnsClient {
         for _ in 0..counts.nscount + counts.arcount {
             self.parse_record_header_payload(&payload, &view, &mut offset)?;
         }
-        self.handle_response_code_payload(flags, expected_name, current_tick)?;
+        self.handle_response_code_payload(flags, question, current_tick)?;
         self.stats
             .responses_received
             .fetch_add(1, Ordering::Relaxed);
@@ -388,6 +389,7 @@ mod tests {
     #[test]
     fn dns_reply_requires_complete_declared_sections_before_cache_admission() {
         let client = DnsClient::new(crate::net::runtime::context::tests::runtime_fixture(), 1000);
+        let policy = client.resolver_policy().unwrap();
         let name_data = payload(b"host");
         let name = DnsNameOwned {
             labels: alloc::vec![PayloadRange::checked(&name_data, 0, 4).expect("label")],
@@ -397,6 +399,7 @@ mod tests {
             id: 0x0123,
             name: &name,
             kind: DnsQueryType::A,
+            policy: &policy,
         };
         let base = &[
             1, 0x23, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 4, b'h', b'o', b's', b't', 0, 0, 1, 0, 1,
@@ -436,7 +439,45 @@ mod tests {
     }
 
     #[test]
+    fn late_nxdomain_cannot_populate_either_family_after_dns_change() {
+        let client = DnsClient::new(crate::net::runtime::context::tests::runtime_fixture(), 1000);
+        let data = payload(b"host");
+        let name = DnsNameOwned {
+            labels: alloc::vec![PayloadRange::checked(&data, 0, 4).unwrap()],
+            payload: data,
+        };
+        let old = client.resolver_policy().unwrap();
+        let reply = |policy: &ResolverPolicy| {
+            let question = DnsQuestion {
+                id: 0x0123,
+                name: &name,
+                kind: DnsQueryType::A,
+                policy,
+            };
+            let response = &[
+                1, 0x23, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0, 4, b'h', b'o', b's', b't', 0, 0, 1, 0,
+                1,
+            ];
+            assert!(matches!(
+                client.parse_reply(payload(response), &question),
+                DnsReply::Answer(Err(DnsResponseCode::NameError))
+            ));
+        };
+        reply(&old);
+        assert_eq!(client.cache_len(), (1, 1));
+        client.add_ipv4_server(Ipv4Address::new([192, 0, 2, 53]));
+        let current = client.resolver_policy().unwrap();
+        assert_eq!(client.cache_len(), (0, 0));
+        reply(&old);
+        assert_eq!(client.cache_len(), (0, 0));
+        reply(&current);
+        assert_eq!(client.cache_len(), (1, 1));
+    }
+
+    #[test]
     fn dns_reply_requires_matching_transaction_and_question() {
+        let client = DnsClient::new(crate::net::runtime::context::tests::runtime_fixture(), 1000);
+        let policy = client.resolver_policy().unwrap();
         let name_data = payload(b"host");
         let labels = alloc::vec![PayloadRange::checked(&name_data, 0, 4).expect("label")];
         let name = DnsNameOwned {
@@ -447,6 +488,7 @@ mod tests {
             id: 0x0123,
             name: &name,
             kind: DnsQueryType::A,
+            policy: &policy,
         };
 
         let response =

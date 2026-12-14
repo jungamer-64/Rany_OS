@@ -43,13 +43,14 @@ enum CacheLookup<A> {
 
 fn lookup_cached<A: Copy>(
     cache: &PoisonLock<DnsCache<A>>,
+    policy: &ResolverPolicy,
     key: &DnsNormalizedName,
     current_tick: u64,
 ) -> CacheLookup<A> {
     let Ok(cache) = cache.lock() else {
         return CacheLookup::Miss;
     };
-    match cache.lookup(key, current_tick) {
+    match cache.lookup(policy, key, current_tick) {
         Some(DnsCachedAnswer::Positive(addresses)) => addresses
             .first()
             .copied()
@@ -132,14 +133,19 @@ fn chain_addresses<A>(
 /// reached none, and returns the first address.
 fn admit_answer<A: Copy>(
     cache: &PoisonLock<DnsCache<A>>,
+    policy: &ResolverPolicy,
     key: DnsNormalizedName,
     query: &DnsNameOwned,
     qtype: DnsQueryType,
     response: &DnsResponseView,
     select: impl Fn(&DnsRecordData) -> Option<A>,
-    current_tick: u64,
+    client: &DnsClient,
 ) -> Option<A> {
     let (addresses, ttl) = chain_addresses(response, query, qtype, &select);
+    let current_tick = crate::task::current_tick();
+    if !client.policy_is_current(policy, current_tick) {
+        return None;
+    }
     let first = addresses.first().copied();
     let (answer, ttl) = if addresses.is_empty() {
         (DnsCachedAnswer::Negative, DNS_NEGATIVE_CACHE_TTL_SECS)
@@ -147,7 +153,7 @@ fn admit_answer<A: Copy>(
         (DnsCachedAnswer::Positive(addresses), ttl)
     };
     if let Ok(mut cache) = cache.lock() {
-        cache.insert(key, answer, ttl, current_tick);
+        cache.insert(policy, key, answer, ttl, current_tick);
     }
     first
 }
@@ -156,7 +162,7 @@ impl DnsClient {
     async fn resolve_address<A: Copy>(
         &self,
         name_text: &str,
-        primary: Option<&manager::PrimaryServices>,
+        policy: &ResolverPolicy,
         qtype: DnsQueryType,
         cache: &PoisonLock<DnsCache<A>>,
         select: impl Fn(&DnsRecordData) -> Option<A>,
@@ -164,7 +170,13 @@ impl DnsClient {
         let current_tick = crate::task::current_tick();
         let name = DnsNameOwned::parse_ascii(name_text).ok()?;
         let key = DnsNormalizedName::from_name(&name)?;
-        match lookup_cached(cache, &key, current_tick) {
+        let cached = lookup_cached(cache, policy, &key, current_tick);
+        if !matches!(cached, CacheLookup::Miss)
+            && !self.policy_is_current(policy, crate::task::current_tick())
+        {
+            return None;
+        }
+        match cached {
             CacheLookup::Hit(address) => {
                 self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
                 return Some(address);
@@ -179,20 +191,11 @@ impl DnsClient {
         }
 
         let query = DnsNameOwned::parse_ascii(name_text).ok()?;
-        let servers = self.resolver_servers(primary, current_tick);
         let response = self
-            .query_servers_with_failover(&servers, name, qtype)
+            .query_servers_with_failover(policy, name, qtype)
             .await
             .ok()?;
-        admit_answer(
-            cache,
-            key,
-            &query,
-            qtype,
-            &response,
-            select,
-            crate::task::current_tick(),
-        )
+        admit_answer(cache, policy, key, &query, qtype, &response, select, self)
     }
 
     /// Resolves a single-label `name` under each search domain in order,
@@ -206,21 +209,28 @@ impl DnsClient {
         select: impl Fn(&DnsRecordData) -> Option<A> + Copy,
     ) -> Option<A> {
         // Keep suffixes and DHCP servers on the same link across awaits.
-        let link = manager::primary_services_in(self.runtime, crate::task::current_tick());
-        let primary = link.as_ref();
+        let policy = self.resolver_policy()?;
         let trimmed = name.strip_suffix('.').unwrap_or(name);
         if !trimmed.is_empty() && !name.ends_with('.') && !trimmed.contains('.') {
-            for domain in Self::search_domains_snapshot(primary) {
+            for domain in &policy.domains {
+                if !self.policy_is_current(&policy, crate::task::current_tick()) {
+                    return None;
+                }
                 let candidate = alloc::format!("{}.{}", trimmed, domain.as_str());
                 if let Some(address) = self
-                    .resolve_address(&candidate, primary, qtype, cache, select)
+                    .resolve_address(&candidate, &policy, qtype, cache, select)
                     .await
                 {
                     return Some(address);
                 }
             }
         }
-        self.resolve_address(name, primary, qtype, cache, select)
+        if !policy.domains.is_empty()
+            && !self.policy_is_current(&policy, crate::task::current_tick())
+        {
+            return None;
+        }
+        self.resolve_address(name, &policy, qtype, cache, select)
             .await
     }
 
@@ -387,6 +397,9 @@ impl DnsClient {
 
     /// IPv4 DNSサーバーを追加
     pub fn add_ipv4_server(&self, server: Ipv4Address) {
+        let Ok(_selection) = self.policy_selection.lock() else {
+            return;
+        };
         match self.ipv4_servers.lock() {
             Ok(mut servers) => {
                 if !servers.contains(&server) && servers.len() < DNS_MAX_SERVERS {
@@ -401,6 +414,9 @@ impl DnsClient {
 
     /// IPv6 DNSサーバーを追加
     pub fn add_ipv6_server(&self, server: Ipv6Address) {
+        let Ok(_selection) = self.policy_selection.lock() else {
+            return;
+        };
         match self.ipv6_servers.lock() {
             Ok(mut servers) => {
                 if !servers.contains(&server) && servers.len() < DNS_MAX_SERVERS {
@@ -478,11 +494,12 @@ impl DnsClient {
     /// NXDOMAIN applies to every record type of the name (RFC 2308 Section 2.1).
     pub(super) fn cache_negative_response_for_name(
         &self,
+        policy: &ResolverPolicy,
         name: &DnsNameOwned,
         rcode: DnsResponseCode,
         current_tick: u64,
     ) {
-        if rcode != DnsResponseCode::NameError {
+        if rcode != DnsResponseCode::NameError || !self.policy_is_current(policy, current_tick) {
             return;
         }
         let Some(key) = DnsNormalizedName::from_name(name) else {
@@ -490,6 +507,7 @@ impl DnsClient {
         };
         if let Ok(mut cache) = self.ipv4_cache.lock() {
             cache.insert(
+                policy,
                 key.clone(),
                 DnsCachedAnswer::Negative,
                 DNS_NEGATIVE_CACHE_TTL_SECS,
@@ -498,6 +516,7 @@ impl DnsClient {
         }
         if let Ok(mut cache) = self.ipv6_cache.lock() {
             cache.insert(
+                policy,
                 key,
                 DnsCachedAnswer::Negative,
                 DNS_NEGATIVE_CACHE_TTL_SECS,
@@ -513,8 +532,18 @@ impl DnsClient {
 
     /// Number of live cache entries per address family `(A, AAAA)`.
     pub fn cache_len(&self) -> (usize, usize) {
-        let v4 = self.ipv4_cache.lock().map_or(0, |cache| cache.len());
-        let v6 = self.ipv6_cache.lock().map_or(0, |cache| cache.len());
+        let now = crate::task::current_tick();
+        let Some(policy) = self.sample_policy(now) else {
+            return (0, 0);
+        };
+        let v4 = self
+            .ipv4_cache
+            .lock()
+            .map_or(0, |cache| cache.live_len(&policy, now));
+        let v6 = self
+            .ipv6_cache
+            .lock()
+            .map_or(0, |cache| cache.live_len(&policy, now));
         (v4, v6)
     }
 }
