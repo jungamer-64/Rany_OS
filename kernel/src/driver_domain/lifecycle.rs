@@ -128,7 +128,8 @@ pub fn create(config: &DriverDomainConfig) -> Result<DriverDomainId, DriverDomai
     let manager = driver_domain_manager();
     let id = manager.allocate_id();
 
-    let cell = DriverDomain::from_config(id, config);
+    // The issued ID is not reused if the name copy fails before registration.
+    let cell = DriverDomain::try_from_config(id, config)?;
     manager.register(cell)?;
     super::stats::global_stats().on_created();
 

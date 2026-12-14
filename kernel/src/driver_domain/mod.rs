@@ -337,7 +337,26 @@ impl DriverDomain {
 
     /// 設定から作成
     pub fn from_config(id: DriverDomainId, config: &DriverDomainConfig) -> Self {
-        let mut cell = Self::new(id, config.name.clone());
+        Self::from_config_with_name(id, config, config.name.clone())
+    }
+
+    fn try_from_config(
+        id: DriverDomainId,
+        config: &DriverDomainConfig,
+    ) -> Result<Self, DriverDomainError> {
+        let mut name = String::new();
+        name.try_reserve_exact(config.name.len())
+            .map_err(|_| DriverDomainError::OutOfMemory)?;
+        name.push_str(&config.name);
+        Ok(Self::from_config_with_name(id, config, name))
+    }
+
+    fn from_config_with_name(
+        id: DriverDomainId,
+        config: &DriverDomainConfig,
+        name: String,
+    ) -> Self {
+        let mut cell = Self::new(id, name);
         cell.restart_policy = config.restart_policy;
         cell.priority = config.priority;
         cell.capabilities = config.capabilities;
@@ -886,9 +905,17 @@ mod tests {
     fn from_config_preserves_abi_driver_context() {
         let locator = PackedPciLocation::new(0x1234, 0x56, 0x07, 0x01);
         let ctx = AbiDriverContext::for_pci(0xfeed_0000, 9, 0x8086, 0x100e, 0x0200_00, locator);
-        let config = DriverDomainConfig::new("test-driver").with_abi_driver_context(ctx);
+        let config = DriverDomainConfig::new("仮想NIC").with_abi_driver_context(ctx);
 
         let domain = DriverDomain::from_config(DriverDomainId::new(1), &config);
+        let prepared = DriverDomain::try_from_config(DriverDomainId::new(2), &config)
+            .expect("prepare driver domain");
+        drop(config);
+
+        assert_eq!(prepared.name, "仮想NIC");
+        assert_eq!(prepared.name, domain.name);
+        assert_eq!(prepared.id, DriverDomainId::new(2));
+        assert_eq!(prepared.abi_driver_context.pci_location(), locator);
 
         assert_eq!(domain.abi_driver_context.device_address, 0xfeed_0000);
         assert_eq!(domain.abi_driver_context.irq, 9);
