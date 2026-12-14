@@ -104,7 +104,15 @@ pub fn parse_create_eq_output(out_mbox: &CmdMailbox) -> u32 {
 /// DESTROY_EQ コマンド入力の構築
 pub fn build_destroy_eq_input(in_mbox: &mut CmdMailbox, eqn: u32) {
     *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, eqn & 0x00FF_FFFF);
+    // Unlike the other queues, CREATE_EQ grants only an 8-bit event number.
+    in_mbox.data[0x0b] = eqn as u8;
+}
+
+// Linux v6.12 mlx5_ifc.h:7892, 7958, 8000, 8188. The 24-bit number
+// returned by CREATE follows the reserved/op_mod dword in DESTROY.
+fn build_destroy_queue24_input(in_mbox: &mut CmdMailbox, number: u32) {
+    *in_mbox = CmdMailbox::zeroed();
+    in_mbox.write_be32(0x08, number & 0x00ff_ffff);
 }
 
 /// CREATE_CQ コマンド入力の構築
@@ -145,8 +153,7 @@ pub fn parse_create_cq_output(out_mbox: &CmdMailbox) -> u32 {
 
 /// DESTROY_CQ コマンド入力の構築
 pub fn build_destroy_cq_input(in_mbox: &mut CmdMailbox, cqn: u32) {
-    *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, cqn & 0x00FF_FFFF);
+    build_destroy_queue24_input(in_mbox, cqn);
 }
 
 /// MODIFY_CQ (Moderation) コマンド入力の構築
@@ -256,8 +263,7 @@ pub fn parse_query_sq_output(out_mbox: &CmdMailbox) -> QuerySqInfo {
 
 /// DESTROY_SQ コマンド入力の構築
 pub fn build_destroy_sq_input(in_mbox: &mut CmdMailbox, sqn: u32) {
-    *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, sqn & 0x00FF_FFFF);
+    build_destroy_queue24_input(in_mbox, sqn);
 }
 
 /// MODIFY_SQ コマンド入力の構築
@@ -511,8 +517,7 @@ pub(crate) fn parse_query_rmp_output(output: &CmdMailbox) -> QueryRmpInfo {
 
 /// DESTROY_RMP コマンド入力の構築
 pub fn build_destroy_rmp_input(in_mbox: &mut CmdMailbox, rmpn: u32) {
-    *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, rmpn & 0x00FF_FFFF);
+    build_destroy_queue24_input(in_mbox, rmpn);
 }
 
 /// MODIFY_RMP コマンド入力の構築
@@ -567,8 +572,7 @@ pub fn parse_query_rq_output(out_mbox: &CmdMailbox) -> QueryRqInfo {
 
 /// DESTROY_RQ コマンド入力の構築
 pub fn build_destroy_rq_input(in_mbox: &mut CmdMailbox, rqn: u32) {
-    *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, rqn & 0x00FF_FFFF);
+    build_destroy_queue24_input(in_mbox, rqn);
 }
 
 /// MODIFY_RQ コマンド入力の構築
@@ -633,6 +637,41 @@ mod tests {
         build_create_cq_input(&mut in_mbox, 6, 0x4000, 0x5000, 0x123, 0x456, true);
         let ctx = &in_mbox.data[0x10..];
         assert_eq!(get_bits_u32(ctx, 17, 1), 1);
+    }
+
+    #[test]
+    fn destroy_eq_uses_only_the_eight_bit_grant() {
+        // Linux v6.12 mlx5_ifc.h:8864–8873, 8145–8156.
+        let mut mailbox = CmdMailbox::zeroed();
+        mailbox.data[8..12].copy_from_slice(&[0xab, 0xcd, 0xef, 0x7a]);
+        let number = parse_create_eq_output(&mailbox);
+        assert_eq!(number, 0x7a);
+        mailbox.data[..16].fill(0xff);
+        build_destroy_eq_input(&mut mailbox, number);
+        assert_eq!(
+            &mailbox.data[..16],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7a, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn destroy_queues_use_the_returned_24_bit_grant_not_op_mod() {
+        fn check(parse: fn(&CmdMailbox) -> u32, destroy: fn(&mut CmdMailbox, u32)) {
+            let mut mailbox = CmdMailbox::zeroed();
+            mailbox.data[8..12].copy_from_slice(&[0xab, 0xcd, 0xef, 0x7a]);
+            let number = parse(&mailbox);
+            assert_eq!(number, 0xcdef7a);
+            mailbox.data[..16].fill(0xff);
+            destroy(&mut mailbox, number);
+            assert_eq!(
+                &mailbox.data[..16],
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0xcd, 0xef, 0x7a, 0, 0, 0, 0]
+            );
+        }
+        check(parse_create_sq_output, build_destroy_sq_input);
+        check(parse_create_rq_output, build_destroy_rq_input);
+        check(parse_create_rmp_output, build_destroy_rmp_input);
+        check(parse_create_cq_output, build_destroy_cq_input);
     }
 
     #[test]
