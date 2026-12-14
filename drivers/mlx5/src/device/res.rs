@@ -1301,6 +1301,10 @@ impl Mlx5Device {
     /// Returns an error if the supplied configuration is invalid or the required resources cannot be acquired.
     pub unsafe fn create_flow_table(&mut self, config: &FlowTableConfig) -> Mlx5Result<u32> {
         self.cmd.as_ref().ok_or(Mlx5Error::DeviceNotReady)?;
+        // Reserve ownership records before firmware can grant an object.
+        self.flow_tables
+            .try_reserve(1)
+            .map_err(|_| Mlx5Error::OutOfMemory)?;
         let mut command_input = CmdMailbox::zeroed();
         let in_mbox = &mut command_input;
         crate::cmd::flow::build_create_flow_table_input(in_mbox, config);
@@ -1332,6 +1336,9 @@ impl Mlx5Device {
         criteria: &crate::flow::MatchCriteria,
     ) -> Mlx5Result<u32> {
         self.cmd.as_ref().ok_or(Mlx5Error::DeviceNotReady)?;
+        self.flow_groups
+            .try_reserve(1)
+            .map_err(|_| Mlx5Error::OutOfMemory)?;
         let mut command_input = CmdMailbox::zeroed();
         let in_mbox = &mut command_input;
         crate::cmd::flow::build_create_flow_group_input(
@@ -1372,6 +1379,9 @@ impl Mlx5Device {
         match_value: &crate::flow::MatchValue,
     ) -> Mlx5Result<()> {
         self.cmd.as_ref().ok_or(Mlx5Error::DeviceNotReady)?;
+        self.flow_entries
+            .try_reserve(1)
+            .map_err(|_| Mlx5Error::OutOfMemory)?;
         let mut command_input = CmdMailbox::zeroed();
         let in_mbox = &mut command_input;
         crate::cmd::flow::build_set_flow_table_entry_input(

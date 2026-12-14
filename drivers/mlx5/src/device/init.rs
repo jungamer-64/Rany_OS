@@ -28,7 +28,52 @@ struct TxTisSelection {
     implicit_tis0_fallback: bool,
 }
 
+/// A local table has only exact MAC and broadcast rules before the wildcard.
+/// The netdev ABI has no later multicast filter programming operation. Require
+/// the existing wildcard when using local steering, even on a VF. This checks
+/// firmware acceptance, not root attachment or delivery of a real packet.
+fn finish_rx_steering(
+    is_vf: bool,
+    owns_table: bool,
+    setup: Mlx5Result<()>,
+    install_wildcard: impl FnOnce() -> Mlx5Result<()>,
+) -> Mlx5Result<()> {
+    const BAD_OP: u8 = 0x02;
+    match setup {
+        // Preserve the PF-managed VF compatibility path only when firmware
+        // rejected CREATE_FLOW_TABLE itself as unsupported. No local table
+        // may have been granted, and a timeout is never a rejection.
+        Err(Mlx5Error::CommandFailed(BAD_OP)) if is_vf && !owns_table => {
+            log::warn!(target: "mlx5", "VF CREATE_FLOW_TABLE unsupported; PF steering unverified");
+            crate::boot_trace("[MLX5_STAGE] rx_flow_table_vf_failed\n");
+            Ok(())
+        }
+        Err(cause) => Err(cause),
+        Ok(()) => install_wildcard(),
+    }
+}
+
+/// Port diagnostics are optional, a usable command transport is not. A nested
+/// best-effort query can leave the slot terminal even on an outer Ok result.
+fn finish_optional_boot_command(
+    operation: &str,
+    result: Mlx5Result<()>,
+    command_idle: bool,
+) -> Mlx5Result<()> {
+    if !command_idle {
+        return Err(result.err().unwrap_or(Mlx5Error::DeviceNotReady));
+    }
+    if let Err(cause) = result {
+        log::warn!(target: "mlx5", "Optional {} failed: {:?}", operation, cause);
+    }
+    Ok(())
+}
+
 impl Mlx5Device {
+    fn command_idle(&self) -> bool {
+        self.cmd.as_ref().is_some_and(CmdQueue::is_idle)
+    }
+
     // QUERY_TIS の走査はコマンド往復が重いため、通常ブートでは探索予算を抑える。
     // PF は互換性確保のため VF より広めに残し、VF は初期化遅延を優先して小さくする。
     const PF_TIS_REUSE_SCAN_LIMIT: u32 = 2048;
@@ -1010,7 +1055,6 @@ impl Mlx5Device {
         for (index, cqn) in tx_cqns.iter().copied().enumerate() {
             self.create_send_queue(inventory, index as u16, profile.log_sq_size, cqn, &bindings)?;
         }
-        self.set_tx_runtime_state(true, tx_using_fallback_tis0);
 
         let scatter_fcs = self.hca_caps().map(|c| c.scatter_fcs).unwrap_or(false);
         let vlan_strip = self.hca_caps().map(|c| c.vlan_strip).unwrap_or(false);
@@ -1081,89 +1125,42 @@ impl Mlx5Device {
 
         // Finalize
         crate::boot_trace("[MLX5_STAGE] flow_table_enter\n");
-        if let Err(err) = unsafe { self.setup_rx_flow_table_advanced(tirn) }
-            && self.is_vf()
-        {
-            log::warn!(
-                target: "mlx5",
-                "VF RX flow-table setup failed; relying on PF default steering: {:?}",
-                err
-            );
-            let _ = err;
-            crate::boot_trace("[MLX5_STAGE] rx_flow_table_vf_failed\n");
-        }
-        match unsafe { self.set_promiscuous_mode(true) } {
-            Ok(()) => {
-                if self.is_vf() {
-                    log::info!(
-                        target: "mlx5",
-                        "Enabled VF wildcard RX steering for bring-up diagnostics"
-                    );
-                } else {
-                    log::info!(
-                        target: "mlx5",
-                        "Enabled PF promiscuous RX steering for bring-up"
-                    );
-                }
-            }
-            Err(err) => {
-                if self.is_vf() {
-                    log::warn!(
-                        target: "mlx5",
-                        "Failed to enable VF wildcard RX steering: {:?}",
-                        err
-                    );
-                } else {
-                    log::warn!(
-                        target: "mlx5",
-                        "Failed to enable PF promiscuous RX steering: {:?}",
-                        err
-                    );
-                }
-            }
-        }
+        // SAFETY: the new TIR, queues and command transport are retained by
+        // this exclusive startup owner, including on partial setup failure.
+        let setup = unsafe { self.setup_rx_flow_table_advanced(tirn) };
+        finish_rx_steering(self.is_vf(), !self.flow_tables.is_empty(), setup, || {
+            // SAFETY: only reached after the table and both groups succeeded.
+            unsafe { self.set_promiscuous_mode(true) }
+        })?;
         if self.is_vf() {
-            match self.set_nic_vport_promisc(true, true, true) {
-                Ok(()) => log::info!(
-                    target: "mlx5",
-                    "Enabled VF NIC vport promisc (uc/mc/all) for bring-up diagnostics"
-                ),
-                Err(err) => log::warn!(
-                    target: "mlx5",
-                    "Failed to enable VF NIC vport promisc: {:?}",
-                    err
-                ),
-            }
+            finish_optional_boot_command(
+                "VF vport promisc",
+                self.set_nic_vport_promisc(true, true, true),
+                self.command_idle(),
+            )?;
         }
         crate::boot_trace("[MLX5_STAGE] flow_table_done\n");
         if self.is_vf() {
             crate::boot_trace("[MLX5_STAGE] try_port_admin_up_vf\n");
-            if let Err(err) = self.set_port_admin_up(0) {
-                log::warn!(
-                    target: "mlx5",
-                    "VF MODIFY_VPORT_STATE(admin up) failed; continuing: {:?}",
-                    err
-                );
-            }
         } else {
             crate::boot_trace("[MLX5_STAGE] try_port_admin_up_pf\n");
-            let _ = self.set_port_admin_up(0);
-            match unsafe { self.query_port_state(0) } {
-                Ok(state) => {
-                    log::info!(target: "mlx5", "PF port link state after admin-up: {:?}", state);
-                }
-                Err(err) => {
-                    log::warn!(
-                        target: "mlx5",
-                        "Failed to query PF port link state after admin-up: {:?}",
-                        err
-                    );
-                }
-            }
-            crate::boot_trace("[MLX5_STAGE] port_admin_up_pf_done\n");
         }
-        if let Some(port) = self.ports.get_mut(0) {
-            port.admin_up();
+        finish_optional_boot_command(
+            "port admin up",
+            self.set_port_admin_up(0),
+            self.command_idle(),
+        )?;
+        if !self.is_vf() {
+            // SAFETY: exclusive boot owns the live command transport and port.
+            let query = unsafe { self.query_port_state(0) };
+            finish_optional_boot_command(
+                "PF port state",
+                query.map(|state| {
+                    log::info!(target: "mlx5", "PF port link state after admin-up: {:?}", state);
+                }),
+                self.command_idle(),
+            )?;
+            crate::boot_trace("[MLX5_STAGE] port_admin_up_pf_done\n");
         }
 
         // Avoid tick-based busy waits here. During early PF bring-up this path
@@ -1177,6 +1174,11 @@ impl Mlx5Device {
             crate::boot_trace("[MLX5_STAGE] post_admin_delay_done\n");
         }
 
+        // SAFETY: refresh while startup still exclusively owns the device so
+        // even a terminal failure in its final query precedes publication.
+        let refresh = unsafe { self.refresh_port_runtime_state(0) };
+        finish_optional_boot_command("port refresh", refresh, self.command_idle())?;
+        self.set_tx_runtime_state(true, tx_using_fallback_tis0);
         self.resources_allocated = true;
         self.state = DeviceState::Active;
         crate::boot_trace("[MLX5_STAGE] bootstrap_done\n");
@@ -1247,7 +1249,67 @@ impl Mlx5Device {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mlx5Device, TxTisAttemptKind};
+    use super::{
+        Mlx5Device, Mlx5Error, TxTisAttemptKind, finish_optional_boot_command, finish_rx_steering,
+    };
+
+    #[test]
+    fn local_rx_requires_table_and_multicast_wildcard() {
+        let unsupported = Mlx5Error::CommandFailed(0x02);
+        assert_eq!(
+            finish_rx_steering(false, false, Err(unsupported), || {
+                panic!("no wildcard without a table")
+            }),
+            Err(unsupported)
+        );
+        for vf in [false, true] {
+            let mut installed = false;
+            finish_rx_steering(vf, true, Ok(()), || {
+                installed = true;
+                Ok(())
+            })
+            .expect("accepted local RX configuration");
+            assert!(installed);
+            assert_eq!(
+                finish_rx_steering(vf, true, Ok(()), || Err(unsupported)),
+                Err(unsupported)
+            );
+        }
+    }
+
+    #[test]
+    fn vf_fallback_only_for_unsupported_table_creation() {
+        let unsupported = Mlx5Error::CommandFailed(0x02);
+        let no_wildcard =
+            || -> super::Mlx5Result<()> { panic!("no wildcard after a rejected setup") };
+        assert_eq!(
+            finish_rx_steering(true, false, Err(unsupported), no_wildcard),
+            Ok(())
+        );
+        for (owns_table, cause) in [
+            (true, unsupported),
+            (false, Mlx5Error::CommandFailed(0x0f)),
+            (false, Mlx5Error::OutOfMemory),
+            (false, Mlx5Error::CommandTimeout),
+        ] {
+            assert_eq!(
+                finish_rx_steering(true, owns_table, Err(cause), no_wildcard),
+                Err(cause)
+            );
+        }
+    }
+
+    #[test]
+    fn optional_port_queries_cannot_publish_a_terminal_command_transport() {
+        let check = |result, idle| finish_optional_boot_command("port refresh", result, idle);
+        assert_eq!(check(Ok(()), true), Ok(()));
+        assert_eq!(check(Err(Mlx5Error::CommandFailed(2)), true), Ok(()));
+        assert_eq!(check(Err(Mlx5Error::InvalidParameter), true), Ok(()));
+        let cause = Mlx5Error::CommandTimeout;
+        assert_eq!(check(Err(cause), false), Err(cause));
+        // A nested diagnostic may suppress an error from the last command.
+        assert_eq!(check(Ok(()), false), Err(Mlx5Error::DeviceNotReady));
+    }
 
     #[test]
     fn vf_tis_attempt_order_tries_reuse_then_create_before_implicit_fallback() {

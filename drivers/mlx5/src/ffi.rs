@@ -1498,8 +1498,6 @@ impl AsyncDriver for Mlx5AsyncDriver {
                 return Err(map_driver_error(err));
             }
 
-            let _ = unsafe { device.refresh_port_runtime_state(0) };
-
             let mut tx_slots = Vec::with_capacity(device.num_sqs());
             tx_slots.resize_with(device.num_sqs(), init_slot_ring::<TxLeaseRecord>);
             let mut rx_slots = Vec::with_capacity(device.num_rqs());
