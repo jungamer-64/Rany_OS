@@ -20,7 +20,7 @@ use crate::blk::*;
 use crate::core::{PreparedSplitVirtQueue, QueueBuildError};
 use crate::defs::{VirtioDeviceType, common_features, status};
 use crate::queue_memory::{QueueInterrupt, QueuePrepareError};
-use crate::transport::{PciTransportDiscoveryError, VirtioPciTransport, VirtioTransport};
+use crate::transport::{VirtioPciTransport, VirtioTransport};
 
 const RESET_TIMEOUT_MS: u64 = 30_000;
 // Allocation identity, not execution identity. Each instantiated queue receives
@@ -109,7 +109,7 @@ impl BlockCell {
         let deadline = reset_deadline(timer.current_tick_ms())?;
         let device = context.pci_location();
         let transport = VirtioPciTransport::acquire(device, VirtioDeviceType::Block)
-            .map_err(discovery_error)?;
+            .map_err(super::discovery_error)?;
         self.runtime = Some(
             Box::try_new(Runtime {
                 device,
@@ -652,14 +652,6 @@ fn reset_deadline(now: u64) -> KapiResult<u64> {
     now.checked_add(RESET_TIMEOUT_MS).ok_or(KapiError::Timer(
         kernel_api::service::time::TimerError::ClockExhausted,
     ))
-}
-
-fn discovery_error(cause: PciTransportDiscoveryError) -> KapiError {
-    match cause {
-        PciTransportDiscoveryError::Mapping(cause) => KapiError::Mmio(cause),
-        PciTransportDiscoveryError::Allocation => KapiError::OutOfMemory,
-        _ => KapiError::IoError,
-    }
 }
 
 /// Borrow one runtime retained by the registration's callback owner.

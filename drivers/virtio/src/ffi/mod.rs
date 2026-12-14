@@ -4,12 +4,32 @@
 #![deny(unsafe_code)]
 
 use crate::core::QueueBuildError;
+use crate::transport::PciTransportDiscoveryError;
 use kernel_api::abi::driver::DriverContext;
 use kernel_api::driver::{AsyncDriver, DriverType};
+use kernel_api::pci_config::PciConfigReadError;
 use kernel_api::{KapiError, KapiResult};
 
 mod block;
 mod net;
+
+fn discovery_error(cause: PciTransportDiscoveryError) -> KapiError {
+    match cause {
+        PciTransportDiscoveryError::Configuration(cause) => match cause {
+            PciConfigReadError::PermissionDenied => KapiError::PermissionDenied,
+            PciConfigReadError::DeviceAbsent => KapiError::NotFound,
+            PciConfigReadError::ResourceExhausted => KapiError::ResourceExhausted,
+            // A busy configuration pin does not imply a resumable probe.
+            PciConfigReadError::ResourceBusy
+            | PciConfigReadError::InvalidDevice
+            | PciConfigReadError::Unavailable
+            | PciConfigReadError::InvalidResponse => KapiError::IoError,
+        },
+        PciTransportDiscoveryError::Mapping(cause) => KapiError::Mmio(cause),
+        PciTransportDiscoveryError::Allocation => KapiError::OutOfMemory,
+        _ => KapiError::IoError,
+    }
+}
 
 // Only host metadata reservation identifies allocation failure here. The
 // original build error still owns the exact RAM stages needed by retirement.
@@ -112,3 +132,22 @@ mod exports {
     }
 }
 pub use exports::standalone_driver_vtable;
+
+#[cfg(test)]
+#[test]
+fn configuration_status_preserves_terminal_probe_causes() {
+    use PciConfigReadError as Config;
+
+    for (cause, expected) in [
+        (Config::PermissionDenied, KapiError::PermissionDenied),
+        (Config::DeviceAbsent, KapiError::NotFound),
+        (Config::ResourceExhausted, KapiError::ResourceExhausted),
+        (Config::ResourceBusy, KapiError::IoError),
+        (Config::InvalidDevice, KapiError::IoError),
+        (Config::Unavailable, KapiError::IoError),
+        (Config::InvalidResponse, KapiError::IoError),
+    ] {
+        let error = PciTransportDiscoveryError::Configuration(cause);
+        assert_eq!(discovery_error(error), expected);
+    }
+}

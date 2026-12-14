@@ -5,7 +5,7 @@
 #![deny(unsafe_code)]
 
 use crate::defs::VirtioDeviceType;
-use crate::transport::{PciTransportDiscoveryError, VirtioPciTransport, VirtioTransport};
+use crate::transport::{VirtioPciTransport, VirtioTransport};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use exorust_sync::{Mutex, RwLock};
@@ -97,7 +97,7 @@ impl NetCell {
         let deadline = deadline(timer.current_tick_ms())?;
         let device = context.pci_location();
         let transport = VirtioPciTransport::acquire(device, VirtioDeviceType::Network)
-            .map_err(discovery_error)?;
+            .map_err(super::discovery_error)?;
         self.runtime = Some(
             Arc::try_new(Runtime {
                 device,
@@ -229,11 +229,4 @@ fn deadline(now: u64) -> KapiResult<u64> {
         .ok_or(KapiError::Timer(
             kernel_api::service::time::TimerError::ClockExhausted,
         ))
-}
-fn discovery_error(cause: PciTransportDiscoveryError) -> KapiError {
-    match cause {
-        PciTransportDiscoveryError::Mapping(cause) => KapiError::Mmio(cause),
-        PciTransportDiscoveryError::Allocation => KapiError::OutOfMemory,
-        _ => KapiError::IoError,
-    }
 }
