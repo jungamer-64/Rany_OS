@@ -85,6 +85,10 @@ impl NetEventSink {
         }
     }
 
+    fn try_boxed() -> Result<Box<Self>, &'static str> {
+        Box::try_new(Self::new()).map_err(|_| "network event queue allocation failed")
+    }
+
     fn push(&self, event: NetDriverEvent, context: EventWakeContext) -> bool {
         match self.queue.push(event) {
             Ok(()) => {
@@ -422,13 +426,17 @@ impl NetDeviceHandle {
             Ok(pool) => pool,
             Err(_) => return Err((driver, "RX buffer pool allocation failed")),
         };
+        let event_sink = match NetEventSink::try_boxed() {
+            Ok(sink) => sink,
+            Err(cause) => return Err((driver, cause)),
+        };
         Ok(Self {
             driver,
             runtime: runtime_handle_for_port(context, binding.port_id),
             binding,
             tx,
             rx_pool,
-            event_sink: Box::new(NetEventSink::new()),
+            event_sink,
             interrupt_moderation: info.flags & NETDEV_FLAG_INTERRUPT_MODERATION != 0,
             driver_gate: PoisonRwLock::new(()),
             lifecycle: AtomicU8::new(PortLifecycle::Starting as u8),
@@ -1173,7 +1181,7 @@ fn register_port_with_policy_in(
         config,
         initial_link,
     ) {
-        Ok(handle) => Arc::new(handle),
+        Ok(handle) => handle,
         Err(cause) => {
             device_manager_in(runtime)
                 .write()
@@ -1213,7 +1221,7 @@ fn prepare_port_registration(
     preference: manager::PrimaryPreference,
     config: NetworkConfig,
     initial_link: manager::LinkState,
-) -> Result<NetDeviceHandle, &'static str> {
+) -> Result<Arc<NetDeviceHandle>, &'static str> {
     let if_id = manager::register_interface_in(runtime, driver.info().driver_name, preference)
         .map_err(|_| "failed to register network interface")?;
     let prepared = (|| {
@@ -1223,6 +1231,8 @@ fn prepare_port_registration(
         let handle =
             NetDeviceHandle::new(driver, binding, runtime_context_for(runtime), initial_link)
                 .map_err(|(_, cause)| cause)?;
+        // Finish allocating the private owner before the first driver bind.
+        let handle = Arc::try_new(handle).map_err(|_| "network port handle allocation failed")?;
         handle.driver.bind(if_id.0)?;
         Ok(handle)
     })();
@@ -1403,7 +1413,7 @@ mod tests {
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     fn event_sink_from_isr_roundtrip_smoke() {
-        let sink = NetEventSink::new();
+        let sink = NetEventSink::try_boxed().expect("event queue allocation");
         assert!(sink.is_empty());
         assert!(sink.push(
             NetDriverEvent::QueueWake { queue_index: 7 },
