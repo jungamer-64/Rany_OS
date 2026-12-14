@@ -8,13 +8,18 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::net::runtime::NetRuntimeHandle;
+use crate::net::runtime::command::{ControlCommand, RuntimeCommand};
 use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
+use crate::net::runtime::context::NetCpuResources;
+use crate::net::runtime::stack::NetworkStack;
 
-/// Each CPU drains its own command queue. The stack guard ends at the
-/// batch boundary, before a full batch yields or the worker awaits more work.
+const MAX_BATCH_SIZE: usize = 128;
+
+/// Each CPU drains its own command queue. No stack guard crosses a yield
+/// or a wait for more work.
 pub(crate) async fn runtime_command_task_in(
     runtime: NetRuntimeHandle,
-    resources: alloc::sync::Arc<super::context::NetCpuResources>,
+    resources: alloc::sync::Arc<NetCpuResources>,
 ) {
     log::info!(
         "[NET] network command worker started on CPU {}",
@@ -22,7 +27,6 @@ pub(crate) async fn runtime_command_task_in(
     );
     super::command::mark_command_task_running(&resources);
 
-    const MAX_BATCH_SIZE: usize = 128;
     let handler = RuntimeCommandHandler::new();
 
     // LOOP_PROOF: mode=event; reason=Each iteration awaits a command and consumes one bounded batch, releasing the stack guard before yielding.;
@@ -31,24 +35,52 @@ pub(crate) async fn runtime_command_task_in(
             super::command::mark_command_task_stopped(&resources);
             return;
         };
-        let count = {
-            let mut guard = resources.stack.lock().ok();
-            let mut stack = guard.as_deref_mut().and_then(Option::as_mut);
-            let mut next = Some(first);
-            let mut count = 0;
-            for _ in 0..MAX_BATCH_SIZE {
-                let Some(event) = next.take().or_else(|| resources.command_queue.recv()) else {
-                    break;
-                };
-                process_handle_result(handler.dispatch(runtime, event, stack.as_deref_mut()));
-                count += 1;
-            }
-            count
-        };
+        let count = dispatch_batch(&resources, first, |event, stack| {
+            handler.dispatch(runtime, event, stack)
+        });
         if count == MAX_BATCH_SIZE {
             crate::task::yield_now().await;
         }
     }
+}
+
+fn dispatch_batch(
+    resources: &NetCpuResources,
+    first: RuntimeCommand,
+    mut dispatch: impl FnMut(RuntimeCommand, Option<&mut NetworkStack>) -> EventHandleResult,
+) -> usize {
+    // Cache the lock result, including a poisoned stack, until an aggregate
+    // query ends this segment. Only another dequeued command needs a new guard.
+    let mut segment = None;
+    let mut next = Some(first);
+    let mut count = 0;
+    for _ in 0..MAX_BATCH_SIZE {
+        let Some(event) = next.take().or_else(|| resources.command_queue.recv()) else {
+            break;
+        };
+        let guard = segment.get_or_insert_with(|| resources.stack.lock().ok());
+        let stack = guard.as_deref_mut().and_then(Option::as_mut);
+        let result = if matches!(
+            &event,
+            RuntimeCommand::Control(
+                ControlCommand::GetInterfaceStats { .. }
+                    | ControlCommand::ListInterfaceStats { .. }
+            )
+        ) {
+            // Preserve the normal pre-dispatch refresh. The collector then
+            // reads one stack at a time, never holding this CPU's across peers.
+            if let Some(stack) = stack {
+                stack.refresh_interface_topology();
+            }
+            drop(segment.take());
+            dispatch(event, None)
+        } else {
+            dispatch(event, stack)
+        };
+        process_handle_result(result);
+        count += 1;
+    }
+    count
 }
 
 /// イベント処理結果の共通対応
@@ -80,4 +112,92 @@ fn process_handle_result(result: EventHandleResult) {
             }
         }
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn interface_stats_batch_releases_and_restores_the_local_stack_in_order() {
+    use crate::net::runtime::command::new_command_channel_in;
+    use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+    use crate::net::runtime::stack::NetworkConfig;
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    fn ready<T>(reply: impl Future<Output = T>) -> T {
+        let Poll::Ready(value) = pin!(reply).poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("the batch must complete each reply");
+        };
+        value
+    }
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let cpu = runtime
+        .context()
+        .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
+        .unwrap();
+    manager::init_network_manager_in(runtime);
+    let if_id = manager::register_interface_in(runtime, "stats", PrimaryPreference::Auto).unwrap();
+    manager::set_interface_config_in(runtime, if_id, NetworkConfig::default()).unwrap();
+    manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+    let mut stack = NetworkStack::new_in(runtime);
+    stack.refresh_interface_topology();
+    stack.interface_stats(if_id).unwrap().record_rx(72);
+    *cpu.stack.lock().ok().expect("isolated stack") = Some(stack);
+    let queue = &cpu.command_queue;
+    assert!(queue.is_quiescent());
+
+    // Read the empty neighbour cache on either side of two aggregate reads.
+    let check = |reply| ControlCommand::CheckArpConflict {
+        if_id,
+        target_ip: [192, 0, 2, 1],
+        reply,
+    };
+    let (before, first_reply) = new_command_channel_in(runtime);
+    let (get, one_reply) = new_command_channel_in(runtime);
+    let (list, all_reply) = new_command_channel_in(runtime);
+    let (after, last_reply) = new_command_channel_in(runtime);
+    for command in [
+        check(before),
+        ControlCommand::GetInterfaceStats {
+            if_id: if_id.0,
+            reply: get,
+        },
+        ControlCommand::ListInterfaceStats { reply: list },
+        check(after),
+    ] {
+        assert!(queue.send(RuntimeCommand::Control(command)));
+    }
+    queue.begin_drain();
+
+    let handler = RuntimeCommandHandler::new();
+    let mut index = 0;
+    let count = dispatch_batch(&cpu, queue.recv().unwrap(), |event, stack| {
+        match (index, &event) {
+            (0 | 3, RuntimeCommand::Control(ControlCommand::CheckArpConflict { .. })) => {
+                assert!(stack.is_some())
+            }
+            (1, RuntimeCommand::Control(ControlCommand::GetInterfaceStats { .. }))
+            | (2, RuntimeCommand::Control(ControlCommand::ListInterfaceStats { .. })) => {
+                assert!(stack.is_none());
+                let guard = cpu.stack.try_lock().ok().expect("local guard was released");
+                assert!(guard.is_some());
+                drop(guard);
+            }
+            _ => panic!("commands must be dispatched in queue order"),
+        }
+        index += 1;
+        handler.dispatch(runtime, event, stack)
+    });
+    assert_eq!(count, 4);
+    assert!(queue.is_quiescent());
+    assert_eq!(ready(first_reply), Some(false));
+    let one = ready(one_reply).unwrap();
+    let all = ready(all_reply);
+    assert_eq!(all.len(), 1);
+    for stats in [&one, &all[0]] {
+        assert_eq!(stats.if_id, if_id.0);
+        assert_eq!((stats.rx_packets, stats.rx_bytes), (1, 72));
+    }
+    assert_eq!(ready(last_reply), Some(false));
 }
