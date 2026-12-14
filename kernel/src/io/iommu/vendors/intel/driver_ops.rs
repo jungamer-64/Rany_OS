@@ -8,12 +8,29 @@ use crate::io::iommu::common::dma::mapping_outcome::{DeviceMapFailure, DeviceMap
 mod domain_query;
 mod invalidation;
 
+fn all_translation_acknowledged(
+    states: impl IntoIterator<Item = bool>,
+) -> Result<bool, IommuError> {
+    let mut states = states.into_iter();
+    let first = states.next().ok_or(IommuError::NotPresent)?;
+    Ok(first && states.all(core::convert::identity))
+}
+
 impl IntelIommuDriver {
     pub(crate) fn is_enabled(&self) -> bool {
         if self.controller.is_some() {
             return true;
         }
         get_iommu_registry().map_or(false, |r| !r.controllers.is_empty())
+    }
+
+    /// Consult the retained enable acknowledgements, not a live hardware snapshot.
+    pub(in crate::io::iommu) fn translation_acknowledged(&self) -> Result<bool, IommuError> {
+        let controllers = match &self.controller {
+            Some(controller) => core::slice::from_ref(controller),
+            None => self.registry()?.controllers.as_slice(),
+        };
+        all_translation_acknowledged(controllers.iter().map(|c| c.is_translation_enabled()))
     }
 
     pub(crate) fn enable(&self) -> Result<(), IommuError> {
@@ -353,4 +370,18 @@ impl IntelIommuDriver {
             crate::io::iommu::runtime::security::IsolationReason::PolicyViolation,
         )
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn intel_management_requires_every_translation_acknowledgement() {
+    assert_eq!(
+        all_translation_acknowledged([]),
+        Err(IommuError::NotPresent)
+    );
+    assert_eq!(all_translation_acknowledged([false]), Ok(false));
+    assert_eq!(all_translation_acknowledged([true]), Ok(true));
+    assert_eq!(all_translation_acknowledged([true, false]), Ok(false));
+    assert_eq!(all_translation_acknowledged([false, true]), Ok(false));
+    assert_eq!(all_translation_acknowledged([true, true]), Ok(true));
 }

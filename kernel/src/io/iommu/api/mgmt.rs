@@ -29,9 +29,13 @@ pub fn enforce_iommu_requirement() {
 
 /// Enable IOMMU translation (on all controllers)
 pub fn enable_iommu() -> Result<(), IommuError> {
-    // If IOMMU translation was already enabled during finalize_iommu_setup,
-    // return success immediately.
-    if is_iommu_enabled() {
+    // Intel publishes the backend before enabling each controller. Availability
+    // alone does not complete this all-controller management request.
+    let enabled = match get_iommu_driver().map(|driver| driver.as_ref()) {
+        Some(IommuBackend::Intel(intel)) => intel.translation_acknowledged()?,
+        _ => is_iommu_enabled(),
+    };
+    if enabled {
         return Ok(());
     }
 
