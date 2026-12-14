@@ -130,6 +130,11 @@ impl NetworkStack {
                     );
                 }
             }
+            Err((UdpResult::DeliveryRejected, _)) => {
+                if let Some(stats) = self.interface_stats(resolved_if_id) {
+                    stats.record_dropped();
+                }
+            }
             Err((UdpResult::ChecksumError | UdpResult::Invalid, _)) => {
                 if let Some(stats) = self.interface_stats(resolved_if_id) {
                     stats.record_rx_error();
@@ -165,6 +170,11 @@ impl NetworkStack {
                     stats.record_dropped();
                 }
                 self.send_icmpv6_error_payload(resolved_if_id, src, 4, original_packet);
+            }
+            Err((UdpResult::DeliveryRejected, _)) => {
+                if let Some(stats) = self.interface_stats(resolved_if_id) {
+                    stats.record_dropped();
+                }
             }
             Err((UdpResult::ChecksumError | UdpResult::Invalid, _)) => {
                 if let Some(stats) = self.interface_stats(resolved_if_id) {

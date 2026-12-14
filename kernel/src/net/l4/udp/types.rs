@@ -16,6 +16,9 @@ pub struct UdpProcessor;
 pub enum UdpResult {
     /// No socket for this port
     NoEndpoint,
+    /// A valid datagram matched a socket but local admission failed.
+    /// The returned owner may contain only the data, not an ICMP quote.
+    DeliveryRejected,
     /// Checksum error
     ChecksumError,
     /// Invalid packet
@@ -161,7 +164,7 @@ impl UdpProcessor {
         if data_len == 0 {
             return endpoint
                 .deliver_udp_payload(if_id, source, ttl, UdpPayload::Empty)
-                .map_err(|_| (UdpResult::Invalid, packet.into_original_payload()));
+                .map_err(|_| (UdpResult::DeliveryRejected, packet.into_original_payload()));
         }
         let data = packet
             .try_into_subpayload(UdpHeader::SIZE, data_len)
@@ -169,7 +172,7 @@ impl UdpProcessor {
         endpoint
             .deliver_udp_payload(if_id, source, ttl, UdpPayload::Data(data))
             .map_err(|(_, payload)| match payload {
-                UdpPayload::Data(owner) => (UdpResult::Invalid, owner),
+                UdpPayload::Data(owner) => (UdpResult::DeliveryRejected, owner),
                 UdpPayload::Empty => unreachable!("rejection returns the original data owner"),
             })
     }

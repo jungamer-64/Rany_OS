@@ -751,10 +751,77 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
         assert!(socket.try_recv_udp_payload().is_err());
     }
     assert_eq!(rx_errors(&stack), errors_before + 2);
+    full_udp_queue_counts_local_drops(&mut stack, if_id, &socket, &packet[48..], src, dst);
 
     set_default_policy_in(runtime, FirewallDirection::Ingress, FirewallAction::Allow)
         .expect("admit IPv6 TCP");
     reassembled_tcp_preserves_data_across_options(&mut stack, if_id, src, dst);
+}
+
+fn full_udp_queue_counts_local_drops(
+    stack: &mut NetworkStack,
+    if_id: NetIfId,
+    socket: &crate::net::l4::socket::Socket,
+    datagram: &[u8],
+    src: Ipv6Address,
+    dst: Ipv6Address,
+) {
+    use crate::net::l4::socket::RX_SOCKET_RETENTION_LIMIT;
+    use crate::net::l4::udp::UdpPayload;
+    use crate::net::payload::{GeneratedPacketWriter, OwnedPayloadBounds};
+    use core::sync::atomic::Ordering;
+    use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
+
+    let source = crate::net::l4::EndpointAddr::new_v6(src.octets(), 30_000);
+    for _ in 0..RX_SOCKET_RETENTION_LIMIT {
+        socket
+            .deliver_udp_payload(if_id, source, 63, UdpPayload::Empty)
+            .unwrap();
+    }
+    let window = |bytes: &[u8]| {
+        let mut writer = GeneratedPacketWriter::new(bytes.len(), DEFAULT_PACKET_HEADROOM).unwrap();
+        writer.write_generated_bytes(bytes).unwrap();
+        let packet = writer.finish().unwrap();
+        OwnedPayloadBounds::checked(&packet, 0, bytes.len())
+            .unwrap()
+            .take_from(packet)
+            .unwrap()
+    };
+    let counters = |stack: &NetworkStack| {
+        let stats = stack.interface_stats(if_id).unwrap();
+        (
+            stats.rx_dropped.load(Ordering::Relaxed),
+            stats.rx_errors.load(Ordering::Relaxed),
+        )
+    };
+    let (drops, errors) = counters(stack);
+    // Reuse the bound ports, with an empty IPv4 payload and no optional checksum.
+    let mut empty = [0; 8];
+    empty[..4].copy_from_slice(&datagram[..4]);
+    empty[4..6].copy_from_slice(&8u16.to_be_bytes());
+    stack.process_udp_payload(
+        if_id,
+        window(&empty),
+        Ipv4Address::new([192, 0, 2, 2]),
+        Ipv4Address::new([192, 0, 2, 1]),
+        64,
+        0,
+    );
+    assert_eq!(counters(stack), (drops + 1, errors));
+    stack.process_udp_payload_v6(if_id, window(datagram), src, dst, 64);
+    assert_eq!(counters(stack), (drops + 2, errors));
+    for _ in 0..RX_SOCKET_RETENTION_LIMIT {
+        assert!(matches!(
+            socket.try_recv_udp_payload(),
+            Ok((_, _, 63, UdpPayload::Empty))
+        ));
+    }
+    stack.process_udp_payload_v6(if_id, window(datagram), src, dst, 64);
+    assert!(matches!(
+        socket.try_recv_udp_payload(),
+        Ok((_, _, 64, UdpPayload::Data(_)))
+    ));
+    assert_eq!(counters(stack), (drops + 2, errors));
 }
 
 fn reassembled_tcp_preserves_data_across_options(
