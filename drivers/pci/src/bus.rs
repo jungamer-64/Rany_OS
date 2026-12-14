@@ -299,6 +299,14 @@ const fn bar_slot_count(header_type: u8) -> usize {
     }
 }
 
+const fn capability_pointer_offset(header_type: u8) -> Option<u16> {
+    match header_type & 0x7F {
+        0x00 | 0x01 => Some(config_regs::CAPABILITIES_PTR),
+        0x02 => Some(0x14), // CardBus uses 0x34 for the second I/O window.
+        _ => None,
+    }
+}
+
 /// PCIバススキャナ
 ///
 /// ConfigSpaceAccessorトレイトを使用してPCIバスをスキャンし、
@@ -349,7 +357,7 @@ impl<'a> PciBusScanner<'a> {
 
         // ケーパビリティ読み取り
         let (capabilities, msi_cap_offset, msix_cap_offset, pcie_cap_offset) =
-            self.read_capabilities(bdf);
+            self.read_capabilities(bdf, header_type);
 
         Some(PciDeviceInfo {
             segment: 0, // レガシースキャナはセグメント0のみサポート
@@ -462,6 +470,7 @@ impl<'a> PciBusScanner<'a> {
     fn read_capabilities(
         &self,
         bdf: BdfAddress,
+        header_type: u8,
     ) -> (Vec<(CapabilityId, u8)>, Option<u8>, Option<u8>, Option<u8>) {
         let mut capabilities = Vec::new();
         let mut msi_cap_offset = None;
@@ -480,7 +489,8 @@ impl<'a> PciBusScanner<'a> {
         }
 
         // ケーパビリティポインタ取得
-        let mut cap_ptr = self.accessor.read8(bdf, config_regs::CAPABILITIES_PTR) & 0xFC;
+        let mut cap_ptr = capability_pointer_offset(header_type)
+            .map_or(0, |offset| self.accessor.read8(bdf, offset) & 0xFC);
 
         // ケーパビリティチェーンを走査
         let mut visited = 0u8;
@@ -677,5 +687,19 @@ fn bar_slot_count_follows_the_header_layout_not_the_multifunction_bit() {
     for (header_type, slots) in [(0x00, 6), (0x01, 2), (0x02, 1), (0x7F, 0)] {
         assert_eq!(bar_slot_count(header_type), slots);
         assert_eq!(bar_slot_count(header_type | 0x80), slots);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capability_pointer_follows_the_header_layout_not_the_multifunction_bit() {
+    for (header_type, offset) in [
+        (0x00, Some(0x34)),
+        (0x01, Some(0x34)),
+        (0x02, Some(0x14)),
+        (0x7F, None),
+    ] {
+        assert_eq!(capability_pointer_offset(header_type), offset);
+        assert_eq!(capability_pointer_offset(header_type | 0x80), offset);
     }
 }
