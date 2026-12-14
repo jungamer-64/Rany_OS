@@ -226,11 +226,9 @@ impl Mlx5Device {
         self.tx_cq_by_sq.clear();
         self.rx_cq_by_rq.clear();
 
-        if let Some(info) = self.mkey_info.as_ref() {
-            let index = info.mkey_index;
+        if let Some(index) = self.owned_mkey.index() {
             // SAFETY: all DMA queues using the owned MKEY were destroyed first.
             unsafe { self.destroy_mkey_hw(index) }?;
-            self.mkey_info = None;
         }
         if let Some(number) = self.underlay_qp.number() {
             // SAFETY: the stored QP is an owned firmware grant retained on failure.
@@ -469,19 +467,20 @@ impl Mlx5Device {
     ///
     /// Returns an error if the resource is invalid, still in use, or cannot be released.
     pub unsafe fn destroy_mkey_hw(&mut self, mkey_index: u32) -> Mlx5Result<()> {
-        self.cmd
-            .as_ref()
+        // A retained queue also covers a failed close after DESTROY. Never
+        // retire the key through this public entry before all owners are gone.
+        let queues_retired = self.sqs.is_empty()
+            && self.rqs.is_empty()
+            && self.cqs.is_empty()
+            && self.eqs.is_empty();
+        let command = self
+            .cmd
+            .as_mut()
             .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        *in_mbox = CmdMailbox::zeroed();
-        in_mbox.write_be32(0x04, mkey_index & 0x00FF_FFFF);
-        self.execute_command(
-            CmdOpcode::DestroyMkey,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
+        self.owned_mkey
+            .destroy(mkey_index, queues_retired, command, &mut self.cmd_output)?;
+        self.mkey = 0;
+        self.tx_mkey = 0;
         Ok(())
     }
 

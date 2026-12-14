@@ -211,7 +211,8 @@ pub fn parse_query_mkey_output(out_mbox: &CmdMailbox) -> QueryMkeyInfo {
 /// DESTROY_MKEY コマンド入力の構築
 pub fn build_destroy_mkey_input(in_mbox: &mut CmdMailbox, mkey_index: u32) {
     *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, mkey_index & 0x00FF_FFFF);
+    // Linux adc218676eef mlx5_ifc_destroy_mkey_in_bits: raw index, not lkey.
+    in_mbox.write_be32(0x08, mkey_index & 0x00ff_ffff);
 }
 
 /// CREATE_TIS コマンド入力の構築

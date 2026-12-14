@@ -814,7 +814,7 @@ impl Mlx5Device {
             }
             for &pd_try in &pd_candidates {
                 effective_mkey_params.pd = pd_try;
-                match unsafe { self.create_mkey(&effective_mkey_params) } {
+                match self.create_mkey_classified(&effective_mkey_params) {
                     Ok(_) => {
                         mkey_ok = true;
                         self.pd = pd_try;
@@ -822,6 +822,8 @@ impl Mlx5Device {
                         break;
                     }
                     Err(e) => {
+                        self.owned_mkey
+                            .admit_fallback(e, self.cmd.as_ref().is_some_and(CmdQueue::is_idle))?;
                         log::warn!(
                             target: "mlx5",
                             "[5/8] MKEY creation failed with PD {}: {:?}",

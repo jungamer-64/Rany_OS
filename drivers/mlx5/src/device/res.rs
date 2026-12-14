@@ -8,9 +8,9 @@ use crate::cmd::hca::*; // basic HCA commands (SET_DRIVER_VERSION etc)
 use crate::cmd::res::*; // resource command builders/parsers
 use crate::defs::{CmdOpcode, MLX5_CMD_MBOX_SIZE};
 use crate::device::Mlx5Device;
-use crate::error::{Mlx5Error, Mlx5Result};
+use crate::error::{CommandFailure, Mlx5Error, Mlx5Result};
 use crate::flow::{FlowGroup, FlowTable, FlowTableConfig, FlowTableEntry};
-use crate::resources::{MkeyInfo, MkeyParams, TirInfo, TirParams, TisOwnership, TisParams};
+use crate::resources::{MkeyParams, TirInfo, TirParams, TisOwnership, TisParams};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CreateTisAttempt {
@@ -375,8 +375,16 @@ impl Mlx5Device {
     ///
     /// Returns an error if the supplied configuration is invalid or the required resources cannot be acquired.
     pub unsafe fn create_mkey(&mut self, params: &MkeyParams) -> Mlx5Result<u32> {
-        self.cmd.as_ref().ok_or(Mlx5Error::DeviceNotReady)?;
+        self.create_mkey_classified(params)
+            .map_err(CommandFailure::cause)
+    }
 
+    // Preserve acceptance information until startup has decided whether it
+    // may try another PD or borrow the VF's reserved key.
+    pub(super) fn create_mkey_classified(
+        &mut self,
+        params: &MkeyParams,
+    ) -> Result<u32, CommandFailure> {
         let mut command_input = CmdMailbox::zeroed();
 
         let in_mbox = &mut command_input;
@@ -408,18 +416,17 @@ impl Mlx5Device {
             );
         }
 
-        self.execute_command(
-            CmdOpcode::CreateMkey,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
+        let is_vf = self.is_vf();
+        let command = self
+            .cmd
+            .as_mut()
+            .ok_or(CommandFailure::NotPublished(Mlx5Error::DeviceNotReady))?;
+        let (mkey_index, full_mkey) =
+            self.owned_mkey
+                .acquire(command, is_vf, in_mbox, &mut self.cmd_output, params)?;
 
-        let out_mbox = &*self.cmd_output;
-        let mkey_index = crate::cmd::res::parse_create_mkey_output(out_mbox);
-        let full_mkey = mkey_index << 8;
-
-        match self.query_mkey(mkey_index) {
+        // QUERY overwrites the mailbox, but never owns or revokes the grant.
+        match self.query_mkey_classified(mkey_index) {
             Ok(ctx) => {
                 if cfg!(feature = "debug_mlx5_cmd") {
                     log::info!(
@@ -446,7 +453,7 @@ impl Mlx5Device {
                     );
                 }
             }
-            Err(err) => {
+            Err(err @ CommandFailure::Rejected(_)) => {
                 log::warn!(
                     target: "mlx5",
                     "QUERY_MKEY failed for index={:#x}: {:?}",
@@ -454,17 +461,11 @@ impl Mlx5Device {
                     err
                 );
             }
+            Err(err) => return Err(err),
         }
-
-        let info = MkeyInfo {
-            mkey_index,
-            mkey: full_mkey,
-            params: params.clone(),
-        };
 
         log::info!(target: "mlx5", "MKEY created: index={:#x} mkey={:#x}", mkey_index, full_mkey);
         self.mkey = full_mkey;
-        self.mkey_info = Some(info);
         Ok(full_mkey)
     }
 
@@ -476,6 +477,14 @@ impl Mlx5Device {
         &mut self,
         mkey_index: u32,
     ) -> Mlx5Result<crate::cmd::res::QueryMkeyInfo> {
+        self.query_mkey_classified(mkey_index)
+            .map_err(CommandFailure::cause)
+    }
+
+    fn query_mkey_classified(
+        &mut self,
+        mkey_index: u32,
+    ) -> Result<crate::cmd::res::QueryMkeyInfo, CommandFailure> {
         let mut command_input = CmdMailbox::zeroed();
         let in_mbox = &mut command_input;
         build_query_mkey_input(in_mbox, mkey_index);

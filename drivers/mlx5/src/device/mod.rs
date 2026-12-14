@@ -79,7 +79,7 @@ pub struct Mlx5Device {
     pub(crate) mkey: u32,
     pub(crate) tx_mkey: u32,
     underlay_qp: UnderlayQp,
-    pub(crate) mkey_info: Option<MkeyInfo>,
+    owned_mkey: OwnedMkey,
     pub(crate) sw_vhca_id: u16,
     pub(crate) sw_owner_id: [u32; 4],
     pub(crate) vnic_env_query_logged: bool,
@@ -130,7 +130,7 @@ struct UarAllocation {
 
 /// Keep UID selection and restoration on the same path for the real mailbox
 /// and host checks. The command transport remains the sole publication owner.
-trait QpCommand {
+trait GrantCommand {
     fn idle(&self) -> bool;
     fn uid(&self) -> u16;
     fn select(&mut self, uid: u16);
@@ -144,7 +144,7 @@ trait QpCommand {
     ) -> Result<(), CommandFailure>;
 }
 
-impl QpCommand for CmdQueue {
+impl GrantCommand for CmdQueue {
     fn idle(&self) -> bool {
         self.is_idle()
     }
@@ -169,6 +169,91 @@ impl QpCommand for CmdQueue {
     }
 }
 
+struct MkeyGrant {
+    info: MkeyInfo,
+    uid: u16,
+}
+
+/// Only a completed CREATE_MKEY grants retirement authority. A VF's reserved
+/// lkey can be used for packet DMA but is never entered here.
+#[derive(Default)]
+struct OwnedMkey(Option<MkeyGrant>);
+
+impl OwnedMkey {
+    fn index(&self) -> Option<u32> {
+        self.0.as_ref().map(|grant| grant.info.mkey_index)
+    }
+
+    fn acquire(
+        &mut self,
+        command: &mut impl GrantCommand,
+        is_vf: bool,
+        input: &CmdMailbox,
+        output: &mut CmdMailbox,
+        params: &crate::resources::MkeyParams,
+    ) -> Result<(u32, u32), CommandFailure> {
+        if self.0.is_some() || !command.idle() {
+            return Err(CommandFailure::NotPublished(Mlx5Error::DeviceNotReady));
+        }
+        let previous = command.uid();
+        let (uids, count) =
+            Mlx5Device::uid_candidates_for_opcode(previous, is_vf, CmdOpcode::CreateMkey);
+        let result = try_uid_candidates(&uids[..count], |uid| {
+            command.select(uid);
+            // Linux adc218676eef mlx5_ifc_create_mkey_in_bits: the current
+            // direct PA key has no variable-length klm_pas_mtt entries.
+            command.submit(CmdOpcode::CreateMkey, input, 0x110, output, 0x10)?;
+            Ok(uid)
+        });
+        command.select(previous);
+        let uid = result?;
+        let mkey_index = crate::cmd::res::parse_create_mkey_output(output);
+        let mkey = mkey_index << 8; // direct keys set mkey_7_0 to zero
+        self.0 = Some(MkeyGrant {
+            info: MkeyInfo {
+                mkey_index,
+                mkey,
+                params: params.clone(),
+            },
+            uid,
+        });
+        Ok((mkey_index, mkey))
+    }
+
+    fn admit_fallback(&self, failure: CommandFailure, idle: bool) -> Mlx5Result<()> {
+        if self.0.is_some() || !idle || !matches!(failure, CommandFailure::Rejected(_)) {
+            return Err(failure.cause());
+        }
+        Ok(())
+    }
+
+    fn destroy(
+        &mut self,
+        index: u32,
+        queues_retired: bool,
+        command: &mut impl GrantCommand,
+        output: &mut CmdMailbox,
+    ) -> Mlx5Result<()> {
+        let grant = self
+            .0
+            .as_ref()
+            .filter(|grant| grant.info.mkey_index == index)
+            .ok_or(Mlx5Error::InvalidParameter)?;
+        if !queues_retired || !command.idle() {
+            return Err(Mlx5Error::DeviceNotReady);
+        }
+        let mut input = CmdMailbox::zeroed();
+        crate::cmd::res::build_destroy_mkey_input(&mut input, grant.info.mkey_index);
+        let previous = command.uid();
+        command.select(grant.uid);
+        let result = command.submit(CmdOpcode::DestroyMkey, &input, 0x10, output, 0x10);
+        command.select(previous);
+        result?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
 struct UnderlayQpGrant {
     number: u32,
     uid: u16,
@@ -186,7 +271,7 @@ impl UnderlayQp {
 
     fn acquire(
         &mut self,
-        command: &mut impl QpCommand,
+        command: &mut impl GrantCommand,
         is_vf: bool,
         input: &CmdMailbox,
         output: &mut CmdMailbox,
@@ -214,7 +299,7 @@ impl UnderlayQp {
     fn destroy(
         &mut self,
         number: u32,
-        command: &mut impl QpCommand,
+        command: &mut impl GrantCommand,
         output: &mut CmdMailbox,
     ) -> Mlx5Result<()> {
         let grant = self
@@ -332,7 +417,7 @@ impl Mlx5Device {
             mkey: 0,
             tx_mkey: 0,
             underlay_qp: UnderlayQp::default(),
-            mkey_info: None,
+            owned_mkey: OwnedMkey::default(),
             sw_vhca_id: 0,
             sw_owner_id: [0; 4],
             vnic_env_query_logged: false,
@@ -767,7 +852,7 @@ mod underlay_tests {
         }
     }
 
-    impl QpCommand for Script {
+    impl GrantCommand for Script {
         fn idle(&self) -> bool {
             !self.terminal
         }
@@ -789,24 +874,178 @@ mod underlay_tests {
             out_len: u32,
         ) -> Result<(), CommandFailure> {
             assert!(self.idle());
-            let (op, uid, number, result) = self.steps.pop_front().expect("unexpected QP command");
+            let (op, uid, number, result) =
+                self.steps.pop_front().expect("unexpected grant command");
             assert!(CmdQueue::opcode_uses_uid(opcode));
             assert_eq!((opcode as u16, self.uid, out_len), (op, uid, 16));
-            // Linux adc218676eef mlx5_ifc_create_qp_out_bits and
-            // mlx5_ifc_destroy_qp_in_bits: qpn starts at bit 72, not op_mod.
-            if op == 0x500 {
+            // Linux adc218676eef mlx5_ifc_create_qp_out_bits,
+            // mlx5_ifc_destroy_qp_in_bits, mlx5_ifc_create_mkey_out_bits and
+            // mlx5_ifc_destroy_mkey_in_bits: raw number at bit 72, not op_mod.
+            if matches!(op, 0x500 | 0x200) {
                 assert_eq!(in_len, 0x110);
                 // Even a rejected command may leave plausible stale output.
                 output.data[8..12].copy_from_slice(&number.to_be_bytes());
                 output.data[8] = 0xee;
             } else {
-                assert_eq!((op, in_len), (0x501, 16));
+                assert!(matches!(op, 0x501 | 0x202));
+                assert_eq!(in_len, 16);
                 let mut expected = [0u8; 16];
                 expected[9..12].copy_from_slice(&number.to_be_bytes()[1..]);
                 assert_eq!(&input.data[..16], &expected);
             }
             self.terminal = matches!(result, Err(CommandFailure::OutcomeUnknown(_)));
             result
+        }
+    }
+
+    #[test]
+    fn mkey_grant_uses_the_accepted_vf_uid_and_raw_index_after_a_query() {
+        for index in [0, 0x123456, 0xffffff] {
+            let mut owner = OwnedMkey::default();
+            let mut cmd = Script::new(
+                7,
+                [
+                    (0x200, 7, 0xded, Err(CommandFailure::Rejected(3))),
+                    (0x200, 0xffff, index, Ok(())),
+                    (0x202, 0xffff, index, Ok(())),
+                ],
+            );
+            let mut output = CmdMailbox::zeroed();
+            let params = crate::resources::MkeyParams::default();
+            let mut input = CmdMailbox::zeroed();
+            crate::cmd::res::build_create_mkey_input(&mut input, &params);
+            assert_eq!(
+                owner.acquire(&mut cmd, true, &input, &mut output, &params),
+                Ok((index, index << 8))
+            );
+            output.data.fill(0x55); // a later diagnostic reuses this storage
+            assert_eq!((cmd.uid(), owner.index()), (7, Some(index)));
+            assert!(
+                owner
+                    .acquire(&mut cmd, true, &input, &mut output, &params)
+                    .is_err()
+            );
+            assert!(owner.destroy(index, false, &mut cmd, &mut output).is_err());
+            assert!(
+                owner
+                    .destroy(index ^ 1, true, &mut cmd, &mut output)
+                    .is_err()
+            );
+            assert!(
+                owner
+                    .admit_fallback(CommandFailure::Rejected(3), true)
+                    .is_err()
+            );
+            cmd.select(9);
+            owner.destroy(index, true, &mut cmd, &mut output).unwrap();
+            assert_eq!((cmd.uid(), owner.index()), (9, None));
+            assert!(owner.destroy(index, true, &mut cmd, &mut output).is_err());
+            assert!(cmd.steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn mkey_terminal_diagnostic_cannot_replace_or_retire_the_accepted_grant() {
+        let mut owner = OwnedMkey::default();
+        let mut cmd = Script::new(7, [(0x200, 7, 0x123456, Ok(()))]);
+        let mut output = CmdMailbox::zeroed();
+        let input = CmdMailbox::zeroed();
+        let params = crate::resources::MkeyParams::default();
+        let (index, _) = owner
+            .acquire(&mut cmd, true, &input, &mut output, &params)
+            .unwrap();
+        output.data.fill(0);
+        cmd.terminal = true;
+        let failure = CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout);
+        assert!(owner.admit_fallback(failure, cmd.idle()).is_err());
+        assert!(owner.destroy(index, true, &mut cmd, &mut output).is_err());
+        assert!(
+            owner
+                .acquire(&mut cmd, true, &input, &mut output, &params)
+                .is_err()
+        );
+        assert_eq!((owner.index(), cmd.uid()), (Some(0x123456), 7));
+        assert!(cmd.steps.is_empty());
+    }
+
+    #[test]
+    fn mkey_failed_create_does_not_own_a_stale_or_reserved_key() {
+        for failure in [
+            CommandFailure::Rejected(3),
+            CommandFailure::NotPublished(Mlx5Error::DeviceNotReady),
+            CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout),
+        ] {
+            let mut owner = OwnedMkey::default();
+            let mut cmd = Script::new(0, [(0x200, 0, 0x123456, Err(failure))]);
+            let mut output = CmdMailbox::zeroed();
+            assert_eq!(
+                owner.acquire(
+                    &mut cmd,
+                    false,
+                    &CmdMailbox::zeroed(),
+                    &mut output,
+                    &Default::default()
+                ),
+                Err(failure)
+            );
+            assert_eq!(owner.index(), None);
+            assert_eq!(
+                owner.admit_fallback(failure, cmd.idle()).is_ok(),
+                matches!(failure, CommandFailure::Rejected(_))
+            );
+            assert!(
+                owner
+                    .admit_fallback(CommandFailure::Rejected(3), false)
+                    .is_err()
+            );
+            assert!(
+                owner
+                    .destroy(0x123456, true, &mut cmd, &mut output)
+                    .is_err()
+            );
+            assert!(cmd.steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn mkey_failed_destroy_keeps_the_exact_owner_without_uid_fallback() {
+        for failure in [
+            CommandFailure::Rejected(3),
+            CommandFailure::NotPublished(Mlx5Error::DeviceNotReady),
+            CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout),
+        ] {
+            let mut owner = OwnedMkey::default();
+            let mut cmd = Script::new(
+                7,
+                [
+                    (0x200, 7, 0x123456, Ok(())),
+                    (0x202, 7, 0x123456, Err(failure)),
+                ],
+            );
+            let mut output = CmdMailbox::zeroed();
+            let (index, _) = owner
+                .acquire(
+                    &mut cmd,
+                    false,
+                    &CmdMailbox::zeroed(),
+                    &mut output,
+                    &Default::default(),
+                )
+                .unwrap();
+            cmd.select(9);
+            assert_eq!(
+                owner.destroy(index, true, &mut cmd, &mut output),
+                Err(failure.cause())
+            );
+            assert_eq!((cmd.uid(), owner.index()), (9, Some(0x123456)));
+            if cmd.idle() {
+                cmd.steps.push_back((0x202, 7, index, Ok(())));
+                owner.destroy(index, true, &mut cmd, &mut output).unwrap();
+                assert_eq!((cmd.uid(), owner.index()), (9, None));
+            } else {
+                assert!(owner.destroy(index, true, &mut cmd, &mut output).is_err());
+            }
+            assert!(cmd.steps.is_empty());
         }
     }
 
