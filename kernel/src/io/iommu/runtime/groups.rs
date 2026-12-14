@@ -206,6 +206,23 @@ impl IommuGroupManager {
         }
     }
 
+    // Both indices stay locked through publication. Reserve before creating a
+    // domain so a metadata allocation error changes capacity, not membership.
+    fn reserve_membership_indices(
+        devices: &mut HashMap<DeviceId, IommuGroupId>,
+        new_group_index: Option<&mut HashMap<IommuGroupId, IommuGroup>>,
+    ) -> Result<(), IommuError> {
+        devices
+            .try_reserve(1)
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        if let Some(groups) = new_group_index {
+            groups
+                .try_reserve(1)
+                .map_err(|_| IommuError::MetadataAllocation)?;
+        }
+        Ok(())
+    }
+
     /// 指定デバイスのIOMMUグループを検索し、なければ作成する。
     ///
     /// # Arguments
@@ -274,11 +291,13 @@ impl IommuGroupManager {
                 );
                 return Err(IommuError::HardwareError);
             }
+            Self::reserve_membership_indices(&mut device_to_group_guard, None)?;
             device_to_group_guard.insert(device, group.id);
             return Ok((group.clone(), false));
         }
 
         // 4. 新しいIOMMUグループを作成してドメインを割当
+        Self::reserve_membership_indices(&mut device_to_group_guard, Some(&mut groups_guard))?;
         let domain_id = backend.create_domain(None, domain_type)?;
         let new_group = IommuGroup {
             id: group_id,
@@ -465,6 +484,42 @@ mod tests {
         fn find_parent_bridge(&self, child_bus: u8) -> Option<(u8, u8, u8)> {
             self.parents.get(&child_bus).copied()
         }
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn membership_reserves_indices_before_publishing_a_group_or_member() {
+        let mut groups = HashMap::new();
+        let mut devices = HashMap::new();
+        let root = DeviceId::new(0, 0, 2, 0);
+        let sibling = DeviceId::new(0, 0, 2, 1);
+
+        IommuGroupManager::reserve_membership_indices(&mut devices, Some(&mut groups)).unwrap();
+        assert!(groups.is_empty() && devices.is_empty());
+        let capacity = (groups.capacity(), devices.capacity());
+        assert!(capacity.0 > 0 && capacity.1 > 0);
+        groups.insert(
+            root,
+            IommuGroup {
+                id: root,
+                domain_id: 7,
+                controller_idx: 0,
+            },
+        );
+        devices.insert(root, root);
+        assert_eq!((groups.capacity(), devices.capacity()), capacity);
+
+        IommuGroupManager::reserve_membership_indices(&mut devices, None).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert!(devices.capacity() > devices.len());
+        let member_capacity = devices.capacity();
+        devices.insert(sibling, root);
+        assert_eq!(
+            (groups.capacity(), devices.capacity()),
+            (capacity.0, member_capacity)
+        );
+        assert_eq!(devices[&root], devices[&sibling]);
+        assert_eq!(groups[&devices[&sibling]].domain_id, 7);
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
