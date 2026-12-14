@@ -75,3 +75,28 @@ pub fn set_unix_timestamp_ms(target_ms: u64) {
 pub fn sleep_ms(duration_ms: u64) -> SleepFuture {
     SleepFuture::new(service(), duration_ms)
 }
+
+/// Isolated host-test clock. Exercise the builtin provider without advancing
+/// the shared kernel clock or publishing a replacement service.
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+pub(crate) struct TestClock(time_driver::TimeManagement);
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+impl TestClock {
+    pub(crate) const fn new() -> Self {
+        Self(time_driver::TimeManagement::new())
+    }
+
+    pub(crate) fn sleep_ms(&'static self, delay_ms: u64) -> SleepFuture {
+        SleepFuture::new(&self.0, delay_ms)
+    }
+
+    pub(crate) fn tick(&self) {
+        self.0.on_timer_interrupt();
+        self.0.process_pending_wakers();
+    }
+
+    pub(crate) fn active_timers(&self) -> usize {
+        self.0.stats().active_timers
+    }
+}

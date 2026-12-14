@@ -4,9 +4,9 @@
 
 use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
-use crate::sync::{AtomicWaker, PoisonLock};
-use alloc::collections::BTreeMap;
-use core::task::Poll;
+use crate::sync::PoisonLock;
+use alloc::collections::{BTreeMap, btree_map::Entry};
+use core::task::{Poll, Waker};
 
 extern crate alloc;
 
@@ -17,136 +17,136 @@ pub struct IcmpEchoResult {
     pub rtt_us: u64,
 }
 
+type EchoKey = (u32, u16);
+
 struct PingWaiter {
-    waker: AtomicWaker,
+    owner: u64,
+    waker: Option<Waker>,
     result: Option<IcmpEchoResult>,
-    start_tick: u64,
-    timeout_us: u64,
 }
 
 struct IcmpEchoRegistry {
-    waiters: BTreeMap<(u32, u16), PingWaiter>,
-}
-
-impl IcmpEchoRegistry {
-    const fn new() -> Self {
-        Self {
-            waiters: BTreeMap::new(),
-        }
-    }
-
-    fn register(&mut self, target: [u8; 4], sequence: u16, timeout_us: u64) {
-        let key = (u32::from_be_bytes(target), sequence);
-        let now = crate::task::current_tick();
-        self.waiters.insert(
-            key,
-            PingWaiter {
-                waker: AtomicWaker::new(),
-                result: None,
-                start_tick: now,
-                timeout_us,
-            },
-        );
-    }
-
-    fn set_waker(&mut self, target: [u8; 4], sequence: u16, waker: &core::task::Waker) {
-        let key = (u32::from_be_bytes(target), sequence);
-        if let Some(entry) = self.waiters.get_mut(&key) {
-            entry.waker.register(waker);
-        }
-    }
-
-    fn notify_reply(&mut self, source: [u8; 4], sequence: u16, rtt_us: u64) {
-        let key = (u32::from_be_bytes(source), sequence);
-        if let Some(entry) = self.waiters.get_mut(&key) {
-            entry.result = Some(IcmpEchoResult {
-                source,
-                sequence,
-                rtt_us,
-            });
-            entry.waker.wake();
-        }
-    }
-
-    fn poll_result(
-        &mut self,
-        target: [u8; 4],
-        sequence: u16,
-    ) -> Poll<Result<IcmpEchoResult, EndpointError>> {
-        let key = (u32::from_be_bytes(target), sequence);
-        if let Some(entry) = self.waiters.get(&key) {
-            if let Some(result) = entry.result {
-                self.waiters.remove(&key);
-                return Poll::Ready(Ok(result));
-            }
-            let now = crate::task::current_tick();
-            let elapsed = now.saturating_sub(entry.start_tick);
-            if elapsed > entry.timeout_us {
-                self.waiters.remove(&key);
-                return Poll::Ready(Err(EndpointError::Timeout));
-            }
-            Poll::Pending
-        } else {
-            Poll::Ready(Err(EndpointError::NotFound))
-        }
-    }
-
-    fn cleanup_expired(&mut self) {
-        let now = crate::task::current_tick();
-        self.waiters.retain(|_, entry| {
-            let elapsed = now.saturating_sub(entry.start_tick);
-            elapsed <= entry.timeout_us
-        });
-    }
+    next_owner: u64,
+    waiters: BTreeMap<EchoKey, PingWaiter>,
 }
 
 pub(crate) struct IcmpRuntimeState {
     echo_registry: PoisonLock<IcmpEchoRegistry>,
 }
 
+/// Only this registration may observe or retire its slot. The future owns
+/// the deadline; a periodic sweep must not remove a sleeping task's waker.
+pub(crate) struct EchoWaiter {
+    runtime: &'static IcmpRuntimeState,
+    key: EchoKey,
+    owner: u64,
+}
+
+impl EchoWaiter {
+    pub(crate) fn poll_result(&self, waker: &Waker) -> Poll<Result<IcmpEchoResult, EndpointError>> {
+        // Do not call a RawWaker's clone or drop hooks under the registry lock.
+        let replacement = waker.clone();
+        let previous = {
+            let mut registry = self
+                .runtime
+                .echo_registry
+                .lock()
+                .map_err(|_| EndpointError::Internal)?;
+            let Some(entry) = registry
+                .waiters
+                .get_mut(&self.key)
+                .filter(|entry| entry.owner == self.owner)
+            else {
+                return Poll::Ready(Err(EndpointError::NotFound));
+            };
+            if let Some(result) = entry.result {
+                return Poll::Ready(Ok(result));
+            }
+            entry.waker.replace(replacement)
+        };
+        drop(previous);
+        Poll::Pending
+    }
+}
+
+impl Drop for EchoWaiter {
+    fn drop(&mut self) {
+        let retired = {
+            let mut registry = self
+                .runtime
+                .echo_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match registry.waiters.entry(self.key) {
+                Entry::Occupied(slot) if slot.get().owner == self.owner => slot.remove(),
+                _ => return,
+            }
+        };
+        drop(retired);
+    }
+}
+
 impl IcmpRuntimeState {
     pub(crate) const fn new() -> Self {
         Self {
-            echo_registry: PoisonLock::new(IcmpEchoRegistry::new()),
+            echo_registry: PoisonLock::new(IcmpEchoRegistry {
+                next_owner: 0,
+                waiters: BTreeMap::new(),
+            }),
         }
     }
 
     pub(crate) fn register_echo_waiter(
-        &self,
+        &'static self,
         target: [u8; 4],
         sequence: u16,
-        timeout_us: u64,
-    ) -> Result<(), EndpointError> {
+    ) -> Result<EchoWaiter, EndpointError> {
+        let key = (u32::from_be_bytes(target), sequence);
         let mut registry = self
             .echo_registry
             .lock()
             .map_err(|_| EndpointError::Internal)?;
-        registry.register(target, sequence, timeout_us);
-        Ok(())
-    }
-
-    pub(crate) fn poll_echo_result(
-        &self,
-        target: [u8; 4],
-        sequence: u16,
-        waker: &core::task::Waker,
-    ) -> Poll<Result<IcmpEchoResult, EndpointError>> {
-        let Ok(mut registry) = self.echo_registry.lock() else {
-            return Poll::Ready(Err(EndpointError::Internal));
+        let IcmpEchoRegistry {
+            next_owner,
+            waiters,
+        } = &mut *registry;
+        let Entry::Vacant(slot) = waiters.entry(key) else {
+            return Err(EndpointError::AddressInUse);
         };
-        registry.set_waker(target, sequence, waker);
-        registry.poll_result(target, sequence)
+        let owner = next_owner
+            .checked_add(1)
+            .ok_or(EndpointError::ResourceExhausted)?;
+        *next_owner = owner;
+        slot.insert(PingWaiter {
+            owner,
+            waker: None,
+            result: None,
+        });
+        Ok(EchoWaiter {
+            runtime: self,
+            key,
+            owner,
+        })
     }
 
     pub(crate) fn notify_echo_reply(&self, source: [u8; 4], sequence: u16, rtt_us: u64) {
-        if let Ok(mut registry) = self.echo_registry.lock() {
-            registry.notify_reply(source, sequence, rtt_us);
-        }
-    }
-
-    pub(crate) fn cleanup_echo_waiters(&self) {
-        if let Ok(mut registry) = self.echo_registry.lock() {
-            registry.cleanup_expired();
+        let key = (u32::from_be_bytes(source), sequence);
+        let wake = {
+            let Ok(mut registry) = self.echo_registry.lock() else {
+                return;
+            };
+            let Some(entry) = registry.waiters.get_mut(&key) else {
+                return;
+            };
+            entry.result = Some(IcmpEchoResult {
+                source,
+                sequence,
+                rtt_us,
+            });
+            entry.waker.take()
+        };
+        if let Some(waker) = wake {
+            waker.wake();
         }
     }
 }

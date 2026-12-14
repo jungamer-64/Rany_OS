@@ -1119,10 +1119,6 @@ impl CommandDispatch {
         }
     }
 
-    pub(crate) const fn runtime(&self) -> NetRuntimeHandle {
-        self.runtime
-    }
-
     pub(crate) fn poll<F>(
         &mut self,
         cx: &mut Context<'_>,
