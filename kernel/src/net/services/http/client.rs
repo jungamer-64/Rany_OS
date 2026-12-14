@@ -389,6 +389,16 @@ mod tests {
     }
 
     #[test]
+    fn prepared_request_keeps_encoded_hashes_but_not_the_fragment() {
+        let request =
+            HttpRequest::get("https://app.test:8443/x%23y?q=%23#part/2?view=full").unwrap();
+        let (request, peer, port, tls) = HttpClient::prepare_request(request).unwrap();
+        assert_eq!((peer.as_str(), port, tls), ("app.test", 8443, true));
+        assert_single_host(&request, "app.test:8443");
+        assert_eq!(request.uri.as_request_target().as_str(), "/x%23y?q=%23");
+    }
+
+    #[test]
     fn explicit_host_is_not_replaced_or_duplicated() {
         let request = HttpRequest::post("https://app.test:8443/x")
             .unwrap()

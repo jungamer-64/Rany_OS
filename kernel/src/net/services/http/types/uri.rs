@@ -15,7 +15,21 @@ fn is_valid_request_target(value: &str) -> bool {
     }
     !value
         .bytes()
-        .any(|byte| byte.is_ascii_control() || byte == b' ')
+        .any(|byte| byte.is_ascii_control() || matches!(byte, b' ' | b'#'))
+}
+
+// RFC 3986 §3.5: a fragment contains pchar, "/" and "?". Validate it
+// before discarding it, without decoding escapes anywhere in the URI.
+fn is_valid_fragment(fragment: &str) -> bool {
+    let bytes = fragment.as_bytes();
+    fragment.bytes().enumerate().all(|(index, byte)| {
+        byte.is_ascii_alphanumeric()
+            || b"-._~!$&'()*+,;=:@/?".contains(&byte)
+            || (byte == b'%'
+                && bytes
+                    .get(index + 1..index + 3)
+                    .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit)))
+    })
 }
 
 fn parse_http_port(value: &str) -> Option<HttpPort> {
@@ -140,10 +154,6 @@ impl HttpRequestTarget {
         if !suffix.starts_with('?') {
             return Self::parse(suffix);
         }
-        // Keep rejecting fragments on pathless URIs. An encoded %23 is query data.
-        if suffix.contains('#') {
-            return None;
-        }
         // RFC 9112 §3.2.1: supply the missing path, preserving the entire query.
         let mut target = String::new();
         target
@@ -204,6 +214,12 @@ impl HttpRequestUri {
     }
 
     fn parse_absolute(scheme: HttpScheme, rest: &str) -> Option<Self> {
+        // RFC 9110 §7.1: the client-side fragment is not part of the target URI.
+        let rest = match rest.split_once('#') {
+            Some((target, fragment)) if is_valid_fragment(fragment) => target,
+            Some(_) => return None,
+            None => rest,
+        };
         let boundary = rest.find(['/', '?']).unwrap_or(rest.len());
         let (authority, suffix) = rest.split_at(boundary);
         let default_port = HttpPort::new(scheme.default_port())?;
@@ -249,7 +265,29 @@ mod tests {
             let uri = HttpRequestUri::parse(url).unwrap();
             assert_eq!(uri.as_request_target().as_str(), expected);
         }
-        assert!(HttpRequestUri::parse("http://app.test?q=x#section").is_none());
         assert!(HttpRequestUri::origin_form("?q=one").is_none());
+    }
+
+    #[test]
+    fn only_absolute_references_can_have_a_valid_client_fragment() {
+        for (url, expected) in [
+            ("http://app.test#section/one?view=full", "/"),
+            ("http://app.test?q=x#section", "/?q=x"),
+            ("https://app.test/x?#", "/x?"),
+            ("https://app.test/%23#part%20two", "/%23"),
+        ] {
+            let uri = HttpRequestUri::parse(url).unwrap();
+            assert_eq!(uri.as_request_target().as_str(), expected);
+        }
+        for url in [
+            "http://app.test/x#two words",
+            "http://app.test/x#tab\there",
+            "http://app.test/x#part%2",
+            "http://app.test/x#part%zz",
+        ] {
+            assert!(HttpRequestUri::parse(url).is_none());
+        }
+        assert!(HttpRequestUri::origin_form("/x#section").is_none());
+        assert!(HttpRequestUri::origin_form("/x%23section").is_some());
     }
 }
