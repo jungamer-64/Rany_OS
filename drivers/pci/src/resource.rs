@@ -159,10 +159,12 @@ pub fn retain(bdf: BdfAddress) -> Result<Arc<FunctionResources>, FunctionResourc
     let owner = Arc::new(FunctionResources {
         info: Arc::clone(&info),
     });
-    *slot = Some(PinEntry {
+    let retired = slot.replace(PinEntry {
         info,
         owner: Arc::downgrade(&owner),
     });
+    drop(pins);
+    drop(retired);
     Ok(owner)
 }
 
