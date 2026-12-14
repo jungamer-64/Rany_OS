@@ -882,18 +882,21 @@ impl Mlx5Device {
                 port: 1,
                 prio: 0,
             };
-            let handle_create_tis_failure =
-                |this: &mut Self,
-                 err: crate::error::Mlx5Error,
-                 tx_oracle_tisn: &mut Option<u32>,
-                 tx_using_fallback_tis0: &mut bool| {
-                    crate::boot_trace("[MLX5_STAGE] create_tis_scan_existing\n");
-                    log::warn!(
-                        target: "mlx5",
-                        "CREATE_TIS failed on PF ({:?}); scanning up to {} existing TIS objects before implicit TIS=0 fallback",
-                        err,
-                        Self::PF_TIS_REUSE_SCAN_LIMIT
-                    );
+            let handle_create_tis_failure = |this: &mut Self,
+                                             err: crate::error::Mlx5Error,
+                                             tx_oracle_tisn: &mut Option<u32>,
+                                             tx_using_fallback_tis0: &mut bool|
+             -> Mlx5Result<u32> {
+                this.underlay_qp
+                    .admit_pf_fallback(err, this.command_idle())?;
+                crate::boot_trace("[MLX5_STAGE] create_tis_scan_existing\n");
+                log::warn!(
+                    target: "mlx5",
+                    "CREATE_TIS failed on PF ({:?}); scanning up to {} existing TIS objects before implicit TIS=0 fallback",
+                    err,
+                    Self::PF_TIS_REUSE_SCAN_LIMIT
+                );
+                Ok(
                     match unsafe {
                         this.find_existing_tis_matching(Self::PF_TIS_REUSE_SCAN_LIMIT, this.td, 0)
                     } {
@@ -935,8 +938,9 @@ impl Mlx5Device {
                             *tx_using_fallback_tis0 = true;
                             0
                         }
-                    }
-                };
+                    },
+                )
+            };
 
             if self.pf_prefers_existing_tis_profile() {
                 crate::boot_trace("[MLX5_STAGE] create_tis_prefers_reuse_profile\n");
@@ -967,7 +971,7 @@ impl Mlx5Device {
                                 err,
                                 &mut tx_oracle_tisn,
                                 &mut tx_using_fallback_tis0,
-                            ),
+                            )?,
                         }
                     }
                 }
@@ -979,7 +983,7 @@ impl Mlx5Device {
                         err,
                         &mut tx_oracle_tisn,
                         &mut tx_using_fallback_tis0,
-                    ),
+                    )?,
                 }
             }
         };

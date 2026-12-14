@@ -214,10 +214,9 @@ impl Mlx5Device {
             unsafe { self.destroy_mkey_hw(index) }?;
             self.mkey_info = None;
         }
-        if self.underlay_qpn != 0 {
+        if let Some(number) = self.underlay_qp.number() {
             // SAFETY: the stored QP is an owned firmware grant retained on failure.
-            unsafe { self.destroy_qp_hw(self.underlay_qpn) }?;
-            self.underlay_qpn = 0;
+            unsafe { self.destroy_qp_hw(number) }?;
         }
         if self.pd != 0 {
             // SAFETY: owned PD consumers were destroyed before this release.
@@ -389,19 +388,14 @@ impl Mlx5Device {
     ///
     /// Returns an error if the resource is invalid, still in use, or cannot be released.
     pub unsafe fn destroy_qp_hw(&mut self, qpn: u32) -> Mlx5Result<()> {
-        self.cmd
-            .as_ref()
+        if !self.tis_list.is_empty() {
+            return Err(crate::error::Mlx5Error::DeviceNotReady);
+        }
+        let command = self
+            .cmd
+            .as_mut()
             .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        build_destroy_qp_input(in_mbox, qpn);
-        self.execute_command(
-            CmdOpcode::DestroyQp,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
-        Ok(())
+        self.underlay_qp.destroy(qpn, command, &mut self.cmd_output)
     }
 
     /// # Errors

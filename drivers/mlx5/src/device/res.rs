@@ -495,6 +495,9 @@ impl Mlx5Device {
     /// Returns an error if the supplied configuration is invalid or the required resources cannot be acquired.
     pub unsafe fn create_underlay_qp(&mut self, vhca_port: u8) -> Mlx5Result<u32> {
         self.cmd.as_ref().ok_or(Mlx5Error::DeviceNotReady)?;
+        if self.underlay_qp.number().is_some() {
+            return Err(Mlx5Error::DeviceNotReady);
+        }
 
         let mkey_by_name = self
             .hca_caps()
@@ -550,8 +553,13 @@ impl Mlx5Device {
         crate::cmd::res::build_create_underlay_qp_input(in_mbox, vhca_port, input_qpn, ts_format);
         let mut pre_exec = CmdMailbox::zeroed();
         pre_exec.data[..0x110].copy_from_slice(&in_mbox.data[..0x110]);
-        match self.execute_command(CmdOpcode::CreateQp, in_mbox, 0x110, 0x10) {
-            Ok(()) => {}
+        let is_vf = self.is_vf();
+        let command = self.cmd.as_mut().ok_or(Mlx5Error::DeviceNotReady)?;
+        let qpn = match self
+            .underlay_qp
+            .acquire(command, is_vf, in_mbox, &mut self.cmd_output)
+        {
+            Ok(number) => number,
             Err(err) => {
                 if !matches!(err, crate::error::CommandFailure::Rejected(_)) {
                     return Err(err.cause());
@@ -560,10 +568,7 @@ impl Mlx5Device {
                 crate::boot_trace_mailbox_range("qpc_pre", &pre_exec, 0x18, 24);
                 return Err(err.cause());
             }
-        }
-
-        let out_mbox = &*self.cmd_output;
-        let qpn = crate::cmd::res::parse_create_qp_output(out_mbox);
+        };
         log::warn!(
             target: "mlx5",
             "CREATE_QP underlay probe succeeded: qpn={:#x} vhca_port={}",
@@ -872,6 +877,10 @@ impl Mlx5Device {
         }
 
         if !self.is_vf() {
+            // Reserve the dependent TIS record before publishing the real QP probe.
+            self.tis_list
+                .try_reserve(1)
+                .map_err(|_| Mlx5Error::OutOfMemory)?;
             match self.create_underlay_qp(params.port.max(1)) {
                 Ok(qpn) => {
                     let underlay_attempt = CreateTisAttempt {
@@ -920,37 +929,38 @@ impl Mlx5Device {
                             );
                             let out_mbox = &*self.cmd_output;
                             let tisn = crate::cmd::res::parse_create_tis_output(out_mbox);
-                            self.underlay_qpn = qpn;
                             self.record_tis_info(tisn, params.port, TisOwnership::DriverCreated);
                             crate::boot_trace("[MLX5_TIS] create ok\n");
                             return Ok(tisn);
                         }
                         Err(err) => {
-                            if !matches!(err, crate::error::CommandFailure::Rejected(_)) {
-                                return Err(err.cause());
-                            }
-                            let (fw_status, syndrome) = self.last_cmd_status_and_syndrome();
-                            crate::boot_trace_mailbox_range(
-                                "tisc_pre_underlay_fail",
-                                &pre_exec,
-                                0x20,
-                                16,
-                            );
-                            crate::boot_trace_tis_attempt_result(
-                                "fail",
-                                underlay_attempt.name,
-                                fw_status,
-                                syndrome,
-                            );
-                            log::warn!(
-                                target: "mlx5",
-                                "CREATE_TIS with real underlay QP {:#x} failed: err={:?} fw_status={:#x} syndrome={:#x}",
-                                qpn,
-                                err,
-                                fw_status,
-                                syndrome
-                            );
-                            let _ = self.destroy_qp_hw(qpn);
+                            super::on_underlay_tis_rejection(err, || {
+                                // SAFETY: a token-validated TIS rejection made this reply available.
+                                let (fw_status, syndrome) =
+                                    unsafe { self.last_cmd_status_and_syndrome() };
+                                crate::boot_trace_mailbox_range(
+                                    "tisc_pre_underlay_fail",
+                                    &pre_exec,
+                                    0x20,
+                                    16,
+                                );
+                                crate::boot_trace_tis_attempt_result(
+                                    "fail",
+                                    underlay_attempt.name,
+                                    fw_status,
+                                    syndrome,
+                                );
+                                log::warn!(
+                                    target: "mlx5",
+                                    "CREATE_TIS with real underlay QP {:#x} failed: err={:?} fw_status={:#x} syndrome={:#x}",
+                                    qpn,
+                                    err,
+                                    fw_status,
+                                    syndrome
+                                );
+                                // SAFETY: the TIS was rejected, so it never acquired a QP reference.
+                                unsafe { self.destroy_qp_hw(qpn) }
+                            })?;
                             last_err = Err(err.cause());
                         }
                     }

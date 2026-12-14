@@ -7,7 +7,7 @@ use crate::cmd::{CmdMailbox, CmdQueue};
 use crate::cq::CompletionQueue;
 use crate::defs::{CmdOpcode, ConnectXVariant, HcaCaps};
 use crate::eq::EventQueue;
-use crate::error::{Mlx5Error, Mlx5Result};
+use crate::error::{CommandFailure, Mlx5Error, Mlx5Result};
 use crate::flow::{FlowGroup, FlowTable, FlowTableEntry, RqTable};
 use crate::fw::FwInfo;
 use crate::health::HealthMonitor;
@@ -78,7 +78,7 @@ pub struct Mlx5Device {
     pub(crate) td: u32,
     pub(crate) mkey: u32,
     pub(crate) tx_mkey: u32,
-    pub(crate) underlay_qpn: u32,
+    underlay_qp: UnderlayQp,
     pub(crate) mkey_info: Option<MkeyInfo>,
     pub(crate) sw_vhca_id: u16,
     pub(crate) sw_owner_id: [u32; 4],
@@ -126,6 +126,133 @@ pub struct Mlx5Device {
 struct UarAllocation {
     number: u32,
     uid: u16,
+}
+
+/// Keep UID selection and restoration on the same path for the real mailbox
+/// and host checks. The command transport remains the sole publication owner.
+trait QpCommand {
+    fn idle(&self) -> bool;
+    fn uid(&self) -> u16;
+    fn select(&mut self, uid: u16);
+    fn submit(
+        &mut self,
+        opcode: CmdOpcode,
+        input: &CmdMailbox,
+        in_len: u32,
+        output: &mut CmdMailbox,
+        out_len: u32,
+    ) -> Result<(), CommandFailure>;
+}
+
+impl QpCommand for CmdQueue {
+    fn idle(&self) -> bool {
+        self.is_idle()
+    }
+
+    fn uid(&self) -> u16 {
+        CmdQueue::uid(self)
+    }
+
+    fn select(&mut self, uid: u16) {
+        self.set_uid(uid);
+    }
+
+    fn submit(
+        &mut self,
+        opcode: CmdOpcode,
+        input: &CmdMailbox,
+        in_len: u32,
+        output: &mut CmdMailbox,
+        out_len: u32,
+    ) -> Result<(), CommandFailure> {
+        self.execute(opcode, input, in_len, output, out_len)
+    }
+}
+
+struct UnderlayQpGrant {
+    number: u32,
+    uid: u16,
+}
+
+/// An accepted grant, including QPN zero, is distinct from a borrowed TIS
+/// or a speculative input QPN. Capture it before trying to attach a TIS.
+#[derive(Default)]
+struct UnderlayQp(Option<UnderlayQpGrant>);
+
+impl UnderlayQp {
+    fn number(&self) -> Option<u32> {
+        self.0.as_ref().map(|grant| grant.number)
+    }
+
+    fn acquire(
+        &mut self,
+        command: &mut impl QpCommand,
+        is_vf: bool,
+        input: &CmdMailbox,
+        output: &mut CmdMailbox,
+    ) -> Result<u32, CommandFailure> {
+        if self.0.is_some() || !command.idle() {
+            return Err(CommandFailure::NotPublished(Mlx5Error::DeviceNotReady));
+        }
+        let previous = command.uid();
+        let (uids, count) =
+            Mlx5Device::uid_candidates_for_opcode(previous, is_vf, CmdOpcode::CreateQp);
+        let result = try_uid_candidates(&uids[..count], |uid| {
+            command.select(uid);
+            command.submit(CmdOpcode::CreateQp, input, 0x110, output, 0x10)?;
+            Ok(uid)
+        });
+        command.select(previous);
+        let uid = result?;
+        let number = crate::cmd::res::parse_create_qp_output(output);
+        self.0 = Some(UnderlayQpGrant { number, uid });
+        Ok(number)
+    }
+
+    /// A failed attempt leaves its exact grant here. An unknown completion
+    /// also closes the transport, preventing any reissue or further fallback.
+    fn destroy(
+        &mut self,
+        number: u32,
+        command: &mut impl QpCommand,
+        output: &mut CmdMailbox,
+    ) -> Mlx5Result<()> {
+        let grant = self
+            .0
+            .as_ref()
+            .filter(|grant| grant.number == number)
+            .ok_or(Mlx5Error::InvalidParameter)?;
+        if !command.idle() {
+            return Err(Mlx5Error::DeviceNotReady);
+        }
+        let mut input = CmdMailbox::zeroed();
+        crate::cmd::res::build_destroy_qp_input(&mut input, grant.number);
+        let previous = command.uid();
+        command.select(grant.uid);
+        let result = command.submit(CmdOpcode::DestroyQp, &input, 0x10, output, 0x10);
+        command.select(previous);
+        result?;
+        self.0 = None;
+        Ok(())
+    }
+
+    /// Do not select an unrelated TIS over an unreconciled probe.
+    fn admit_pf_fallback(&self, cause: Mlx5Error, idle: bool) -> Mlx5Result<()> {
+        if self.0.is_some() || !idle || !matches!(cause, Mlx5Error::CommandFailed(_)) {
+            return Err(cause);
+        }
+        Ok(())
+    }
+}
+
+fn on_underlay_tis_rejection(
+    failure: CommandFailure,
+    cleanup: impl FnOnce() -> Mlx5Result<()>,
+) -> Mlx5Result<()> {
+    if !matches!(failure, CommandFailure::Rejected(_)) {
+        return Err(failure.cause());
+    }
+    cleanup()
 }
 
 /// Consumed EQ entries remain owned until their ordinary-context action has
@@ -204,7 +331,7 @@ impl Mlx5Device {
             td: 0,
             mkey: 0,
             tx_mkey: 0,
-            underlay_qpn: 0,
+            underlay_qp: UnderlayQp::default(),
             mkey_info: None,
             sw_vhca_id: 0,
             sw_owner_id: [0; 4],
@@ -606,7 +733,6 @@ fn try_uid_candidates<T>(
     uids: &[u16],
     mut execute: impl FnMut(u16) -> Result<T, crate::error::CommandFailure>,
 ) -> Result<T, crate::error::CommandFailure> {
-    use crate::error::CommandFailure;
     let mut rejection = CommandFailure::NotPublished(Mlx5Error::NotSupported);
     for &uid in uids {
         match execute(uid) {
@@ -616,6 +742,186 @@ fn try_uid_candidates<T>(
         }
     }
     Err(rejection)
+}
+
+#[cfg(test)]
+mod underlay_tests {
+    use super::*;
+    use alloc::collections::VecDeque;
+
+    type Step = (u16, u16, u32, Result<(), CommandFailure>);
+
+    struct Script {
+        uid: u16,
+        terminal: bool,
+        steps: VecDeque<Step>,
+    }
+
+    impl Script {
+        fn new<const N: usize>(uid: u16, steps: [Step; N]) -> Self {
+            Self {
+                uid,
+                terminal: false,
+                steps: steps.into(),
+            }
+        }
+    }
+
+    impl QpCommand for Script {
+        fn idle(&self) -> bool {
+            !self.terminal
+        }
+
+        fn uid(&self) -> u16 {
+            self.uid
+        }
+
+        fn select(&mut self, uid: u16) {
+            self.uid = uid;
+        }
+
+        fn submit(
+            &mut self,
+            opcode: CmdOpcode,
+            input: &CmdMailbox,
+            in_len: u32,
+            output: &mut CmdMailbox,
+            out_len: u32,
+        ) -> Result<(), CommandFailure> {
+            assert!(self.idle());
+            let (op, uid, number, result) = self.steps.pop_front().expect("unexpected QP command");
+            assert!(CmdQueue::opcode_uses_uid(opcode));
+            assert_eq!((opcode as u16, self.uid, out_len), (op, uid, 16));
+            // Linux adc218676eef mlx5_ifc_create_qp_out_bits and
+            // mlx5_ifc_destroy_qp_in_bits: qpn starts at bit 72, not op_mod.
+            if op == 0x500 {
+                assert_eq!(in_len, 0x110);
+                // Even a rejected command may leave plausible stale output.
+                output.data[8..12].copy_from_slice(&number.to_be_bytes());
+                output.data[8] = 0xee;
+            } else {
+                assert_eq!((op, in_len), (0x501, 16));
+                let mut expected = [0u8; 16];
+                expected[9..12].copy_from_slice(&number.to_be_bytes()[1..]);
+                assert_eq!(&input.data[..16], &expected);
+            }
+            self.terminal = matches!(result, Err(CommandFailure::OutcomeUnknown(_)));
+            result
+        }
+    }
+
+    #[test]
+    fn underlay_qp_records_the_accepted_uid_and_includes_number_zero() {
+        for number in [0, 0xabcdef] {
+            let mut qp = UnderlayQp::default();
+            let mut cmd = Script::new(
+                7,
+                [
+                    (0x500, 7, 0xdead, Err(CommandFailure::Rejected(3))),
+                    (0x500, 0, number, Ok(())),
+                    (0x501, 0, number, Ok(())),
+                ],
+            );
+            let input = CmdMailbox::zeroed();
+            let mut output = CmdMailbox::zeroed();
+            assert_eq!(qp.acquire(&mut cmd, false, &input, &mut output), Ok(number));
+            assert_eq!((cmd.uid(), qp.number()), (7, Some(number)));
+            assert!(qp.acquire(&mut cmd, false, &input, &mut output).is_err());
+            assert!(qp.destroy(number ^ 1, &mut cmd, &mut output).is_err());
+            assert_eq!(qp.destroy(number, &mut cmd, &mut output), Ok(()));
+            assert_eq!((cmd.uid(), qp.number()), (7, None));
+            assert!(qp.destroy(number, &mut cmd, &mut output).is_err());
+            assert!(cmd.steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn underlay_qp_failed_create_never_adopts_stale_output() {
+        for (uid, failure) in [
+            (0, CommandFailure::Rejected(3)),
+            (7, CommandFailure::NotPublished(Mlx5Error::DeviceNotReady)),
+            (7, CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout)),
+        ] {
+            let mut cmd = Script::new(uid, [(0x500, uid, 0xabcdef, Err(failure))]);
+            let mut qp = UnderlayQp::default();
+            let mut output = CmdMailbox::zeroed();
+            assert_eq!(
+                qp.acquire(&mut cmd, false, &CmdMailbox::zeroed(), &mut output),
+                Err(failure)
+            );
+            assert_eq!((qp.number(), cmd.uid()), (None, uid));
+            assert!(qp.destroy(0xabcdef, &mut cmd, &mut output).is_err());
+            assert_eq!(
+                qp.admit_pf_fallback(failure.cause(), cmd.idle()).is_ok(),
+                matches!(failure, CommandFailure::Rejected(_))
+            );
+            assert!(cmd.steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn underlay_tis_uncertainty_never_releases_its_qp() {
+        for failure in [
+            CommandFailure::NotPublished(Mlx5Error::DeviceNotReady),
+            CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout),
+        ] {
+            let mut cmd = Script::new(7, [(0x500, 7, 9, Ok(()))]);
+            let mut qp = UnderlayQp::default();
+            let mut output = CmdMailbox::zeroed();
+            qp.acquire(&mut cmd, false, &CmdMailbox::zeroed(), &mut output)
+                .unwrap();
+            let result =
+                on_underlay_tis_rejection(failure, || qp.destroy(9, &mut cmd, &mut output));
+            assert_eq!(result, Err(failure.cause()));
+            assert_eq!(qp.number(), Some(9));
+            assert!(qp.admit_pf_fallback(failure.cause(), cmd.idle()).is_err());
+            assert!(cmd.steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn underlay_qp_failed_release_retains_owner_and_blocks_fallback() {
+        for failure in [
+            CommandFailure::Rejected(3),
+            CommandFailure::NotPublished(Mlx5Error::DeviceNotReady),
+            CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout),
+        ] {
+            let mut cmd = Script::new(
+                7,
+                [
+                    (0x500, 7, 0xabcdef, Ok(())),
+                    (0x501, 7, 0xabcdef, Err(failure)),
+                ],
+            );
+            let mut qp = UnderlayQp::default();
+            let mut output = CmdMailbox::zeroed();
+            let number = qp
+                .acquire(&mut cmd, false, &CmdMailbox::zeroed(), &mut output)
+                .unwrap();
+            cmd.select(9);
+            let result = on_underlay_tis_rejection(CommandFailure::Rejected(3), || {
+                qp.destroy(number, &mut cmd, &mut output)
+            });
+            assert_eq!(result, Err(failure.cause()));
+            assert_eq!((cmd.uid(), qp.number()), (9, Some(0xabcdef)));
+            assert!(
+                qp.admit_pf_fallback(Mlx5Error::CommandFailed(3), cmd.idle())
+                    .is_err()
+            );
+            if !cmd.idle() {
+                assert!(qp.destroy(number, &mut cmd, &mut output).is_err());
+            } else {
+                cmd.steps.push_back((0x501, 7, number, Ok(())));
+                qp.destroy(number, &mut cmd, &mut output).unwrap();
+                assert_eq!((cmd.uid(), qp.number()), (9, None));
+                assert!(
+                    qp.admit_pf_fallback(Mlx5Error::CommandFailed(3), cmd.idle())
+                        .is_ok()
+                );
+            }
+            assert!(cmd.steps.is_empty());
+        }
+    }
 }
 
 #[cfg(test)]

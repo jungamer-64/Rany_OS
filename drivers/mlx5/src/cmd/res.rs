@@ -118,7 +118,8 @@ pub fn parse_create_qp_output(out_mbox: &CmdMailbox) -> u32 {
 /// DESTROY_QP コマンド入力の構築
 pub fn build_destroy_qp_input(in_mbox: &mut CmdMailbox, qpn: u32) {
     *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, qpn & 0x00FF_FFFF);
+    // Linux adc218676eef mlx5_ifc_destroy_qp_in_bits: qpn follows op_mod.
+    in_mbox.write_be32(0x08, qpn & 0x00ff_ffff);
 }
 
 /// CREATE_MKEY コマンド入力の構築
