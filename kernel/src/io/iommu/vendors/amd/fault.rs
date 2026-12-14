@@ -114,9 +114,15 @@ impl AmdDeferredFaultQueue {
         self.dropped.swap(0, Ordering::Relaxed)
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+    fn has_pending_work(&self) -> bool {
+        // The count carries no event payload. Only the drain takes it.
+        let has_records = !self.queue.is_empty();
+        deferred_work_pending(has_records, self.dropped.load(Ordering::Relaxed))
     }
+}
+
+fn deferred_work_pending(has_records: bool, dropped: usize) -> bool {
+    has_records || dropped != 0
 }
 
 // ---------------------------------------------------------------------------
@@ -130,6 +136,15 @@ pub(crate) static AMD_CMD_WAITERS: WakerQueue = WakerQueue::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn deferred_work_includes_pending_drop_counts() {
+        assert!(!deferred_work_pending(false, 0));
+        assert!(deferred_work_pending(false, 1));
+        assert!(deferred_work_pending(true, 0));
+        assert!(deferred_work_pending(true, 2));
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
@@ -210,11 +225,11 @@ pub(crate) fn drain_deferred_faults_with_driver(driver: Option<&AmdIommuDriver>)
 
 async fn wait_for_fault_events() {
     poll_fn(|cx| {
-        if !AMD_DEFERRED_FAULT_QUEUE.is_empty() {
+        if AMD_DEFERRED_FAULT_QUEUE.has_pending_work() {
             return Poll::Ready(());
         }
         AMD_FAULT_WAKERS.register(cx.waker());
-        if !AMD_DEFERRED_FAULT_QUEUE.is_empty() {
+        if AMD_DEFERRED_FAULT_QUEUE.has_pending_work() {
             return Poll::Ready(());
         }
         Poll::Pending
