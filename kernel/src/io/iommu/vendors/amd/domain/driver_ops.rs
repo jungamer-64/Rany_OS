@@ -533,6 +533,7 @@ fn unregistered_driver_without_units() -> AmdIommuDriver {
         Vec::new(),
         Vec::new(),
         hashbrown::HashMap::new(),
+        AmdIommuDriver::prepare_page_table_pool().unwrap(),
     )
     .unwrap()
 }

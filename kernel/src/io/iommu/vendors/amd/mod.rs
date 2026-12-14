@@ -221,15 +221,19 @@ pub(super) struct AmdDomainInfo {
 // ---------------------------------------------------------------------------
 
 impl AmdIommuDriver {
+    fn prepare_page_table_pool() -> Result<Arc<PageTablePool>, IommuError> {
+        PageTablePool::try_new(crate::mm::numa::topology::num_nodes().max(1), 32)
+    }
+
     pub(crate) fn new(
         units: Vec<AmdIommuUnit>,
         ivmd_ranges: Vec<AmdIvmdRange>,
         cmd_states: Vec<PoisonLock<AmdCommandState>>,
         event_logs: Vec<Option<AmdEventLog>>,
         device_tables: HashMap<u16, AmdDeviceTable>,
+        page_table_pool: Arc<PageTablePool>,
     ) -> Result<Self, IommuError> {
         let requester_aliases = domain::requester_aliases(&units)?;
-        let page_table_pool = PageTablePool::new(crate::mm::numa::topology::num_nodes().max(1), 32);
         let max_addr_bits = units
             .iter()
             .map(|u| u.max_addr_bits)
@@ -306,6 +310,7 @@ impl AmdIommuDriver {
         cmd_states: Vec<PoisonLock<AmdCommandState>>,
         event_logs: Vec<Option<AmdEventLog>>,
         device_tables: HashMap<u16, AmdDeviceTable>,
+        page_table_pool: Arc<PageTablePool>,
     ) -> Result<(), IommuError> {
         if get_iommu_driver().is_some() {
             return Err(IommuError::AlreadyInitialized);
@@ -314,8 +319,14 @@ impl AmdIommuDriver {
         if crate::task::scheduler_snapshot().is_none() {
             return Err(IommuError::RuntimeUnavailable);
         }
-        let driver =
-            AmdIommuDriver::new(units, ivmd_ranges, cmd_states, event_logs, device_tables)?;
+        let driver = AmdIommuDriver::new(
+            units,
+            ivmd_ranges,
+            cmd_states,
+            event_logs,
+            device_tables,
+            page_table_pool,
+        )?;
         init_driver(Arc::new(IommuBackend::Amd(Arc::new(driver))));
         #[cfg(not(test))]
         crate::services::start_amd_services()?;
@@ -454,14 +465,21 @@ mod startup_tests {
             write: false,
             exclusion: false,
         };
+        let page_table_pool = AmdIommuDriver::prepare_page_table_pool().unwrap();
         let driver = AmdIommuDriver::new(
             Vec::new(),
             alloc::vec![range],
             Vec::new(),
             Vec::new(),
             HashMap::new(),
+            Arc::clone(&page_table_pool),
         )
         .unwrap();
+        assert!(Arc::ptr_eq(&driver.page_table_pool, &page_table_pool));
+        assert_eq!(
+            driver.page_table_pool.num_nodes(),
+            crate::mm::numa::topology::num_nodes().max(1)
+        );
         assert_eq!(
             driver.iova_allocator.base() + driver.iova_allocator.size(),
             1 << 36

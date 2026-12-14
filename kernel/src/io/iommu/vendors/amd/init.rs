@@ -304,6 +304,10 @@ pub fn init_iommu_from_ivrs(ivrs: &[u8], _config: IommuConfig) -> Result<(), Iom
         return Err(IommuError::NotPresent);
     }
 
+    // Reserve the empty caches before acquiring command, event or device-table
+    // RAM: those physical allocations require explicit retirement.
+    let page_table_pool = AmdIommuDriver::prepare_page_table_pool()?;
+
     // Security: Register IOMMU register ranges as protected
     for unit in &units {
         crate::io::iommu::runtime::security::register_protected_region(
@@ -324,7 +328,14 @@ pub fn init_iommu_from_ivrs(ivrs: &[u8], _config: IommuConfig) -> Result<(), Iom
     let unit_count = units.len();
     let ivmd_count = ivmd_ranges.len();
     let table_count = device_tables.len();
-    AmdIommuDriver::register_driver(units, ivmd_ranges, cmd_states, event_logs, device_tables)?;
+    AmdIommuDriver::register_driver(
+        units,
+        ivmd_ranges,
+        cmd_states,
+        event_logs,
+        device_tables,
+        page_table_pool,
+    )?;
     log::info!(
         "AMD-Vi IVRS parsed ({} unit(s), {} IVMD range(s), {} cmd buffer(s) ready, {} event log(s) ready, {} device table(s))",
         unit_count,
