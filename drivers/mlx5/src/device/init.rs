@@ -10,7 +10,7 @@ use crate::cmd::{CmdMailbox, CmdQueue};
 use crate::defs::CmdOpcode;
 use crate::defs::MLX5_CMD_MBOX_SIZE;
 use crate::device::{DeviceState, Mlx5Device};
-use crate::error::{Mlx5Error, Mlx5Result};
+use crate::error::{CommandFailure, Mlx5Error, Mlx5Result};
 use alloc::vec; // bring `vec!` macro into scope for candidate lists
 use alloc::vec::Vec;
 // unused MkeyParams removed
@@ -67,6 +67,16 @@ fn finish_optional_boot_command(
         log::warn!(target: "mlx5", "Optional {} failed: {:?}", operation, cause);
     }
     Ok(())
+}
+
+// Linux adc218676eef mlx5_ifc_enable_hca_{in,out}_bits. The self command
+// has a reserved UID and returns status, syndrome and one reserved dword.
+fn submit_self_hca_enable(
+    input: &mut CmdMailbox,
+    execute: impl FnOnce(CmdOpcode, &CmdMailbox, u32, u32) -> Result<(), CommandFailure>,
+) -> Result<(), CommandFailure> {
+    build_enable_hca_input(input, 0);
+    execute(CmdOpcode::EnableHca, input, 0x10, 0x0c)
 }
 
 impl Mlx5Device {
@@ -375,10 +385,9 @@ impl Mlx5Device {
         log::info!(target: "mlx5", "Enabling HCA...");
         let mut command_input = CmdMailbox::zeroed();
         let in_mbox = &mut command_input;
-        build_enable_hca_input(in_mbox, 0);
-        // enable_hca doesn't return any useful output, but the command can fail
-        // when the UID isn't correct on a VF.  Try candidate UIDs.
-        self.execute_command(CmdOpcode::EnableHca, in_mbox, 16, 16)?;
+        submit_self_hca_enable(in_mbox, |opcode, input, in_len, out_len| {
+            self.execute_command(opcode, input, in_len, out_len)
+        })?;
         crate::boot_trace("[MLX5_BOOT] enable_hca done\n");
 
         if self.is_vf() {
@@ -1258,6 +1267,31 @@ mod tests {
     use super::{
         Mlx5Device, Mlx5Error, TxTisAttemptKind, finish_optional_boot_command, finish_rx_steering,
     };
+
+    #[test]
+    fn self_hca_enable_submits_inline_mailboxes_and_preserves_outcomes() {
+        use super::{CmdMailbox, CmdQueue, CommandFailure, submit_self_hca_enable};
+
+        let mut input = CmdMailbox::zeroed();
+        for completion in [
+            Ok(()),
+            Err(CommandFailure::Rejected(3)),
+            Err(CommandFailure::NotPublished(Mlx5Error::DeviceNotReady)),
+            Err(CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout)),
+        ] {
+            input.data[..16].fill(0xff);
+            let mut submitted = false;
+            let result = submit_self_hca_enable(&mut input, |op, mailbox, in_len, out_len| {
+                submitted = true;
+                assert_eq!((op as u16, in_len, out_len), (0x104, 16, 12));
+                assert!(!CmdQueue::opcode_uses_uid(op));
+                assert_eq!(&mailbox.data[..16], &[0; 16]);
+                completion
+            });
+            assert!(submitted);
+            assert_eq!(result, completion);
+        }
+    }
 
     #[test]
     fn local_rx_requires_table_and_multicast_wildcard() {
