@@ -151,6 +151,12 @@ fn enqueue_arp_cache_insert(
     ))
 }
 
+// Legacy futures return an empty list on dispatch failure. Only a completed
+// future with a successfully submitted command carries a worker's list.
+fn checked_connection_rows<T>(sent: bool, rows: Vec<T>) -> Result<Vec<T>, &'static str> {
+    sent.then_some(rows).ok_or("network event dispatch failed")
+}
+
 /// 非同期UDPエンドポイント一覧取得Future
 pub struct GetUdpEndpointsFuture {
     runtime: NetRuntimeHandle,
@@ -168,6 +174,11 @@ impl GetUdpEndpointsFuture {
             command_future,
             sent: false,
         }
+    }
+
+    pub(crate) async fn checked(mut self) -> Result<Vec<UdpEndpointInfo>, &'static str> {
+        let rows = (&mut self).await;
+        checked_connection_rows(self.sent, rows)
     }
 }
 
@@ -219,6 +230,11 @@ impl GetTcpConnectionsFuture {
             sent: false,
         }
     }
+
+    pub(crate) async fn checked(mut self) -> Result<Vec<TcpConnectionInfo>, &'static str> {
+        let rows = (&mut self).await;
+        checked_connection_rows(self.sent, rows)
+    }
 }
 
 impl Future for GetTcpConnectionsFuture {
@@ -249,6 +265,60 @@ impl Future for GetTcpConnectionsFuture {
 
 pub fn get_tcp_connections_in(runtime: NetRuntimeHandle) -> GetTcpConnectionsFuture {
     GetTcpConnectionsFuture::new(runtime)
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn checked_connection_lists_distinguish_dispatch_failure_from_empty_replies() {
+    use core::pin::pin;
+    use core::task::Waker;
+
+    fn rejected<T>(
+        checked: impl Future<Output = Result<Vec<T>, &'static str>>,
+        legacy: impl Future<Output = Vec<T>>,
+    ) {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            pin!(checked).poll(&mut cx),
+            Poll::Ready(Err("network event dispatch failed"))
+        ));
+        assert!(matches!(pin!(legacy).poll(&mut cx), Poll::Ready(rows) if rows.is_empty()));
+    }
+
+    fn empty_reply<T>(
+        checked: impl Future<Output = Result<Vec<T>, &'static str>>,
+        ticket: CommandReplyTicket<Vec<T>>,
+    ) where
+        Vec<T>: command::CommandReplyPayload,
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut checked = pin!(checked);
+        assert!(checked.as_mut().poll(&mut cx).is_pending());
+        command::complete_command(ticket, Vec::new());
+        assert!(matches!(checked.as_mut().poll(&mut cx), Poll::Ready(Ok(rows)) if rows.is_empty()));
+    }
+
+    assert!(crate::cpu::try_runtime().is_none());
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    rejected(
+        get_tcp_connections_in(runtime).checked(),
+        get_tcp_connections_in(runtime),
+    );
+    rejected(
+        get_udp_endpoints_in(runtime).checked(),
+        get_udp_endpoints_in(runtime),
+    );
+
+    // Start at the admitted phase and complete the real tickets directly.
+    // No connection table or endpoint registry is consulted.
+    let mut tcp = get_tcp_connections_in(runtime);
+    tcp.sent = true;
+    let tcp_ticket = tcp.reply;
+    empty_reply(tcp.checked(), tcp_ticket);
+    let mut udp = get_udp_endpoints_in(runtime);
+    udp.sent = true;
+    let udp_ticket = udp.reply;
+    empty_reply(udp.checked(), udp_ticket);
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]

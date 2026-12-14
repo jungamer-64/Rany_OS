@@ -500,10 +500,15 @@ impl NetNamespace {
         if let Err(e) = Self::require_net_admin("net.tcp") {
             return e;
         }
-        let connections = crate::net::api::connections::get_tcp_connections_in(
+        let connections = match crate::net::api::connections::get_tcp_connections_in(
             crate::net::runtime::default_runtime(),
         )
-        .await;
+        .checked()
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return ExoValue::Error(String::from(error)),
+        };
         let values: Vec<ExoValue> = connections
             .into_iter()
             .map(|c| {
@@ -528,10 +533,15 @@ impl NetNamespace {
         if let Err(e) = Self::require_net_admin("net.udp") {
             return e;
         }
-        let endpoints = crate::net::api::connections::get_udp_endpoints_in(
+        let endpoints = match crate::net::api::connections::get_udp_endpoints_in(
             crate::net::runtime::default_runtime(),
         )
-        .await;
+        .checked()
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return ExoValue::Error(String::from(error)),
+        };
         let values: Vec<ExoValue> = endpoints
             .into_iter()
             .map(|e| {
@@ -555,14 +565,24 @@ impl NetNamespace {
         if let Err(e) = Self::require_net_admin("net.netstat") {
             return e;
         }
-        let tcp_connections = crate::net::api::connections::get_tcp_connections_in(
+        let tcp_connections = match crate::net::api::connections::get_tcp_connections_in(
             crate::net::runtime::default_runtime(),
         )
-        .await;
-        let udp_endpoints = crate::net::api::connections::get_udp_endpoints_in(
+        .checked()
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return ExoValue::Error(String::from(error)),
+        };
+        let udp_endpoints = match crate::net::api::connections::get_udp_endpoints_in(
             crate::net::runtime::default_runtime(),
         )
-        .await;
+        .checked()
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return ExoValue::Error(String::from(error)),
+        };
 
         let tcp_values: Vec<ExoValue> = tcp_connections
             .into_iter()

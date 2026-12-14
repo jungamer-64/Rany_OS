@@ -314,6 +314,26 @@ fn test_net_stats_requires_cap_net_admin() {
     }
 }
 
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn test_net_connection_lists_and_aliases_require_cap_net_admin() {
+    let mut shell = ExoShell::with_capabilities(CapabilitySet::empty());
+    for name in [
+        "net.tcp()",
+        "net.udp()",
+        "net.netstat()",
+        "net.connections()",
+    ] {
+        let result = complete_immediately(shell.eval(name));
+        assert!(
+            matches!(result, ExoValue::Error(s) if s.contains("CAP_NET_ADMIN")),
+            "{name}"
+        );
+    }
+    let alias = complete_immediately(shell.eval_alias("netstat"));
+    assert!(matches!(alias, ExoValue::Error(s) if s.contains("CAP_NET_ADMIN")));
+}
+
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 fn test_task_stats_requires_cap_sys_admin() {
