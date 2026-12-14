@@ -1090,6 +1090,38 @@ pub fn register_port_in(
     runtime: NetRuntimeHandle,
     registration: NetPortRegistration,
 ) -> Result<NetIfId, NetPortRegistrationError> {
+    register_port_with_policy_in(runtime, registration, ExistingPortPolicy::ReuseRunning)
+}
+
+/// A bridge receipt must refer to the driver this call actually registered.
+pub(crate) fn register_owned_port_in(
+    runtime: NetRuntimeHandle,
+    registration: NetPortRegistration,
+) -> Result<NetIfId, NetPortRegistrationError> {
+    register_port_with_policy_in(runtime, registration, ExistingPortPolicy::RequireVacant)
+}
+
+enum ExistingPortPolicy {
+    ReuseRunning,
+    RequireVacant,
+}
+
+impl ExistingPortPolicy {
+    fn resolve_running(self, if_id: NetIfId) -> Result<NetIfId, NetPortRegistrationError> {
+        match self {
+            Self::ReuseRunning => Ok(if_id),
+            Self::RequireVacant => Err(NetPortRegistrationError::NotPublished(
+                "network port already has an owner",
+            )),
+        }
+    }
+}
+
+fn register_port_with_policy_in(
+    runtime: NetRuntimeHandle,
+    registration: NetPortRegistration,
+    policy: ExistingPortPolicy,
+) -> Result<NetIfId, NetPortRegistrationError> {
     use alloc::collections::btree_map::Entry;
     let NetPortRegistration {
         driver,
@@ -1105,23 +1137,22 @@ pub fn register_port_in(
         match registry.port_map.entry(info.port_id) {
             Entry::Vacant(slot) => {
                 slot.insert(PortRegistrationSlot::Reserved);
-                None
+                Ok(None)
             }
             Entry::Occupied(slot) => match slot.get() {
                 PortRegistrationSlot::Bound(handle)
                     if handle.lifecycle() == PortLifecycle::Running =>
                 {
-                    Some(handle.binding.if_id)
+                    policy.resolve_running(handle.binding.if_id).map(Some)
                 }
-                _ => {
-                    return Err(NetPortRegistrationError::NotPublished(
-                        "network port is starting or stopping",
-                    ));
-                }
+                _ => Err(NetPortRegistrationError::NotPublished(
+                    "network port is starting or stopping",
+                )),
             },
         }
     };
-    if let Some(if_id) = existing {
+    // Release the registry lock before dropping a rejected driver or updating preferences.
+    if let Some(if_id) = existing? {
         manager::set_primary_preference_in(runtime, if_id, preference).map_err(|_| {
             NetPortRegistrationError::NotPublished("failed to update network interface preference")
         })?;
@@ -1352,6 +1383,22 @@ pub(crate) mod qemu_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn a_running_interface_is_reusable_but_not_a_new_bridge_receipt() {
+        let if_id = NetIfId(7);
+        assert_eq!(
+            ExistingPortPolicy::ReuseRunning
+                .resolve_running(if_id)
+                .unwrap(),
+            if_id
+        );
+        assert!(matches!(
+            ExistingPortPolicy::RequireVacant.resolve_running(if_id),
+            Err(NetPortRegistrationError::NotPublished(_))
+        ));
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]

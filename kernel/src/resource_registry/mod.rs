@@ -1334,7 +1334,7 @@ impl NetdevBridgeRegistry {
         );
         let info = adapter.info();
         let runtime = crate::net::runtime::default_runtime();
-        let outcome = net_device_runtime::register_port_in(
+        let outcome = net_device_runtime::register_owned_port_in(
             runtime,
             NetPortRegistration::new(info, adapter, PrimaryPortPolicy::Auto),
         );
