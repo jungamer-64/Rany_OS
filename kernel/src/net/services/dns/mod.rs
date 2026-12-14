@@ -686,7 +686,7 @@ pub const DNS_MAX_SERVERS: usize = 3;
 pub const DNS_MAX_SEARCH_DOMAINS: usize = 6;
 /// CNAME チェーン追跡の上限
 pub const DNS_MAX_CNAME_DEPTH: usize = 8;
-/// ネガティブキャッシュTTL（秒）
+/// SOA に基づくネガティブキャッシュ TTL の上限（秒）
 pub const DNS_NEGATIVE_CACHE_TTL_SECS: u32 = 30;
 
 /// DNS retry configuration

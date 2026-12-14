@@ -129,8 +129,8 @@ fn chain_addresses<A>(
     (addresses, ttl)
 }
 
-/// Caches the chained addresses of `response`, or NODATA when the chain
-/// reached none, and returns the first address.
+/// Only cache addresses here. A missing chain is not evidence of NODATA;
+/// negative admission needs the matching response's authority section.
 fn admit_answer<A: Copy>(
     cache: &PoisonLock<DnsCache<A>>,
     policy: &ResolverPolicy,
@@ -146,16 +146,17 @@ fn admit_answer<A: Copy>(
     if !client.policy_is_current(policy, current_tick) {
         return None;
     }
-    let first = addresses.first().copied();
-    let (answer, ttl) = if addresses.is_empty() {
-        (DnsCachedAnswer::Negative, DNS_NEGATIVE_CACHE_TTL_SECS)
-    } else {
-        (DnsCachedAnswer::Positive(addresses), ttl)
-    };
+    let first = addresses.first().copied()?;
     if let Ok(mut cache) = cache.lock() {
-        cache.insert(policy, key, answer, ttl, current_tick);
+        cache.insert(
+            policy,
+            key,
+            DnsCachedAnswer::Positive(addresses),
+            ttl,
+            current_tick,
+        );
     }
-    first
+    Some(first)
 }
 
 impl DnsClient {
@@ -491,37 +492,39 @@ impl DnsClient {
         }
     }
 
-    /// NXDOMAIN applies to every record type of the name (RFC 2308 Section 2.1).
+    /// NXDOMAIN covers the name; NODATA covers only the queried type (RFC 2308 §5).
     pub(super) fn cache_negative_response_for_name(
         &self,
-        policy: &ResolverPolicy,
-        name: &DnsNameOwned,
+        question: &super::parser::DnsQuestion<'_>,
         rcode: DnsResponseCode,
+        ttl: u32,
         current_tick: u64,
     ) {
-        if rcode != DnsResponseCode::NameError || !self.policy_is_current(policy, current_tick) {
+        let policy = question.policy;
+        let nxdomain = rcode == DnsResponseCode::NameError;
+        if (!nxdomain && rcode != DnsResponseCode::NoError)
+            || !self.policy_is_current(policy, current_tick)
+        {
             return;
         }
-        let Some(key) = DnsNormalizedName::from_name(name) else {
+        let Some(key) = DnsNormalizedName::from_name(question.name) else {
             return;
         };
-        if let Ok(mut cache) = self.ipv4_cache.lock() {
+        if (nxdomain || question.kind == DnsQueryType::A)
+            && let Ok(mut cache) = self.ipv4_cache.lock()
+        {
             cache.insert(
                 policy,
                 key.clone(),
                 DnsCachedAnswer::Negative,
-                DNS_NEGATIVE_CACHE_TTL_SECS,
+                ttl,
                 current_tick,
             );
         }
-        if let Ok(mut cache) = self.ipv6_cache.lock() {
-            cache.insert(
-                policy,
-                key,
-                DnsCachedAnswer::Negative,
-                DNS_NEGATIVE_CACHE_TTL_SECS,
-                current_tick,
-            );
+        if (nxdomain || question.kind == DnsQueryType::AAAA)
+            && let Ok(mut cache) = self.ipv6_cache.lock()
+        {
+            cache.insert(policy, key, DnsCachedAnswer::Negative, ttl, current_tick);
         }
     }
 

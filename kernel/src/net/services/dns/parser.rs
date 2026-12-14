@@ -96,15 +96,55 @@ impl DnsClient {
         flags: u16,
         question: &DnsQuestion<'_>,
         current_tick: u64,
+        negative_ttl: Option<u32>,
     ) -> Result<(), DnsResponseCode> {
         let rcode = DnsResponseCode::from_u8((flags & 0x0F) as u8);
-        if rcode as u8 == DnsResponseCode::NoError as u8 {
+        if let Some(ttl) = negative_ttl {
+            self.cache_negative_response_for_name(question, rcode, ttl, current_tick);
+        }
+        if rcode == DnsResponseCode::NoError {
             return Ok(());
         }
 
         self.stats.errors.fetch_add(1, Ordering::Relaxed);
-        self.cache_negative_response_for_name(question.policy, question.name, rcode, current_tick);
         Err(rcode)
+    }
+
+    /// RFC 2308 §§3,5: only the enclosing zone's SOA bounds this denial.
+    /// Unusable SOA data prevents caching, not delivery of the response.
+    fn negative_ttl(
+        payload: &PacketPayload,
+        view: &PacketPayloadView<'_>,
+        query: &DnsNameOwned,
+        soa: &DnsRecordHeader,
+    ) -> Option<u32> {
+        let owner = soa.name.labels();
+        let suffix = query.labels().len().checked_sub(owner.len())?;
+        if compare_dns_name_ranges(payload, owner, query.payload(), &query.labels()[suffix..])
+            .is_ne()
+        {
+            return None;
+        }
+        // MNAME and RNAME (possibly compressed), followed by exactly five u32s.
+        let end = soa.rdata_offset.checked_add(soa.rdlength)?;
+        let fields = end.checked_sub(20)?;
+        if fields <= soa.rdata_offset {
+            return None;
+        }
+        let rname = Self::parse_name_payload(payload, view, soa.rdata_offset)
+            .ok()?
+            .next_offset;
+        if rname >= fields
+            || Self::parse_name_payload(payload, view, rname)
+                .ok()?
+                .next_offset
+                != fields
+        {
+            return None;
+        }
+        let minimum = u32::from_be_bytes(view.read_array::<4>(end - 4)?);
+        let ttl = soa.ttl.min(minimum).min(DNS_NEGATIVE_CACHE_TTL_SECS);
+        (ttl > 0).then_some(ttl)
     }
 
     fn parse_section_counts_payload(
@@ -182,10 +222,28 @@ impl DnsClient {
                 records.push(self.build_record_meta_payload(&payload, &view, header));
             }
         }
-        for _ in 0..counts.nscount + counts.arcount {
-            self.parse_record_header_payload(&payload, &view, &mut offset)?;
+        // No alias inference: require an empty answer and one IN SOA in
+        // authority. Finish validating every declared section before admission.
+        const SOA: u16 = 6;
+        let mut soa = None;
+        let mut ambiguous = counts.acount != 0;
+        for _ in 0..counts.nscount {
+            let header = self.parse_record_header_payload(&payload, &view, &mut offset)?;
+            if !ambiguous && header.rtype == SOA && header.rclass == DnsQueryClass::IN as u16 {
+                ambiguous = soa.replace(header).is_some();
+            }
         }
-        self.handle_response_code_payload(flags, question, current_tick)?;
+        for _ in 0..counts.arcount {
+            let header = self.parse_record_header_payload(&payload, &view, &mut offset)?;
+            // An EDNS extended error must not look like success or NXDOMAIN.
+            if header.rtype == DnsQueryType::OPT as u16 && header.ttl >> 24 != 0 {
+                ambiguous = true;
+            }
+        }
+        let negative_ttl = soa
+            .filter(|_| !ambiguous)
+            .and_then(|record| Self::negative_ttl(&payload, &view, question.name, &record));
+        self.handle_response_code_payload(flags, question, current_tick, negative_ttl)?;
         self.stats
             .responses_received
             .fetch_add(1, Ordering::Relaxed);
@@ -438,14 +496,140 @@ mod tests {
         assert!(nodata.records.is_empty());
     }
 
+    fn host_test() -> DnsNameOwned {
+        let data = payload(b"hosttest");
+        DnsNameOwned {
+            labels: alloc::vec![
+                PayloadRange::checked(&data, 0, 4).unwrap(),
+                PayloadRange::checked(&data, 4, 4).unwrap(),
+            ],
+            payload: data,
+        }
+    }
+
+    fn empty_reply(kind: DnsQueryType, code: DnsResponseCode) -> Vec<u8> {
+        let mut reply = alloc::vec![1, 0x23, 0x81, 0x80 | code as u8, 0, 1, 0, 0, 0, 0, 0, 0];
+        reply.extend_from_slice(b"\x04host\x04test\0");
+        reply.extend_from_slice(&(kind as u16).to_be_bytes());
+        reply.extend_from_slice(&1u16.to_be_bytes());
+        reply
+    }
+
+    fn append_soa(reply: &mut Vec<u8>, owner: &[u8], ttl: u32, minimum: u32) {
+        reply[9] += 1;
+        reply.extend_from_slice(owner);
+        reply.extend_from_slice(&[0, 6, 0, 1]);
+        reply.extend_from_slice(&ttl.to_be_bytes());
+        // ns.test, hostmaster.test, then the five fixed fields.
+        let names = b"\x02ns\xc0\x11\x0ahostmaster\xc0\x11";
+        reply.extend_from_slice(&((names.len() + 20) as u16).to_be_bytes());
+        reply.extend_from_slice(names);
+        for field in [1, 3600, 600, 86400, minimum] {
+            reply.extend_from_slice(&field.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn negative_cache_uses_soa_ttl_minimum_and_family_scope() {
+        use DnsQueryType::{A, AAAA};
+        use DnsResponseCode::{NameError, NoError};
+        let name = host_test();
+        let key = DnsNormalizedName::from_name(&name).unwrap();
+        for (kind, code, ttl, minimum, lifetime) in [
+            (A, NameError, 5, 9, 5u64),
+            (A, NoError, 12, 2, 2),
+            (AAAA, NoError, 60, 90, 30),
+        ] {
+            let client =
+                DnsClient::new(crate::net::runtime::context::tests::runtime_fixture(), 1000);
+            let policy = client.resolver_policy().unwrap();
+            let question = DnsQuestion {
+                id: 0x0123,
+                name: &name,
+                kind,
+                policy: &policy,
+            };
+            let mut bytes = empty_reply(kind, code);
+            append_soa(&mut bytes, b"\x04TeSt\0", ttl, minimum);
+            let packet = payload(&bytes);
+            let matched = MatchedReply::matches(&packet, &question).unwrap();
+            let result = client.parse_matched_response(
+                packet,
+                1000,
+                &question,
+                matched.flags,
+                matched.answer_offset,
+            );
+            assert_eq!(result.err(), (code == NameError).then_some(NameError));
+            let expires = 1000 + lifetime * 1000;
+            let v4 = client.ipv4_cache.lock().ok().expect("IPv4 DNS cache");
+            let v6 = client.ipv6_cache.lock().ok().expect("IPv6 DNS cache");
+            assert_eq!(
+                matches!(
+                    v4.lookup(&policy, &key, expires - 1),
+                    Some(DnsCachedAnswer::Negative)
+                ),
+                code == NameError || kind == A
+            );
+            assert_eq!(
+                matches!(
+                    v6.lookup(&policy, &key, expires - 1),
+                    Some(DnsCachedAnswer::Negative)
+                ),
+                code == NameError || kind == AAAA
+            );
+            assert!(v4.lookup(&policy, &key, expires).is_none());
+            assert!(v6.lookup(&policy, &key, expires).is_none());
+        }
+    }
+
+    #[test]
+    fn negative_cache_needs_one_covering_authority_soa_and_no_alias() {
+        let client = DnsClient::new(crate::net::runtime::context::tests::runtime_fixture(), 1000);
+        let policy = client.resolver_policy().unwrap();
+        let name = host_test();
+        let question = DnsQuestion {
+            id: 0x0123,
+            name: &name,
+            kind: DnsQueryType::A,
+            policy: &policy,
+        };
+        let base = empty_reply(question.kind, DnsResponseCode::NameError);
+        let check = |bytes: &[u8]| {
+            assert!(matches!(
+                client.parse_reply(payload(bytes), &question),
+                DnsReply::Answer(Err(DnsResponseCode::NameError))
+            ));
+            assert_eq!(client.cache_len(), (0, 0));
+        };
+        check(&base);
+        for (owner, ttl, minimum) in [
+            (&b"\x03est\0"[..], 60, 30),
+            (b"\xc0\x11", 0, 30),
+            (b"\xc0\x11", 60, 0),
+        ] {
+            let mut reply = base.clone();
+            append_soa(&mut reply, owner, ttl, minimum);
+            check(&reply);
+        }
+        let mut alias = base.clone();
+        alias[7] = 1;
+        alias.extend_from_slice(b"\xc0\x0c\0\x05\0\x01\0\0\0\x3c\0\x08\x05other\xc0\x11");
+        append_soa(&mut alias, b"\xc0\x11", 60, 30);
+        check(&alias);
+        let mut extra = base;
+        append_soa(&mut extra, b"\xc0\x11", 60, 30);
+        extra.swap(9, 11);
+        check(&extra);
+        extra.swap(9, 11);
+        append_soa(&mut extra, b"\xc0\x11", 60, 30);
+        check(&extra);
+    }
+
     #[test]
     fn late_nxdomain_cannot_populate_either_family_after_dns_change() {
         let client = DnsClient::new(crate::net::runtime::context::tests::runtime_fixture(), 1000);
-        let data = payload(b"host");
-        let name = DnsNameOwned {
-            labels: alloc::vec![PayloadRange::checked(&data, 0, 4).unwrap()],
-            payload: data,
-        };
+        let name = host_test();
         let old = client.resolver_policy().unwrap();
         let reply = |policy: &ResolverPolicy| {
             let question = DnsQuestion {
@@ -454,12 +638,10 @@ mod tests {
                 kind: DnsQueryType::A,
                 policy,
             };
-            let response = &[
-                1, 0x23, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0, 4, b'h', b'o', b's', b't', 0, 0, 1, 0,
-                1,
-            ];
+            let mut response = empty_reply(question.kind, DnsResponseCode::NameError);
+            append_soa(&mut response, b"\xc0\x11", 60, 30);
             assert!(matches!(
-                client.parse_reply(payload(response), &question),
+                client.parse_reply(payload(&response), &question),
                 DnsReply::Answer(Err(DnsResponseCode::NameError))
             ));
         };
