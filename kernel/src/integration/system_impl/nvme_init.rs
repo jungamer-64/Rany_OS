@@ -14,7 +14,9 @@ use crate::drivers::nvme::{
 };
 use kernel_api::KapiError;
 use kernel_api::abi::driver::PackedPciLocation;
-use kernel_api::dma::{CpuDmaLease, DmaAllocationRequest, DmaCloseError, DmaDirection};
+use kernel_api::dma::{
+    CpuDmaLease, DmaAllocationRequest, DmaCloseError, DmaDirection, DmaLeaseError,
+};
 use kernel_api::service::platform::{self, Bar, PciDeviceInfo, PciServices};
 
 use crate::integration::{IntegrationError, SystemIntegration};
@@ -478,9 +480,28 @@ impl SystemIntegration {
     }
 }
 
+// Identify returned this one-shot buffer to the CPU before its explicit
+// close. Resume only its failed unmap, never a controller or queue operation.
+fn retry_identify_close(slot: &mut Option<DmaCloseError>) {
+    if let Some(error) = slot.take_if(|error| error.cause() == DmaLeaseError::IommuFailure) {
+        let (_, lease) = error.into_parts();
+        *slot = lease.retry_close().err();
+    }
+}
+
 impl SystemIntegration {
     pub(super) fn progress_device_retirement(&mut self) {
         self.progress_ahci_maintenance();
+        // LOOP_PROOF: mode=bounded; reason=Visit each retained controller once and retry at most one Identify close per published owner.;
+        for owner in &mut self.nvme_controllers {
+            if let NvmeControllerState::Published {
+                identify_close_failure,
+                ..
+            } = &mut owner.state
+            {
+                retry_identify_close(identify_close_failure);
+            }
+        }
         if !crate::io::io_scheduler::io_scheduler().is_shutdown() {
             return;
         }
@@ -787,4 +808,10 @@ fn requested_queue_count() -> NonZeroU16 {
 
 fn timed_out(start: u64, timeout_ns: u64) -> bool {
     crate::time::best_effort_time_nanos().saturating_sub(start) >= timeout_ns
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn identify_retirement_retries_only_the_same_failed_unmap() {
+    crate::resource_registry::dma::assert_unmap_retry_ownership(retry_identify_close);
 }

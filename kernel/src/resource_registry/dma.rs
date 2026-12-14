@@ -1082,7 +1082,7 @@ pub(crate) fn cleanup_owner(owner: DomainId) -> DmaCleanupStats {
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
-pub(crate) use retirement_tests::assert_single_retirement_turn;
+pub(crate) use retirement_tests::{assert_single_retirement_turn, assert_unmap_retry_ownership};
 
 #[cfg(test)]
 mod retirement_tests {
@@ -1203,6 +1203,34 @@ mod retirement_tests {
             attempts: AtomicUsize::new(0),
             abandoned: AtomicUsize::new(0),
         })
+    }
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    pub(crate) fn assert_unmap_retry_ownership(
+        retry: fn(&mut Option<kernel_api::dma::DmaCloseError>),
+    ) {
+        let owner = retirement_lease();
+        let mut slot = CpuDmaLease::from_authority(owner.clone()).close().err();
+        retry(&mut slot);
+        assert_eq!(slot.as_ref().unwrap().cause(), DmaLeaseError::IommuFailure);
+        assert_eq!(owner.attempts.load(Ordering::Relaxed), 1);
+        assert!(!owner.released.load(Ordering::Acquire));
+        owner.failed.store(false, Ordering::Release);
+        retry(&mut slot);
+        assert!(slot.is_none());
+        retry(&mut slot);
+        assert_eq!(owner.attempts.load(Ordering::Relaxed), 2);
+        assert!(owner.released.load(Ordering::Acquire));
+        assert_eq!(owner.abandoned.load(Ordering::Relaxed), 0);
+
+        let stale = retirement_lease();
+        let mut slot = CpuDmaLease::from_authority(stale.clone()).close().err();
+        stale.retired_by_owner.store(true, Ordering::Release);
+        retry(&mut slot);
+        retry(&mut slot);
+        assert_eq!(slot.as_ref().unwrap().cause(), DmaLeaseError::StaleLease);
+        assert_eq!(stale.attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(stale.abandoned.load(Ordering::Relaxed), 0);
     }
 
     fn retained_lease(scheduler: &crate::io::io_scheduler::IoScheduler) -> Arc<RetirementLease> {
