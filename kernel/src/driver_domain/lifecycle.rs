@@ -143,6 +143,26 @@ pub fn create(config: &DriverDomainConfig) -> Result<DriverDomainId, DriverDomai
     Ok(id)
 }
 
+/// Prepare both owned names before changing the cell state or mapping the image.
+fn prepare_load_names(raw: &str) -> Result<(String, String), DriverDomainError> {
+    const PREFIX: &str = "drv:";
+    let domain_len = PREFIX
+        .len()
+        .checked_add(raw.len())
+        .ok_or(DriverDomainError::OutOfMemory)?;
+    let mut name = String::new();
+    let mut domain_name = String::new();
+    name.try_reserve_exact(raw.len())
+        .map_err(|_| DriverDomainError::OutOfMemory)?;
+    domain_name
+        .try_reserve_exact(domain_len)
+        .map_err(|_| DriverDomainError::OutOfMemory)?;
+    name.push_str(raw);
+    domain_name.push_str(PREFIX);
+    domain_name.push_str(raw);
+    Ok((name, domain_name))
+}
+
 /// DriverCellにドライバartifact（raw ELF / driver pack）をロード
 ///
 /// 1. ドライバartifactをCellとしてロード（署名検証 + Type ID Check）
@@ -160,7 +180,7 @@ pub fn load<'a>(
 ) -> Result<(CellId, DomainId), DriverDomainError> {
     let manager = driver_domain_manager();
     let _invocation = manager.reserve_call(id, super::LifecycleOperation::Load)?;
-    let (name, allow_unsafe) = manager.with_cell_mut(id, |cell| {
+    let (name, domain_name, allow_unsafe) = manager.with_cell_mut(id, |cell| {
         if cell.state != DriverDomainState::Created && cell.state != DriverDomainState::Stopped {
             return Err(DriverDomainError::InvalidStateTransition {
                 from: cell.state,
@@ -170,8 +190,9 @@ pub fn load<'a>(
         if cell.cell_id.is_some() || cell.domain_id.is_some() || !cell.driver_handles.is_empty() {
             return Err(DriverDomainError::OwnerRetained { id });
         }
+        let (name, domain_name) = prepare_load_names(&cell.name)?;
         cell.transition_to(DriverDomainState::Loading);
-        Ok((cell.name.clone(), cell.allow_unsafe))
+        Ok((name, domain_name, cell.allow_unsafe))
     })??;
 
     // 1. ドライバartifactをCellとしてロード
@@ -192,7 +213,6 @@ pub fn load<'a>(
     manager.with_cell_mut(id, |cell| cell.set_cell_id(cell_id))?;
 
     // 2. 対応するDomainを作成
-    let domain_name = format!("drv:{}", name);
     let domain_id = match crate::domain::create_domain(domain_name) {
         Ok(did) => did,
         Err(e) => {
@@ -668,6 +688,22 @@ pub(crate) fn progress_startups() {
                 log::error!("driver startup {id} failed with its owner retained: {cause}")
             }
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn load_names_preserve_utf8_and_prepend_domain_prefix() {
+    for (raw, expected, bytes) in [
+        ("", "drv:", 0),
+        ("nvme0", "drv:nvme0", 5),
+        ("仮想ネットワーク", "drv:仮想ネットワーク", 24),
+        ("drv:仮想", "drv:drv:仮想", 10),
+    ] {
+        let (name, domain_name) = prepare_load_names(raw).unwrap();
+        assert_eq!(name, raw);
+        assert_eq!(domain_name, expected);
+        assert_eq!((name.len(), domain_name.len()), (bytes, bytes + 4));
     }
 }
 
