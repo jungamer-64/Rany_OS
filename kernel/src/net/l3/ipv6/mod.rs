@@ -16,6 +16,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use super::icmpv6::Icmpv6Type;
 use super::ipv4::IpProtocol;
 
 // =====================================================
@@ -571,74 +572,116 @@ pub(crate) const NO_NEXT_HEADER: IpProtocol = IpProtocol::Unknown(EXT_HEADER_NO_
 /// Maximum number of extension headers to traverse in a single packet.
 pub const MAX_EXTENSION_HEADERS: usize = 16;
 
-/// Check if a buffer contains a complete IPv6 header chain (RFC 8200/7112).
-///
-/// Returns true if the chain ends with an upper-layer protocol or NoNextHeader
-/// within the provided buffer.
-pub fn is_header_chain_complete(mut next_header: u8, mut data: &[u8]) -> bool {
+enum FirstFragmentTerminal {
+    Other,
+    Icmpv6(Icmpv6Type),
+}
+
+impl FirstFragmentTerminal {
+    fn allows_time_exceeded(self) -> bool {
+        // RFC 4443 §2.4(e.1–2). The timeout quote ends at the Fragment
+        // header, so the message type is no longer available in that quote.
+        match self {
+            Self::Other => true,
+            Self::Icmpv6(kind) => !kind.is_error() && kind != Icmpv6Type::Redirect,
+        }
+    }
+}
+
+/// Classify the terminal header during the existing RFC 8200/7112 walk.
+/// An incomplete or rejected chain has no terminal classification.
+fn first_fragment_terminal(mut next_header: u8, mut data: &[u8]) -> Option<FirstFragmentTerminal> {
     let mut headers_seen = 0;
     // LOOP_PROOF: mode=event; reason=Loop progress is controlled by explicit break or return on state transitions/events.;
     loop {
         headers_seen += 1;
         if headers_seen > MAX_EXTENSION_HEADERS {
-            return false;
+            return None;
         }
 
         match next_header {
             EXT_HEADER_HOP_BY_HOP | EXT_HEADER_ROUTING | EXT_HEADER_DESTINATION => {
                 if data.len() < 8 {
-                    return false;
+                    return None;
                 }
 
                 // SECURITY: RFC 5095 に従い Routing Header Type 0 を拒否する。
                 if next_header == EXT_HEADER_ROUTING && data[2] == 0 {
-                    return false;
+                    return None;
                 }
 
                 let ext_next = data[0];
                 let ext_len = (data[1] as usize + 1) * 8;
                 if data.len() < ext_len {
-                    return false;
+                    return None;
                 }
                 next_header = ext_next;
                 data = &data[ext_len..];
             }
             EXT_HEADER_AUTH => {
                 if data.len() < 8 {
-                    return false;
+                    return None;
                 }
                 let ext_next = data[0];
                 let ext_len = (data[1] as usize + 2) * 4;
                 if data.len() < ext_len {
-                    return false;
+                    return None;
                 }
                 next_header = ext_next;
                 data = &data[ext_len..];
             }
             EXT_HEADER_FRAGMENT => {
                 // RFC 8200: A packet must not contain more than one Fragment header.
-                return false;
+                return None;
             }
-            EXT_HEADER_NO_NEXT => {
-                return true;
-            }
-            EXT_HEADER_ESP => {
+            EXT_HEADER_NO_NEXT | EXT_HEADER_ESP => {
                 // RFC 7112: ESP terminates the header chain for parsing purposes.
-                return true;
+                return Some(FirstFragmentTerminal::Other);
             }
             _ => {
                 // Upper-layer protocol found.
                 // RFC 7112: The first fragment MUST contain the entire IPv6 header chain,
                 // up to and including the first upper-layer header.
-                let min_len = match next_header {
-                    6 => 20, // TCP: 20 bytes
-                    17 => 8, // UDP: 8 bytes
-                    58 => 8, // ICMPv6: 8 bytes
-                    _ => 0,
+                return match IpProtocol::from(next_header) {
+                    IpProtocol::Tcp if data.len() < 20 => None,
+                    IpProtocol::Udp | IpProtocol::Icmpv6 if data.len() < 8 => None,
+                    IpProtocol::Icmpv6 => Some(FirstFragmentTerminal::Icmpv6(Icmpv6Type::from(
+                        *data.first()?,
+                    ))),
+                    _ => Some(FirstFragmentTerminal::Other),
                 };
-                return data.len() >= min_len;
             }
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn reassembly_timeout_eligibility_preserves_ordinary_traffic() {
+    let allowed = |kind| FirstFragmentTerminal::Icmpv6(kind).allows_time_exceeded();
+    assert!(allowed(Icmpv6Type::EchoRequest));
+    assert!(allowed(Icmpv6Type::EchoReply));
+    assert!(!allowed(Icmpv6Type::DestinationUnreachable));
+    assert!(!allowed(Icmpv6Type::Unknown(127)));
+    assert!(!allowed(Icmpv6Type::Redirect));
+
+    // Normal Echo Request and UDP headers for 2001:db8:2::5 -> 2001:db8:1::4.
+    let echo = b"\x80\x00\x12\x04\x12\x34\x00\x07";
+    assert!(matches!(
+        first_fragment_terminal(IpProtocol::Icmpv6.into(), echo),
+        Some(FirstFragmentTerminal::Icmpv6(Icmpv6Type::EchoRequest))
+    ));
+    // UDP 5002 -> 5003 following a padded Destination Options header.
+    let data = b"\x11\x00\x00\x00\x00\x00\x00\x00\x13\x8a\x13\x8b\x00\x08\x7d\x4b";
+    assert!(
+        first_fragment_terminal(EXT_HEADER_DESTINATION, data)
+            .is_some_and(FirstFragmentTerminal::allows_time_exceeded)
+    );
+    for terminal in [EXT_HEADER_NO_NEXT, EXT_HEADER_ESP] {
+        assert!(
+            first_fragment_terminal(terminal, &[])
+                .is_some_and(FirstFragmentTerminal::allows_time_exceeded)
+        );
     }
 }
 

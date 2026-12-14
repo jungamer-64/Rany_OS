@@ -139,6 +139,7 @@ struct FirstFragment {
     /// The 8-byte Fragment header, which ICMPv6 errors quote so the source
     /// can identify the datagram (RFC 8200 Section 4.5).
     fragment_header: Ipv6FragmentHeader,
+    terminal: super::FirstFragmentTerminal,
 }
 
 pub struct Ipv6FragmentBuffer {
@@ -351,20 +352,24 @@ impl Ipv6FragmentBuffer {
                 header_chain[copied..copied + take].copy_from_slice(&chunk[..take]);
                 copied += take;
             });
-            if copied != chain_len
-                || !super::is_header_chain_complete(frag.next_header, &header_chain[..chain_len])
-            {
+            let terminal = if copied == chain_len {
+                super::first_fragment_terminal(frag.next_header, &header_chain[..chain_len])
+            } else {
+                None
+            };
+            let Some(terminal) = terminal else {
                 log::warn!(
                     "[NET-IPV6] Dropping IPv6 datagram due to incomplete header chain in first fragment (Tiny Fragment Attack prevention)"
                 );
                 return Err(Ipv6ReassemblyError::IncompleteHeaderChain);
-            }
+            };
             let Some(header_packet) = unfragmentable_packet else {
                 return Err(Ipv6ReassemblyError::InvalidSize);
             };
             self.first = Some(FirstFragment {
                 unfragmentable: header_packet,
                 fragment_header: *frag,
+                terminal,
             });
         }
 
@@ -688,7 +693,7 @@ impl Ipv6FragmentReassembler {
 
     /// Discard every datagram whose reassembly timer has run out.
     ///
-    /// Each discarded datagram whose first fragment arrived yields the quote
+    /// Each eligible datagram whose first fragment arrived yields the quote
     /// for an ICMPv6 Time Exceeded (code 1, RFC 8200 Section 4.5): the
     /// unfragmentable part followed by the first fragment's Fragment header.
     pub fn expire(&mut self, current_time: u64) -> Vec<ExpiredIpv6Datagram> {
@@ -705,6 +710,9 @@ impl Ipv6FragmentReassembler {
             let Some(first) = self.buffers.remove(&key).and_then(|buffer| buffer.first) else {
                 continue;
             };
+            if !first.terminal.allows_time_exceeded() {
+                continue;
+            }
             let Some(mut header_writer) =
                 GeneratedPacketWriter::new(Ipv6FragmentHeader::SIZE, DEFAULT_PACKET_HEADROOM)
             else {
