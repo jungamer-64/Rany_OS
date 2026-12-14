@@ -301,13 +301,24 @@ fn collect_ivhd_units(
     Ok(units)
 }
 
-/// Collect IVMD ranges from parsed IVRS.
-fn collect_ivmd_ranges(ivrs_info: &acpi_driver::ivrs::IvrsInfo) -> Vec<AmdIvmdRange> {
-    ivrs_info
+/// Preserve firmware order and reserve only for accepted IVMD records.
+fn collect_ivmd_ranges(
+    ivrs_info: &acpi_driver::ivrs::IvrsInfo,
+) -> Result<Vec<AmdIvmdRange>, IommuError> {
+    let mut ranges = Vec::new();
+    // LOOP_PROOF: mode=bounded; reason=Each accepted range comes from one record in the finite immutable IVMD list.;
+    for range in ivrs_info
         .ivmds
         .iter()
-        .filter_map(|ivmd| AmdIvmdRange::from_ivmd(ivmd.clone()))
-        .collect()
+        .cloned()
+        .filter_map(AmdIvmdRange::from_ivmd)
+    {
+        ranges
+            .try_reserve(1)
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        ranges.push(range);
+    }
+    Ok(ranges)
 }
 
 /// Initialize AMD-Vi from an ACPI IVRS table.
@@ -328,10 +339,11 @@ pub fn init_iommu_from_ivrs(ivrs: &[u8], _config: IommuConfig) -> Result<(), Iom
         return Err(IommuError::NotPresent);
     }
 
-    // Reserve empty caches and both per-unit vectors before acquiring command,
+    // Prepare caches, unit slots and IVMD metadata before acquiring command,
     // event or device-table RAM: those allocations require explicit retirement.
     let page_table_pool = AmdIommuDriver::prepare_page_table_pool()?;
     let (mut cmd_states, mut event_logs) = reserve_unit_slots(units.len())?;
+    let ivmd_ranges = collect_ivmd_ranges(&ivrs_info)?;
 
     // Security: Register IOMMU register ranges as protected
     for unit in &units {
@@ -341,8 +353,6 @@ pub fn init_iommu_from_ivrs(ivrs: &[u8], _config: IommuConfig) -> Result<(), Iom
             "AMD-Vi IOMMU",
         );
     }
-
-    let ivmd_ranges = collect_ivmd_ranges(&ivrs_info);
 
     for unit in &units {
         cmd_states.push(PoisonLock::new(prepare_command_state(unit)?));
@@ -381,6 +391,47 @@ pub fn init_iommu_from_ivrs(ivrs: &[u8], _config: IommuConfig) -> Result<(), Iom
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn ivmd_metadata_preserves_order_and_requester_scope() {
+        let single = acpi_driver::ivrs::IvmdInfo {
+            block_type: 0x21,
+            flags: 0x03,
+            length: 32,
+            device_id: 0x108,
+            aux: 0,
+            pci_segment: 0,
+            range_start: 0x5000,
+            range_length: 0x1000,
+        };
+        let group = acpi_driver::ivrs::IvmdInfo {
+            block_type: 0x22,
+            flags: 0x08,
+            device_id: 0x110,
+            aux: 0x117,
+            range_start: 0x2000,
+            ..single.clone()
+        };
+        let mut info = acpi_driver::ivrs::IvrsInfo {
+            info: 0,
+            ivhds: Vec::new(),
+            ivmds: alloc::vec![single, group],
+        };
+        let ranges = collect_ivmd_ranges(&info).unwrap();
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(
+            (ranges[0].range_start, ranges[0].range_end),
+            (0x5000, 0x6000)
+        );
+        assert!(ranges[0].unity_map && ranges[0].read && !ranges[0].write);
+        assert!(ranges[0].applies_to_devid(0x108));
+        assert!(!ranges[0].applies_to_devid(0x110));
+        assert!(ranges[1].exclusion && ranges[1].applies_to_devid(0x117));
+        assert_eq!((ranges[1].devid_start, ranges[1].devid_end), (0x110, 0x117));
+        info.ivmds.clear();
+        assert!(collect_ivmd_ranges(&info).unwrap().is_empty());
+    }
 
     #[cfg(any(feature = "std", target_os = "linux"))]
     #[test]
