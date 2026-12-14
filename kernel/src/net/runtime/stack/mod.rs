@@ -575,6 +575,12 @@ pub(crate) struct PendingIpv4Packet {
     queued_at: u64,
 }
 
+impl PendingIpv4Packet {
+    fn is_live(&self, current_time: u64) -> bool {
+        current_time.saturating_sub(self.queued_at) < ARP_PENDING_TIMEOUT_MS
+    }
+}
+
 /// ARP解決待ちキュー
 struct ArpPendingQueue {
     packets: VecDeque<PendingIpv4Packet>,
@@ -595,14 +601,20 @@ impl ArpPendingQueue {
         Ok(())
     }
 
-    /// 指定アドレス宛のパケットを取り出す
-    pub(crate) fn drain_for(&mut self, next_hop: &Ipv4Address) -> Vec<PendingIpv4Packet> {
+    /// 指定アドレス宛のパケットを取り出し、定期処理の合間に期限切れになったものは破棄する。
+    pub(crate) fn drain_for(
+        &mut self,
+        next_hop: &Ipv4Address,
+        current_time: u64,
+    ) -> Vec<PendingIpv4Packet> {
         let mut matched = Vec::new();
         let mut i = 0;
         // LOOP_PROOF: mode=bounded; reason=Each iteration removes one matching pending IPv4 packet or advances the index, exhausting the exclusively borrowed finite deque.;
         while i < self.packets.len() {
             if self.packets[i].next_hop == *next_hop {
-                if let Some(pkt) = self.packets.remove(i) {
+                if let Some(pkt) = self.packets.remove(i)
+                    && pkt.is_live(current_time)
+                {
                     matched.push(pkt);
                 }
             } else {
@@ -614,7 +626,48 @@ impl ArpPendingQueue {
 
     /// タイムアウトしたパケットを削除
     pub(crate) fn expire(&mut self, current_time: u64) {
-        self.packets
-            .retain(|pkt| current_time.saturating_sub(pkt.queued_at) < ARP_PENDING_TIMEOUT_MS);
+        self.packets.retain(|pkt| pkt.is_live(current_time));
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn arp_drain_preserves_live_fifo_and_only_removes_the_resolved_next_hop() {
+    let gateway = Ipv4Address::new([192, 0, 2, 1]);
+    let other = Ipv4Address::new([192, 0, 2, 3]);
+    let first = Ipv4Address::new([198, 51, 100, 1]);
+    let second = Ipv4Address::new([198, 51, 100, 2]);
+    let mut queue = ArpPendingQueue::new();
+    for (next_hop, dst, queued_at) in [
+        (gateway, first, 100),
+        (other, other, 100),
+        (gateway, first, 101),
+        (other, other, 101),
+        (gateway, second, 102),
+    ] {
+        let pending = PendingIpv4Packet {
+            next_hop,
+            src: Ipv4Address::new([192, 0, 2, 2]),
+            dst,
+            payload: PendingIpv4Payload::Udp {
+                src_port: 5000,
+                dst_port: 5001,
+                ttl: 64,
+                data: crate::net::l4::udp::UdpPayload::Empty,
+            },
+            queued_at,
+        };
+        assert!(queue.try_enqueue(pending).is_ok());
+    }
+
+    // Resolve the gateway before the periodic sweep. Age 2999 is still live.
+    let ready = queue.drain_for(&gateway, 3100);
+    assert_eq!(ready.len(), 2);
+    assert_eq!((ready[0].dst, ready[1].dst), (first, second));
+    assert_eq!((ready[0].queued_at, ready[1].queued_at), (101, 102));
+    assert_eq!(queue.packets.len(), 2);
+    assert!(queue.packets.iter().all(|pkt| pkt.next_hop == other));
+    queue.expire(3100);
+    assert_eq!(queue.packets.len(), 1);
+    assert_eq!(queue.packets.front().unwrap().queued_at, 101);
 }

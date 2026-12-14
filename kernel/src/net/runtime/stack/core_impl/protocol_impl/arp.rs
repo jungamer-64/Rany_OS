@@ -400,8 +400,9 @@ impl NetworkStack {
         if_id: super::NetIfId,
         resolved_ip: &Ipv4Address,
     ) {
+        let now = self.current_time();
         let pending = if let Some(state) = self.interfaces.get_mut(&if_id) {
-            state.arp_pending_queue.drain_for(resolved_ip)
+            state.arp_pending_queue.drain_for(resolved_ip, now)
         } else {
             Vec::new()
         };
