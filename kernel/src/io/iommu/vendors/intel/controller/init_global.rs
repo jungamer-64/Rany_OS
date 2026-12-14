@@ -10,7 +10,9 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::io::iommu::runtime::backend::IommuBackend;
 use crate::io::iommu::runtime::config::{IommuConfig, ReservedMemoryRegion};
+use crate::io::iommu::runtime::registry::init_driver;
 use crate::io::iommu::types::IommuError;
 // Intel-specific imports
 use super::super::registry::{IommuRegistry, init_registry};
@@ -134,7 +136,13 @@ pub fn init_iommu_from_dmar(dmar: &[u8], config: IommuConfig) -> Result<(), Iomm
         }
     };
 
-    // Initialize controllers from DRHD units
+    if dmar_info.drhd_units.is_empty() {
+        return Err(IommuError::NotPresent);
+    }
+
+    // Reserve the private backend before acquiring controller resources.
+    // Its global publication still follows controller setup and RMRR admission.
+    let backend = super::super::IntelIommuDriver::prepare_backend()?;
     let controllers = init_controllers_from_drhd(&dmar_info)?;
 
     // Build reserved region list from RMRR
@@ -161,7 +169,7 @@ pub fn init_iommu_from_dmar(dmar: &[u8], config: IommuConfig) -> Result<(), Iomm
         }
     }
     apply_rmrr_reservations(registry)?;
-    finalize_iommu_setup()?;
+    finalize_iommu_setup(backend)?;
 
     Ok(())
 }
@@ -198,10 +206,6 @@ fn init_controllers_from_drhd(
             "Intel VT-d IOMMU",
         );
         controllers.push(Arc::try_new(controller).map_err(|_| IommuError::MetadataAllocation)?);
-    }
-
-    if controllers.is_empty() {
-        return Err(IommuError::NotPresent);
     }
 
     Ok(controllers)
@@ -340,8 +344,9 @@ fn apply_rmrr_reservations(registry: &IommuRegistry) -> Result<(), IommuError> {
 }
 
 /// Final setup: register driver and synchronously enable translation.
-fn finalize_iommu_setup() -> Result<(), IommuError> {
-    super::super::IntelIommuDriver::register_driver();
+fn finalize_iommu_setup(backend: Arc<IommuBackend>) -> Result<(), IommuError> {
+    // Always publish the backend, even if the Intel registry fallback reports enabled.
+    init_driver(backend);
 
     // Enable IOMMU translation directly via the Intel registry.
     // This avoids reliance on the global driver pointer (IOMMU_DRIVER)

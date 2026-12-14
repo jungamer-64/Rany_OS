@@ -23,8 +23,6 @@ use self::controller::qi_ops::InvalidationOps;
 
 use crate::io::iommu::common::domain::IommuDomain;
 use crate::io::iommu::runtime::backend::IommuBackend;
-// Generic registry for registering the driver
-use crate::io::iommu::runtime::registry::init_driver;
 use crate::io::iommu::runtime::security::SecurityNotifier;
 
 use crate::io::iommu::common::dma::mapping_outcome::{DeviceMapFailure, DeviceMappedRange};
@@ -54,18 +52,23 @@ impl IntelIommuDriver {
         }
     }
 
-    pub fn register_driver() {
-        // Always register the global driver pointer.
-        // Previously this checked !is_iommu_enabled(), but that function
-        // already returns true via the Intel registry fallback path,
-        // causing IOMMU_DRIVER to never be initialized. This broke
-        // handle_fault(), device mappings, and other driver-dependent paths.
-        init_driver(Arc::new(IommuBackend::Intel(IntelIommuDriver::new())));
+    fn prepare_backend() -> Result<Arc<IommuBackend>, IommuError> {
+        Arc::try_new(IommuBackend::Intel(Self::new())).map_err(|_| IommuError::MetadataAllocation)
     }
 
     fn registry(&self) -> Result<&'static self::registry::IommuRegistry, IommuError> {
         get_iommu_registry().ok_or(IommuError::NotInitialized)
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn prepared_intel_backend_is_private_and_uses_registry_routing() {
+    let backend = IntelIommuDriver::prepare_backend().unwrap();
+    assert!(matches!(
+        Arc::try_unwrap(backend),
+        Ok(IommuBackend::Intel(IntelIommuDriver { controller: None }))
+    ));
 }
 
 // ---------------------------------------------------------------------------
