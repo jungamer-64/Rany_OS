@@ -13,6 +13,7 @@
 //! An active live update owns replacement until rollback or commit completes.
 use alloc::format;
 use alloc::string::String;
+use kernel_api::driver::DriverState;
 
 use crate::domain::DomainId;
 
@@ -388,11 +389,18 @@ fn stop_drivers_for_cell(id: DriverDomainId) {
     }
 }
 
+// A pending remove must be collected by unload_driver, not by another stop.
+fn restart_needs_stop(state: Option<DriverState>) -> bool {
+    !matches!(
+        state,
+        Some(DriverState::Stopped | DriverState::Removing | DriverState::Removed)
+    )
+}
+
 /// The owner records progress between calls; one admitted stack owns each call.
 /// Removal acknowledgements and the published new handle survive Busy retries.
 fn attempt_restart(id: DriverDomainId) -> Result<(), DriverDomainError> {
     use super::RestartPhase;
-    use kernel_api::driver::DriverState;
     let manager = driver_domain_manager();
     let _invocation = manager.reserve_call(id, super::LifecycleOperation::Restart)?;
     let mut phase = manager.with_cell_mut(id, |cell| match cell.state {
@@ -428,10 +436,7 @@ fn attempt_restart(id: DriverDomainId) -> Result<(), DriverDomainError> {
         })??;
         // LOOP_PROOF: mode=bounded; reason=The finite retained handle snapshot is visited once and Busy returns with the remaining owners registered.;
         for handle in handles {
-            if !matches!(
-                registry.state(handle),
-                Some(DriverState::Stopped | DriverState::Removed)
-            ) {
+            if restart_needs_stop(registry.state(handle)) {
                 registry
                     .stop(handle)
                     .map_err(DriverDomainError::DriverOperation)?;
@@ -774,6 +779,17 @@ pub fn inject_test_fault(
         consecutive_faults_after,
         last_health_failure_after,
     })
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn restart_retries_removal_without_another_stop() {
+    assert!(!restart_needs_stop(Some(DriverState::Stopped)));
+    assert!(!restart_needs_stop(Some(DriverState::Removing)));
+    assert!(!restart_needs_stop(Some(DriverState::Removed)));
+    assert!(restart_needs_stop(Some(DriverState::Stopping)));
+    assert!(restart_needs_stop(Some(DriverState::Running)));
+    assert!(restart_needs_stop(None));
 }
 
 #[cfg(test)]
