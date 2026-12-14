@@ -198,11 +198,6 @@ pub(crate) enum ControlCommand {
         target: [u8; 4],
         sequence: u16,
     },
-    IcmpEchoReply {
-        source: [u8; 4],
-        sequence: u16,
-        rtt_us: u64,
-    },
     ArpResolveRequest {
         if_id: NetIfId,
         target_ip: [u8; 4],

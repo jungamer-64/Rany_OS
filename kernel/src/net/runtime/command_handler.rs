@@ -99,14 +99,6 @@ impl RuntimeCommandHandler {
                     }
                 })
             }
-            RuntimeCommand::Control(ControlCommand::IcmpEchoReply {
-                source,
-                sequence,
-                rtt_us,
-            }) => {
-                crate::net::api::icmp::notify_icmp_echo_reply_in(runtime, source, sequence, rtt_us);
-                EventHandleResult::Success
-            }
             RuntimeCommand::Control(ControlCommand::DhcpRelease { reply }) => {
                 self.handle_dhcp_release(runtime, reply, stack)
             }

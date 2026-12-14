@@ -222,6 +222,7 @@ fn ipv4_pmtu_remains_available_with_echo_disabled() {
     use crate::net::l3::ipv4::{IpProtocol, data_checksum};
     use crate::net::l4::socket::{Socket, bind_udp_dual_stack_in};
     use crate::net::payload::GeneratedPacketWriter;
+    use crate::net::runtime::command::{ControlCommand, RuntimeCommand, try_enqueue_command_in};
     use crate::net::types::InterfaceScope;
     use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
 
@@ -289,6 +290,30 @@ fn ipv4_pmtu_remains_available_with_echo_disabled() {
             .get_pmtu(remote, 1),
         1200
     );
+
+    // This runtime has no worker. Drain setup notifications and prove the
+    // ordinary current-CPU queue is available before checking for duplicates.
+    let cpus = runtime.context().cpu_resources_snapshot().unwrap();
+    let queued = || {
+        cpus.iter()
+            .flat_map(|cpu| core::iter::from_fn(move || cpu.command_queue.recv()))
+    };
+    queued().for_each(drop);
+    let marker = RuntimeCommand::Control(ControlCommand::ProcessLocalTimeouts);
+    assert!(try_enqueue_command_in(runtime, marker).is_ok());
+    super::receive::assert_echo_reply_is_immediate(&mut stack, if_id, remote, local, |bytes| {
+        let mut writer = GeneratedPacketWriter::new(bytes.len(), DEFAULT_PACKET_HEADROOM).unwrap();
+        writer.write_generated_bytes(bytes).unwrap();
+        writer.finish().unwrap()
+    });
+    let mut remaining = queued();
+    assert!(matches!(
+        remaining.next(),
+        Some(RuntimeCommand::Control(
+            ControlCommand::ProcessLocalTimeouts
+        ))
+    ));
+    assert!(remaining.next().is_none());
 }
 
 fn ipv6_router_advertisement_reaches_route_lookup_and_peer_stacks() {

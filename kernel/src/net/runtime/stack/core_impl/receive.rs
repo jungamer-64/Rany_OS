@@ -81,22 +81,14 @@ impl NetworkStack {
                 );
             }
             IcmpResult::EchoReplyReceived { sequence } => {
+                // The waiter is runtime-wide. A queued second delivery could
+                // complete a different ping after this key has been reused.
                 let rtt_us = 0;
                 crate::net::api::icmp::notify_icmp_echo_reply_in(
                     runtime,
                     *src_ip.as_bytes(),
                     sequence,
                     rtt_us,
-                );
-                let _ = crate::net::runtime::command::try_enqueue_command_in(
-                    self.runtime,
-                    crate::net::runtime::command::RuntimeCommand::Control(
-                        crate::net::runtime::command::ControlCommand::IcmpEchoReply {
-                            source: *src_ip.as_bytes(),
-                            sequence,
-                            rtt_us,
-                        },
-                    ),
                 );
             }
             IcmpResult::Error { icmp_type, code } => {
@@ -200,10 +192,23 @@ impl NetworkStack {
 
     /// Dispatch tries to refresh the stack before each command. If the manager
     /// was busy or published a newer snapshot, reject the stale view.
-    fn ipv6_ingress_topology_ready(&self) -> bool {
+    pub(crate) fn ingress_topology_ready(&self) -> bool {
         let revision =
             crate::net::runtime::manager::current_interface_topology_revision_in(self.runtime);
         !self.needs_interface_topology_revision(revision)
+    }
+
+    /// Reapply normal IPv4 admission, including the unconfigured DHCP window.
+    pub(crate) fn accepts_reassembled_ipv4(
+        &self,
+        if_id: NetIfId,
+        destination: Ipv4Address,
+    ) -> bool {
+        self.ingress_topology_ready()
+            && self
+                .interfaces
+                .get(&if_id)
+                .is_some_and(|state| state.ipv4.is_for_us(&destination))
     }
 
     /// A queued datagram can outlive its address.
@@ -212,7 +217,7 @@ impl NetworkStack {
         if_id: NetIfId,
         destination: Ipv6Address,
     ) -> bool {
-        self.ipv6_ingress_topology_ready()
+        self.ingress_topology_ready()
             && self
                 .interfaces
                 .get(&if_id)
@@ -273,7 +278,7 @@ impl NetworkStack {
         src_mac: MacAddress,
         packet: Ipv6IngressPacket,
     ) {
-        if !self.ipv6_ingress_topology_ready() {
+        if !self.ingress_topology_ready() {
             self.record_dropped_on(ingress_if_id);
             return;
         }
@@ -879,12 +884,66 @@ mod tcp_destination_tests {
     }
 }
 
+#[cfg(any(
+    feature = "qemu-test-export",
+    all(test, any(feature = "std", target_os = "linux"))
+))]
+pub(super) fn assert_echo_reply_is_immediate(
+    stack: &mut NetworkStack,
+    if_id: NetIfId,
+    peer: Ipv4Address,
+    local: Ipv4Address,
+    payload: impl FnOnce(&[u8]) -> kernel_api::resource::net::PacketPayload,
+) {
+    use crate::net::l3::icmp::{IcmpEchoBuilder, IcmpEchoHeader};
+    use crate::net::runtime::icmp::icmp_runtime_in;
+    use core::task::{Poll, Waker};
+
+    let runtime = stack.runtime;
+    let registry = icmp_runtime_in(runtime);
+    let sequence = 7;
+    let source = *peer.as_bytes();
+    let waiter = registry.register_echo_waiter(source, sequence).unwrap();
+    assert!(waiter.poll_result(Waker::noop()).is_pending());
+
+    let mut bytes = [0; IcmpEchoHeader::SIZE];
+    let len = IcmpEchoBuilder::new(&mut bytes)
+        .unwrap()
+        .build_reply(0x1234, sequence)
+        .finalize();
+    stack.process_icmp_payload(runtime, if_id, payload(&bytes[..len]), peer, local, 64, 2);
+    let Poll::Ready(Ok(reply)) = waiter.poll_result(Waker::noop()) else {
+        panic!("reply should not require a command worker");
+    };
+    assert_eq!((reply.source, reply.sequence), (source, sequence));
+    drop(waiter);
+    let next = registry.register_echo_waiter(source, sequence).unwrap();
+    assert!(next.poll_result(Waker::noop()).is_pending());
+}
+
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 mod tests {
     use super::*;
     use crate::net::l4::test_support::packet_fixture_with_data;
     use crate::net::l4::udp::UdpEndpoint;
     use crate::net::types::InterfaceScope;
+
+    #[test]
+    fn ipv4_echo_reply_completes_without_a_command_worker() {
+        use kernel_api::resource::net::PacketPayload;
+
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        let mut stack = NetworkStack::new_in(runtime);
+        let if_id = NetIfId(1);
+        let local = Ipv4Address::new([192, 0, 2, 2]);
+        let peer = Ipv4Address::new([192, 0, 2, 1]);
+        let mut config = NetworkConfig::default();
+        config.ipv4.address = local;
+        stack.register_interface_state(if_id, config);
+        assert_echo_reply_is_immediate(&mut stack, if_id, peer, local, |bytes| {
+            PacketPayload::try_single(packet_fixture_with_data(bytes)).unwrap()
+        });
+    }
 
     #[test]
     fn no_next_header_preserves_ingress_policy_and_raw_bytes() {

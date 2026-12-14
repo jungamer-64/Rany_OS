@@ -172,6 +172,14 @@ impl RuntimeCommandHandler {
             };
             packet
         };
+        // Dispatch refreshes nonblockingly. Do not consult an old assignment
+        // or its fragment state if a newer topology has been published.
+        if !stack.ingress_topology_ready() {
+            if let Some(stats) = stack.interface_stats(if_id) {
+                stats.record_dropped();
+            }
+            return;
+        }
         let Some((_, state)) = stack.interface_state_for_ingress_mut(if_id) else {
             return;
         };
@@ -322,6 +330,13 @@ impl RuntimeCommandHandler {
         let Some(packet) = divert_raw(runtime, if_id, packet, Some) else {
             return;
         };
+        // The refresh above may have changed which address belongs to us.
+        if !stack.accepts_reassembled_ipv4(if_id, destination) {
+            if let Some(stats) = stack.interface_stats(if_id) {
+                stats.record_dropped();
+            }
+            return;
+        }
         if let Some(delivery) = IpDelivery::new(
             (source, destination),
             header.ttl(),
@@ -410,6 +425,116 @@ impl RuntimeCommandHandler {
         ) {
             stack.deliver_ipv6(if_id, delivery, MacAddress::ZERO, stack.current_time());
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn direct_and_reassembled_ipv4_recheck_assignment_and_allow_dhcp_acquisition() {
+    use crate::net::l2::ethernet::{EtherType, EthernetFrameMut};
+    use crate::net::l3::ipv4::{Ipv4Address, Ipv4PacketMut};
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::l4::udp::{UdpEndpoint, UdpPayload};
+    use crate::net::payload::PacketPayloadView;
+    use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+    use crate::net::runtime::stack::NetworkConfig;
+    use crate::net::security::firewall::{
+        FirewallAction, FirewallDirection, set_default_policy_in,
+    };
+    use crate::net::types::InterfaceScope;
+    use core::sync::atomic::Ordering;
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let if_id =
+        manager::register_interface_in(runtime, "v4-swap", PrimaryPreference::Auto).unwrap();
+    let old = Ipv4Address::new([10, 12, 0, 3]);
+    let new = Ipv4Address::new([10, 12, 0, 2]);
+    let mut config = NetworkConfig::default();
+    config.ipv4.address = old;
+    config.ipv4.subnet_mask = Ipv4Address::new([255, 255, 255, 254]);
+    manager::set_interface_config_in(runtime, if_id, config).unwrap();
+    manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+    set_default_policy_in(runtime, FirewallDirection::Ingress, FirewallAction::Allow).unwrap();
+    let mut stack = NetworkStack::new_in(runtime);
+    stack.refresh_interface_topology();
+    let socket = UdpEndpoint::bind_in(runtime, InterfaceScope::Pinned(if_id), 68, None).unwrap();
+    let handler = RuntimeCommandHandler::new();
+    let receive = |stack: &mut NetworkStack, destination, reassembled: bool| {
+        // Observe the UDP envelope (server port 67 to client port 68), not
+        // the DHCP parser. IPv4 permits a zero UDP checksum.
+        let mut bytes = [0; 36];
+        let mut ip = Ipv4PacketMut::new(&mut bytes).unwrap();
+        ip.init_header()
+            .set_source(Ipv4Address::new([10, 12, 0, 1]))
+            .set_destination(destination)
+            .set_protocol(IpProtocol::Udp);
+        ip.header_mut().unwrap().set_fragmentation(false, false, 0);
+        ip.payload_mut()
+            .copy_from_slice(b"\x00\x43\x00\x44\x00\x10\x00\x00udp-body");
+        ip.finalize(16);
+        if reassembled {
+            let payload = PacketPayload::try_pair(
+                packet_fixture_with_data(&bytes[..28]),
+                packet_fixture_with_data(&bytes[28..]),
+            )
+            .unwrap();
+            handler.receive_reassembled_ipv4(runtime, if_id, payload, stack);
+        } else {
+            let mut frame = [0; 60];
+            EthernetFrameMut::new(&mut frame)
+                .unwrap()
+                .set_destination(config.mac)
+                .set_source(MacAddress::new([2, 0, 0, 0, 0, 2]))
+                .set_ether_type(EtherType::Ipv4)
+                .payload_mut()[..bytes.len()]
+                .copy_from_slice(&bytes);
+            handler.receive_frame(runtime, if_id, packet_fixture_with_data(&frame), stack);
+        }
+        let Some((id, _, ttl, payload)) = socket.try_recv() else {
+            return false;
+        };
+        assert_eq!((id, ttl), (if_id, 64));
+        let UdpPayload::Data(body) = payload else {
+            panic!("expected UDP data");
+        };
+        assert_eq!(
+            PacketPayloadView::new(&body).read_array::<8>(0),
+            Some(*b"udp-body")
+        );
+        true
+    };
+    for reassembled in [false, true] {
+        assert!(receive(&mut stack, old, reassembled));
+    }
+
+    // A publication after dispatch's refresh leaves the old address in this
+    // replica. Direct ingress must reject it, as must reassembly after refresh.
+    config.ipv4.address = new;
+    manager::set_interface_config_in(runtime, if_id, config).unwrap();
+    assert_eq!(stack.interface_config(if_id).unwrap().ipv4.address, old);
+    let drops = |stack: &NetworkStack| {
+        stack
+            .interface_stats(if_id)
+            .unwrap()
+            .rx_dropped
+            .load(Ordering::Relaxed)
+    };
+    let before = drops(&stack);
+    assert!(!receive(&mut stack, old, false));
+    assert_eq!(drops(&stack), before + 1);
+    assert!(!receive(&mut stack, old, true));
+    assert_eq!(drops(&stack), before + 2);
+    assert_eq!(stack.interface_config(if_id).unwrap().ipv4.address, new);
+    for reassembled in [false, true] {
+        assert!(receive(&mut stack, new, reassembled));
+    }
+
+    config.ipv4.address = Ipv4Address::ANY;
+    manager::set_interface_config_in(runtime, if_id, config).unwrap();
+    stack.refresh_interface_topology();
+    for reassembled in [false, true] {
+        assert!(receive(&mut stack, old, reassembled));
     }
 }
 

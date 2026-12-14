@@ -111,7 +111,7 @@ impl Ipv4Processor {
     }
 
     /// Check if a packet is for us
-    pub(super) fn is_for_us(&self, addr: &Ipv4Address) -> bool {
+    pub(crate) fn is_for_us(&self, addr: &Ipv4Address) -> bool {
         // DHCP取得フェーズ（ローカルIP未設定=0.0.0.0）では、
         // サーバが提案IPアドレス宛にOFFER/ACKをユニキャスト送信するため
         // 全てのIPv4パケットを受理する。DHCPリース取得後は通常フィルタに戻る。
