@@ -1018,10 +1018,15 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
         socket.socket_id(),
     )
     .expect("bind IPv6 destination port");
+    let link_epoch = manager::operational_link_epoch_in(runtime, if_id).unwrap();
     let handler = crate::net::runtime::command_handler::RuntimeCommandHandler::new();
     let _ = handler.dispatch(
         runtime,
-        RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 { if_id, payload }),
+        RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 {
+            if_id,
+            link_epoch,
+            payload,
+        }),
         Some(&mut stack),
     );
     let (received_if, _, _, payload) = socket.try_recv_udp_payload().expect("allowed UDP delivery");
@@ -1055,7 +1060,11 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
         let payload = writer.finish().unwrap();
         let _ = handler.dispatch(
             runtime,
-            RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 { if_id, payload }),
+            RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 {
+                if_id,
+                link_epoch,
+                payload,
+            }),
             Some(&mut stack),
         );
         assert!(socket.try_recv_udp_payload().is_err());
@@ -1074,6 +1083,7 @@ fn reassembled_ipv6_uses_extension_header_transport_window() {
         writer.write_generated_bytes(&packet).unwrap();
         RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 {
             if_id,
+            link_epoch: manager::operational_link_epoch_in(runtime, if_id).unwrap(),
             payload: writer.finish().unwrap(),
         })
     };
@@ -1269,7 +1279,12 @@ fn reassembled_tcp_preserves_data_across_options(
         let second = payload.segments()[4].as_ptr();
         let _ = handler.dispatch(
             runtime,
-            RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 { if_id, payload }),
+            RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 {
+                if_id,
+                link_epoch: crate::net::runtime::manager::operational_link_epoch_in(runtime, if_id)
+                    .unwrap(),
+                payload,
+            }),
             Some(stack),
         );
         let received = connection.poll_recv_payload(&mut cx);

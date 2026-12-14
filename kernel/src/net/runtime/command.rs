@@ -43,6 +43,7 @@ pub(crate) enum IngressCommand {
     },
     ReassembledIpv6 {
         if_id: NetIfId,
+        link_epoch: u64,
         payload: PacketPayload,
     },
 }

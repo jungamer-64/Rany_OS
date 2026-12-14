@@ -52,8 +52,12 @@ impl RuntimeCommandHandler {
                     IngressCommand::Packet { if_id, packet } => {
                         self.receive_frame(runtime, if_id, packet, stack);
                     }
-                    IngressCommand::ReassembledIpv6 { if_id, payload } => {
-                        self.receive_reassembled_ipv6(runtime, if_id, payload, stack);
+                    IngressCommand::ReassembledIpv6 {
+                        if_id,
+                        link_epoch,
+                        payload,
+                    } => {
+                        self.receive_reassembled_ipv6(runtime, if_id, link_epoch, payload, stack);
                     }
                 }
                 EventHandleResult::Success

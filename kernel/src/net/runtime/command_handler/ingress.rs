@@ -12,10 +12,16 @@ use crate::net::l3::ipv6::{Ipv6Header, Ipv6HeaderChain, Ipv6IngressPacket, NO_NE
 use crate::net::l4::socket::find_raw_by_scope_in;
 use crate::net::payload::PayloadSpanRef;
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::manager::{NetIfId, is_interface_operational_in};
+use crate::net::runtime::manager::{
+    NetIfId, is_interface_operational_in, operational_link_epoch_in,
+};
 use crate::net::runtime::stack::NetworkStack;
 use crate::net::security::firewall::{IpAddress, admit_ingress_fragment_in, check_ingress_in};
 use kernel_api::resource::net::PacketPayload;
+
+fn reassembled_on_current_link(link_epoch: u64, operational_epoch: Option<u64>) -> bool {
+    operational_epoch == Some(link_epoch)
+}
 
 fn admit_upper_layer(
     runtime: NetRuntimeHandle,
@@ -353,10 +359,13 @@ impl RuntimeCommandHandler {
         &self,
         runtime: NetRuntimeHandle,
         if_id: NetIfId,
+        link_epoch: u64,
         packet: PacketPayload,
         stack: &mut NetworkStack,
     ) {
-        if !is_interface_operational_in(runtime, if_id) {
+        // A completed datagram can outlive the fragment buffers on a link change.
+        // Check its owner before parsing, RAW delivery, or generating an error.
+        if !reassembled_on_current_link(link_epoch, operational_link_epoch_in(runtime, if_id)) {
             return;
         }
         let span = PayloadSpanRef::from_payload(&packet);
@@ -540,6 +549,14 @@ fn direct_and_reassembled_ipv4_recheck_assignment_and_allow_dhcp_acquisition() {
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 #[test]
+fn reassembly_requires_the_same_operational_link_epoch() {
+    assert!(reassembled_on_current_link(7, Some(7)));
+    assert!(!reassembled_on_current_link(7, Some(8)));
+    assert!(!reassembled_on_current_link(0, None));
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
 fn direct_and_reassembled_ipv6_recheck_the_destination_after_address_expiry() {
     use crate::net::l2::ethernet::{EtherType, EthernetFrameMut, EthernetHeader};
     use crate::net::l3::ipv6::{
@@ -613,13 +630,18 @@ fn direct_and_reassembled_ipv6_recheck_the_destination_after_address_expiry() {
         handler.receive_frame(runtime, if_id, packet_fixture_with_data(&frame), stack);
         socket.try_recv()
     };
+    let link_epoch = operational_link_epoch_in(runtime, if_id).unwrap();
     for now in [1000, 2000, 3000] {
         let payload = PacketPayload::try_pair(
             packet_fixture_with_data(&bytes[..48]),
             packet_fixture_with_data(&bytes[48..]),
         )
         .unwrap();
-        let queued = RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 { if_id, payload });
+        let queued = RuntimeCommand::Ingress(IngressCommand::ReassembledIpv6 {
+            if_id,
+            link_epoch,
+            payload,
+        });
         manager::maintain_ipv6_in(runtime, now).unwrap();
         if now == 3000 {
             // The manager published the withdrawal after dispatch's refresh.

@@ -282,14 +282,15 @@ impl NetworkStack {
             self.record_dropped_on(ingress_if_id);
             return;
         }
-        let Some(ipv6) = self
-            .interfaces
-            .get_mut(&ingress_if_id)
-            .and_then(|state| state.ipv6.as_mut())
-        else {
+        let Some(state) = self.interfaces.get_mut(&ingress_if_id) else {
+            return;
+        };
+        let Some(ipv6) = state.ipv6.as_mut() else {
             return;
         };
 
+        // The buffers belong to this replica, not a later manager snapshot.
+        let link_epoch = state.link_epoch;
         match ipv6.process_ingress(packet, current_time) {
             Ipv6ProcessResult::Deliver(delivery) => {
                 self.deliver_ipv6(ingress_if_id, delivery, src_mac, current_time);
@@ -302,6 +303,7 @@ impl NetworkStack {
                     crate::net::runtime::command::RuntimeCommand::Ingress(
                         crate::net::runtime::command::IngressCommand::ReassembledIpv6 {
                             if_id: ingress_if_id,
+                            link_epoch,
                             payload,
                         },
                     ),
@@ -1090,6 +1092,7 @@ mod tests {
         };
         manager::set_interface_config_in(runtime, if_id, config).unwrap();
         manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+        let link_epoch = manager::operational_link_epoch_in(runtime, if_id).unwrap();
         let mut stack = NetworkStack::new_in(runtime);
         let raw = Socket::new_raw_in(runtime);
         register_raw_scope_in(runtime, InterfaceScope::Pinned(if_id), raw.socket_id()).unwrap();
@@ -1139,7 +1142,14 @@ mod tests {
                     },
                     1,
                 ),
-                (IngressCommand::ReassembledIpv6 { if_id, payload }, 2),
+                (
+                    IngressCommand::ReassembledIpv6 {
+                        if_id,
+                        link_epoch,
+                        payload,
+                    },
+                    2,
+                ),
             ] {
                 let _ =
                     handler.dispatch(runtime, RuntimeCommand::Ingress(command), Some(&mut stack));
