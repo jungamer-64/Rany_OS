@@ -21,7 +21,9 @@ impl IommuController {
         if guard.is_some() {
             return Err(IommuError::AlreadyInitialized);
         }
-        *guard = Some(Arc::new(IovaAllocator::new(base, size)?));
+        let allocator = Arc::try_new(IovaAllocator::new(base, size)?)
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        *guard = Some(allocator);
         Ok(())
     }
 }
