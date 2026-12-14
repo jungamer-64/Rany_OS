@@ -1330,7 +1330,7 @@ impl NetdevBridgeRegistry {
         registration: &AbiNetPortRegistration,
     ) -> kernel_api::error::KapiResult<u64> {
         let name = leak_driver_name(&registration.info);
-        let adapter: Box<dyn NetDevicePort> = Box::new(
+        let adapter: Box<dyn NetDevicePort> = Box::try_new(
             NetdevPortAdapter::new(owner, registration, name, dma_device).map_err(|cause| {
                 log::error!("network callback admission for {owner} failed: {cause:?}");
                 cause
@@ -1338,7 +1338,8 @@ impl NetdevBridgeRegistry {
                     .err()
                     .unwrap_or(kernel_api::error::KapiError::IoError)
             })?,
-        );
+        )
+        .map_err(|_| kernel_api::error::KapiError::OutOfMemory)?;
         let info = adapter.info();
         let runtime = crate::net::runtime::default_runtime();
         let outcome = net_device_runtime::register_owned_port_in(
