@@ -507,15 +507,11 @@ impl NetDeviceHandle {
     fn info_in(&self, runtime: NetRuntimeHandle) -> NetDeviceInfo {
         let binding = self.binding();
         let mut info = self.driver.info();
-        let stats = self.driver.stats();
         info.port_id = binding.port_id;
         info.if_id = Some(binding.if_id.0);
         info.flags |= NETDEV_FLAG_BOUND_PORT;
         // Registration flags are a boot-time snapshot, not current carrier state.
         info.flags &= !(NETDEV_FLAG_LINK_UP | NETDEV_FLAG_ADMIN_UP | NETDEV_FLAG_PRIMARY);
-        if stats.initialized || stats.rx_packets > 0 || stats.tx_packets > 0 {
-            info.flags |= NETDEV_FLAG_HEALTHY;
-        }
         if manager::primary_interface_in(runtime) == Some(binding.if_id) {
             info.flags |= NETDEV_FLAG_PRIMARY;
         }
@@ -1300,15 +1296,34 @@ pub fn lookup_if_by_port_id_in(runtime: NetRuntimeHandle, port_id: NetPortId) ->
         .map(|handle| handle.binding.if_id)
 }
 
+fn flags_with_port_stats(flags: u32, stats: Option<NetPortStats>) -> u32 {
+    if stats.is_some_and(|s| s.initialized || s.rx_packets > 0 || s.tx_packets > 0) {
+        flags | NETDEV_FLAG_HEALTHY
+    } else {
+        flags
+    }
+}
+
 pub fn list_port_infos_in(runtime: NetRuntimeHandle) -> Vec<NetDeviceInfo> {
-    device_manager_in(runtime)
+    let mut infos: Vec<_> = device_manager_in(runtime)
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .handles
         .values()
         .filter(|handle| handle.lifecycle() != PortLifecycle::Starting)
         .map(|handle| handle.info_in(runtime))
-        .collect()
+        .collect();
+
+    // Sample stats after the registry snapshot, never taking the driver gate
+    // under its lock. Interface IDs are not reused, so a departed port keeps
+    // its snapshot flags without inheriting a replacement's stats.
+    for info in &mut infos {
+        let stats = info
+            .if_id
+            .and_then(|id| port_stats_for_interface_in(runtime, NetIfId(id)));
+        info.flags = flags_with_port_stats(info.flags, stats);
+    }
+    infos
 }
 
 pub fn port_stats_in(runtime: NetRuntimeHandle, port_id: NetPortId) -> Option<NetPortStats> {
@@ -1404,6 +1419,34 @@ pub(crate) mod qemu_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn port_stats_can_only_add_health_to_snapshot_flags() {
+        let base = NETDEV_FLAG_BOUND_PORT | NETDEV_FLAG_PRIMARY | NETDEV_FLAG_ADMIN_UP;
+        let healthy = base | NETDEV_FLAG_HEALTHY;
+        let idle = NetPortStats::default();
+        for flags in [base, healthy] {
+            assert_eq!(flags_with_port_stats(flags, None), flags);
+            assert_eq!(flags_with_port_stats(flags, Some(idle)), flags);
+        }
+        for stats in [
+            NetPortStats {
+                initialized: true,
+                ..idle
+            },
+            NetPortStats {
+                rx_packets: 1,
+                ..idle
+            },
+            NetPortStats {
+                tx_packets: 1,
+                ..idle
+            },
+        ] {
+            assert_eq!(flags_with_port_stats(base, Some(stats)), healthy);
+        }
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
