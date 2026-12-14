@@ -334,6 +334,41 @@ fn test_net_connection_lists_and_aliases_require_cap_net_admin() {
     assert!(matches!(alias, ExoValue::Error(s) if s.contains("CAP_NET_ADMIN")));
 }
 
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn test_net_alias_errors_are_not_unknown_commands() {
+    let mut shell = ExoShell::with_capabilities(CapabilitySet::empty());
+    for input in ["netstat", "{ netstat; 17 }"] {
+        let result = complete_immediately(shell.eval(input));
+        assert!(
+            matches!(result, ExoValue::Error(s) if s.contains("CAP_NET_ADMIN")),
+            "{input}"
+        );
+    }
+    for name in ["unknown_alias", "ls"] {
+        let result = complete_immediately(shell.eval(name));
+        assert!(
+            matches!(result, ExoValue::Error(s) if s == format!("Command not found: '{name}'"))
+        );
+    }
+    let retired = complete_immediately(shell.eval_alias("ls"));
+    assert!(
+        matches!(retired, ExoValue::Error(s) if s.contains("Filesystem shell commands were removed"))
+    );
+    let pwd = complete_immediately(shell.eval("pwd"));
+    assert!(matches!(pwd, ExoValue::String(s) if s == "/"));
+
+    shell.env.define("netstat", ExoValue::Int(17));
+    assert_eq!(
+        complete_immediately(shell.eval("netstat")),
+        ExoValue::Int(17)
+    );
+    shell.env.define("echo", ExoValue::Int(18));
+    assert!(
+        matches!(complete_immediately(shell.eval("echo")), ExoValue::String(s) if s.is_empty())
+    );
+}
+
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 fn test_task_stats_requires_cap_sys_admin() {

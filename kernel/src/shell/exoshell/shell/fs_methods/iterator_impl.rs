@@ -538,15 +538,28 @@ impl ExoShell {
 
     /// 互換性エイリアス（利便性のため）- async版
     pub(crate) async fn eval_alias(&mut self, cmd: &str) -> ExoValue<'static> {
+        self.resolve_alias(cmd)
+            .await
+            .unwrap_or_else(ExoValue::Error)
+    }
+
+    // Only unknown or retired aliases fail resolution. A handler's error is
+    // a resolved value for expressions and a runtime error for statements.
+    pub(in super::super) async fn resolve_alias(
+        &mut self,
+        cmd: &str,
+    ) -> Result<ExoValue<'static>, String> {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         if parts.is_empty() {
-            return ExoValue::Nil;
+            return Ok(ExoValue::Nil);
         }
 
-        match parts[0] {
-            "ls" | "cat" | "mkdir" | "rm" => ExoValue::Error(String::from(
-                "Filesystem shell commands were removed. Use the diagnostic namespaces only.",
-            )),
+        Ok(match parts[0] {
+            "ls" | "cat" | "mkdir" | "rm" => {
+                return Err(String::from(
+                    "Filesystem shell commands were removed. Use the diagnostic namespaces only.",
+                ));
+            }
             "cd" => self.eval_cd(&parts),
             "pwd" => ExoValue::String(Cow::Owned(self.cwd.clone())),
             "ifconfig" => NetNamespace::interfaces().await,
@@ -568,10 +581,12 @@ impl ExoShell {
             "free" => SysNamespace::memory(),
             "net" => Self::dispatch_namespace_command(&parts, parts[0]).await,
             "uptime" => SysNamespace::time(),
-            _ => ExoValue::Error(format!(
-                "Unknown: '{}'\nTry 'help' or use ExoShell syntax: sys.info(), domain.list(), net.interfaces(), etc.",
-                cmd
-            )),
-        }
+            _ => {
+                return Err(format!(
+                    "Unknown: '{}'\nTry 'help' or use ExoShell syntax: sys.info(), domain.list(), net.interfaces(), etc.",
+                    cmd
+                ));
+            }
+        })
     }
 }

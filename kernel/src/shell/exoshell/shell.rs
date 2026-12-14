@@ -494,12 +494,11 @@ impl ExoShell {
             if let Some(val) = self.env.get(&name) {
                 return Ok(val.clone());
             }
-            // Alias fallback (legacy)
-            let alias_result = self.eval_alias(&name).await;
-            if matches!(alias_result, ExoValue::Error(_)) {
-                return Err(super::error::ShellError::CommandNotFound(name));
-            }
-            return Ok(alias_result);
+            return match self.resolve_alias(&name).await {
+                Ok(ExoValue::Error(message)) => Err(super::error::ShellError::Runtime(message)),
+                Ok(value) => Ok(value),
+                Err(_) => Err(super::error::ShellError::CommandNotFound(name)),
+            };
         }
 
         Err(super::error::ShellError::CommandNotFound(name))
