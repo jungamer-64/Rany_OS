@@ -4,6 +4,7 @@
 //! Each TCB owns its bounded out-of-order queue. A runtime-wide permit budget
 //! bounds the aggregate packet backing retained by all connections.
 
+use super::tcb::PeerFin;
 use crate::net::l4::types::{EndpointAddr, seq_before};
 use crate::net::payload::RxSlotBudget;
 use crate::net::runtime::NetRuntimeHandle;
@@ -31,27 +32,31 @@ impl OooSegment {
 #[derive(Debug)]
 pub(in crate::net::l4::tcp) struct ConnectionOooQueue {
     segments: ArrayVec<OooSegment, MAX_OOO_SEGMENTS>,
-    fin_seq: Option<u32>,
+    fin: Option<PeerFin>,
 }
 
 impl ConnectionOooQueue {
     pub(in crate::net::l4::tcp) const fn new() -> Self {
         Self {
             segments: ArrayVec::new_const(),
-            fin_seq: None,
+            fin: None,
         }
+    }
+
+    pub(super) fn fin_at(&self, seq: u32) -> Option<PeerFin> {
+        self.fin.filter(|fin| fin.seq == seq)
     }
 
     fn insert(
         &mut self,
         seq: u32,
         data: Option<PacketPayload>,
-        fin: bool,
+        fin: Option<PeerFin>,
         budget: &'static RxSlotBudget,
     ) {
         let Some(data) = data else {
-            if fin {
-                self.fin_seq = Some(seq);
+            if self.fin.is_none() {
+                self.fin = fin.filter(|fin| fin.seq == seq);
             }
             return;
         };
@@ -67,7 +72,11 @@ impl ConnectionOooQueue {
                 "[NET-TCP] overlapping OOO segment at seq {}, dropping the connection queue",
                 seq
             );
+            // Preserve the overlap policy for payloads. A repeated FIN
+            // at the same sequence cannot replace the original FIN's ACK.
+            let original = fin.and_then(|fin| self.fin_at(fin.seq));
             self.clear();
+            self.fin = original;
             return;
         }
 
@@ -97,8 +106,8 @@ impl ConnectionOooQueue {
                 _permit: permit,
             },
         );
-        if fin {
-            self.fin_seq = Some(fragment_end);
+        if self.fin.is_none() {
+            self.fin = fin.filter(|fin| fin.seq == fragment_end);
         }
     }
 
@@ -148,14 +157,18 @@ impl ConnectionOooQueue {
         }
     }
 
-    fn drain_contiguous_with<F>(&mut self, mut rcv_nxt: u32, mut deliver: F) -> (u32, bool)
+    fn drain_contiguous_with<F>(
+        &mut self,
+        mut rcv_nxt: u32,
+        mut deliver: F,
+    ) -> (u32, Option<PeerFin>)
     where
         F: FnMut(u32, PacketPayload) -> (usize, Option<PacketPayload>),
     {
         self.prune_outdated(rcv_nxt);
         // LOOP_PROOF: mode=event; reason=Each full delivery removes one contiguous segment from the bounded queue, while no contiguous segment or partial delivery ends the drain.;
         loop {
-            if self.fin_seq == Some(rcv_nxt) {
+            if self.fin_at(rcv_nxt).is_some() {
                 break;
             }
             let Some(position) = self
@@ -197,20 +210,20 @@ impl ConnectionOooQueue {
             self.prune_outdated(rcv_nxt);
         }
 
-        let fin_encountered = self.fin_seq == Some(rcv_nxt);
-        if fin_encountered {
+        let fin_encountered = self.fin_at(rcv_nxt);
+        if fin_encountered.is_some() {
             self.clear();
         }
         (rcv_nxt, fin_encountered)
     }
 
     pub(in crate::net::l4::tcp) fn is_empty(&self) -> bool {
-        self.segments.is_empty() && self.fin_seq.is_none()
+        self.segments.is_empty() && self.fin.is_none()
     }
 
     pub(in crate::net::l4::tcp) fn clear(&mut self) {
         self.segments.clear();
-        self.fin_seq = None;
+        self.fin = None;
     }
 }
 
@@ -221,9 +234,9 @@ pub fn insert_ooo_segment(
     remote: EndpointAddr,
     seq: u32,
     data: Option<PacketPayload>,
-    fin: bool,
+    fin: Option<PeerFin>,
 ) {
-    if data.is_none() && !fin {
+    if data.is_none() && fin.is_none() {
         return;
     }
     let budget = tcp_runtime_in(runtime).ooo();
@@ -239,7 +252,7 @@ pub fn drain_ooo_contiguous<F>(
     remote: EndpointAddr,
     rcv_nxt: u32,
     deliver: F,
-) -> (u32, bool)
+) -> (u32, Option<PeerFin>)
 where
     F: FnMut(u32, PacketPayload) -> (usize, Option<PacketPayload>),
 {
@@ -247,7 +260,7 @@ where
         .mutate_ooo_queue(if_id, local, remote, |queue| {
             queue.drain_contiguous_with(rcv_nxt, deliver)
         })
-        .unwrap_or((rcv_nxt, false))
+        .unwrap_or((rcv_nxt, None))
 }
 
 #[inline]
@@ -279,10 +292,10 @@ mod tests {
     fn multi_packet_segments_charge_every_slot_and_release_trimmed_prefixes() {
         let budget = Box::leak(Box::new(RxSlotBudget::new(3)));
         let mut queue = ConnectionOooQueue::new();
-        queue.insert(10, Some(payload(2)), false, budget);
-        queue.insert(12, Some(payload(2)), false, budget);
+        queue.insert(10, Some(payload(2)), None, budget);
+        queue.insert(12, Some(payload(2)), None, budget);
         queue.prune_outdated(11);
-        queue.insert(15, Some(payload(2)), false, budget);
+        queue.insert(15, Some(payload(2)), None, budget);
         assert!(budget.reserve(&payload(1)).is_none());
         let (end, _) = queue.drain_contiguous_with(11, |_, data| (data.total_len(), None));
         assert_eq!(end, 12);

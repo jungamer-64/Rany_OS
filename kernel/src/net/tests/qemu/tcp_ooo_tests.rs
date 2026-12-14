@@ -32,7 +32,7 @@ fn insert(runtime: NetRuntimeHandle, local: EndpointAddr, seq: u32, byte: u8) {
         remote(),
         seq,
         Some(payload(runtime, byte)),
-        false,
+        None,
     );
 }
 
@@ -57,7 +57,7 @@ fn drain_one(runtime: NetRuntimeHandle, local: EndpointAddr, seq: u32) -> Option
         },
     );
     assert_eq!(next, seq + u32::from(delivered.is_some()));
-    assert!(!fin);
+    assert!(fin.is_none());
     delivered
 }
 

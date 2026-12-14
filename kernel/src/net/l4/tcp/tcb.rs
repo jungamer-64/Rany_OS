@@ -41,7 +41,31 @@ pub struct TcpControlBlock {
     remote: EndpointAddr,
     state: TcpTcbState,
     pending_error: Option<EndpointError>,
+    // Exact (FIN sequence, ACK) of a crossed close, never a general ACK range.
+    crossed_fin: Option<(u32, u32)>,
     ooo: super::ooo_queue::ConnectionOooQueue,
+}
+
+/// Bind FIN metadata at ingress, before a gap-filling segment can advance
+/// SND.UNA or move FIN-WAIT-1 to FIN-WAIT-2.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerFin {
+    pub(super) seq: u32,
+    socket_id: SocketId,
+    crossed_ack: Option<u32>,
+}
+
+impl PeerFin {
+    pub(super) fn admitted(tcb: &TcpControlBlockSnapshot, seq: u32, ack: u32) -> Self {
+        let crossed = tcb.state == TcpConnectionState::FinWait1
+            && seq_leq(tcb.snd_una, ack)
+            && seq_before(ack, tcb.snd_nxt);
+        Self {
+            seq,
+            socket_id: tcb.socket_id,
+            crossed_ack: crossed.then_some(ack),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -656,6 +680,7 @@ impl TcpControlBlock {
             remote,
             state: TcpTcbState::Closed,
             pending_error: None,
+            crossed_fin: None,
             ooo: super::ooo_queue::ConnectionOooQueue::new(),
         }
     }
@@ -1319,7 +1344,6 @@ impl TcbTable {
         if snapshot.state != TcpConnectionState::TimeWait
             || flags & (required | tcp_flags::SYN | tcp_flags::RST) != required
             || seq.wrapping_add(payload_len).wrapping_add(1) != snapshot.rcv_nxt
-            || ack != snapshot.snd_nxt
         {
             return false;
         }
@@ -1333,8 +1357,10 @@ impl TcbTable {
             // under the same lock as expiry. Never revive an expired TCB.
             if entry.socket_id == snapshot.socket_id
                 && data.seq.rcv_nxt == snapshot.rcv_nxt
-                && data.seq.snd_nxt == ack
-                && data.seq.snd_una == ack
+                && data.seq.snd_nxt == snapshot.snd_nxt
+                && data.seq.snd_una == data.seq.snd_nxt
+                && (ack == data.seq.snd_nxt
+                    || entry.crossed_fin == Some((data.seq.rcv_nxt.wrapping_sub(1), ack)))
                 && data.ts_enabled == snapshot.ts_enabled
                 && data.ts_ecr == snapshot.ts_ecr
                 && now_ms >= *since
@@ -1814,19 +1840,38 @@ impl TcbTable {
 
     pub(in crate::net::l4::tcp) fn record_fin_received(
         &self,
-        if_id: NetIfId,
-        local: EndpointAddr,
-        remote: EndpointAddr,
-        rcv_nxt_at_fin: u32,
+        ingress: &TcpControlBlockSnapshot,
+        fin: PeerFin,
         current_tick: u64,
     ) -> Option<(u32, bool)> {
         let mut should_ack = false;
-        let mut final_rcv_nxt = rcv_nxt_at_fin;
-        self.mutate_entry(if_id, local, remote, |entry| {
-            if let Some(seq) = entry.state.sequence_mut() {
-                seq.rcv_nxt = rcv_nxt_at_fin.wrapping_add(1);
-                final_rcv_nxt = seq.rcv_nxt;
+        let final_rcv_nxt = fin.seq.wrapping_add(1);
+        self.mutate_entry(ingress.if_id, ingress.local, ingress.remote, |entry| {
+            // A retransmission can itself fill the gap. Keep the first
+            // accepted FIN's authority even on that direct-delivery path.
+            let original = entry.ooo.fin_at(fin.seq).unwrap_or(fin);
+            if entry.socket_id != ingress.socket_id
+                || entry.socket_id != fin.socket_id
+                || entry.socket_id != original.socket_id
+            {
+                return;
             }
+            if !matches!(
+                entry.state,
+                TcpTcbState::Established(_) | TcpTcbState::FinWait1(_) | TcpTcbState::FinWait2(..)
+            ) {
+                return;
+            }
+            // This ingress owns the contiguous cursor, including any gap
+            // it just filled. Only window accounting is committed so far.
+            let Some(seq) = entry.state.sequence_mut() else {
+                return;
+            };
+            if seq.rcv_nxt != ingress.rcv_nxt || seq_before(fin.seq, seq.rcv_nxt) {
+                return;
+            }
+            seq.rcv_nxt = final_rcv_nxt;
+            entry.crossed_fin = original.crossed_ack.map(|ack| (original.seq, ack));
 
             entry.ooo.clear();
             let old = core::mem::replace(&mut entry.state, TcpTcbState::Closed);
@@ -1863,8 +1908,8 @@ impl TcbTable {
                     other
                 }
             };
-        })
-        .then_some((final_rcv_nxt, should_ack))
+        });
+        should_ack.then_some((final_rcv_nxt, true))
     }
 
     pub(in crate::net::l4::tcp) fn record_urgent_received(
@@ -2254,8 +2299,14 @@ pub mod tests {
         assert_eq!(snapshot.state, TcpConnectionState::FinWait1);
         assert_eq!(snapshot.snd_nxt, 9002);
 
+        let stale = PeerFin::admitted(&snapshot, snapshot.rcv_nxt.wrapping_sub(1), fin.seq);
+        assert!(table.record_fin_received(&snapshot, stale, 122).is_none());
         let (final_rcv_nxt, should_ack) = table
-            .record_fin_received(TEST_IF, local, remote, snapshot.rcv_nxt, 123)
+            .record_fin_received(
+                &snapshot,
+                PeerFin::admitted(&snapshot, snapshot.rcv_nxt, fin.seq),
+                123,
+            )
             .expect("fin receive transition");
         assert!(should_ack);
         assert_eq!(final_rcv_nxt, snapshot.rcv_nxt.wrapping_add(1));
@@ -2265,6 +2316,27 @@ pub mod tests {
             })
             .expect("closing tcb state");
         assert_eq!(state, TcpConnectionState::Closing);
+        table
+            .record_ack_and_close_progress(
+                TEST_IF,
+                local,
+                remote,
+                ack_segment(final_rcv_nxt, fin.seq.wrapping_add(1), 65535),
+                130,
+            )
+            .unwrap();
+        let tw = table
+            .read(TEST_IF, local, remote, |entry| {
+                TcpControlBlockSnapshot::from(entry)
+            })
+            .unwrap();
+        let flags = tcp_flags::FIN | tcp_flags::ACK;
+        let refresh = |ack| {
+            table.refresh_time_wait_on_duplicate_fin(&tw, flags, snapshot.rcv_nxt, 0, ack, 140)
+        };
+        assert!(refresh(fin.seq));
+        assert!(refresh(tw.snd_nxt));
+        assert!(!refresh(fin.seq.wrapping_sub(1)));
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -2299,7 +2371,11 @@ pub mod tests {
             .expect("FIN acknowledged");
         assert!(!remove);
         table
-            .record_fin_received(TEST_IF, local, remote, 4001, 10)
+            .record_fin_received(
+                &snapshot(&table, local, remote),
+                PeerFin::admitted(&snapshot(&table, local, remote), 4001, 9002),
+                10,
+            )
             .expect("peer FIN in FIN-WAIT-2");
         assert_eq!(
             snapshot(&table, local, remote).state,
@@ -2579,7 +2655,11 @@ pub mod tests {
         );
         let established = snapshot(&table, local, remote);
         table
-            .record_fin_received(TEST_IF, local, remote, established.rcv_nxt, 10)
+            .record_fin_received(
+                &established,
+                PeerFin::admitted(&established, established.rcv_nxt, established.snd_nxt),
+                10,
+            )
             .expect("fin moves to close-wait");
 
         let fin = table

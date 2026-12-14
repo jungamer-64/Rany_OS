@@ -21,8 +21,8 @@ use super::retransmit::{
 };
 use super::segment::{TcpSegmentBuilder, send_tcp_segment_payload_in};
 use super::tcb::{
-    AckSegment, SynReceivedOrigin, TcpConnectionState, TcpControlBlock, TcpControlBlockSnapshot,
-    TcpHandshakeOptions, tcp_flags,
+    AckSegment, PeerFin, SynReceivedOrigin, TcpConnectionState, TcpControlBlock,
+    TcpControlBlockSnapshot, TcpHandshakeOptions, tcp_flags,
 };
 use super::termination::{
     TcpTermination, abort_connection_handle_in, abort_connection_in, terminate_connection_in,
@@ -1058,7 +1058,13 @@ fn handle_synchronized_segment(
                 | TcpConnectionState::FinWait1
                 | TcpConnectionState::FinWait2
         ) {
-            handle_data_received_with_delayed_ack(runtime, tcb, seq_num, data_payload, is_fin);
+            handle_data_received_with_delayed_ack(
+                runtime,
+                tcb,
+                seq_num,
+                data_payload,
+                is_fin.then_some(ack_num),
+            );
         } else {
             send_ack_for_fast_path(runtime, &tcb, tcb.rcv_nxt);
         }
@@ -1085,21 +1091,21 @@ fn handle_data_received_with_delayed_ack(
     tcb: TcpControlBlockSnapshot,
     seq: u32,
     data: Option<PacketPayload>,
-    fin: bool,
+    fin_ack: Option<u32>,
 ) {
     let segment_len = data.as_ref().map_or(0, PacketPayload::total_len);
     let window = tcb.effective_recv_window();
-    let fin_at = fin
-        .then(|| seq.wrapping_add(segment_len as u32))
-        .filter(|seq| seq.wrapping_sub(tcb.rcv_nxt) < window);
+    let fin = fin_ack
+        .map(|ack| PeerFin::admitted(&tcb, seq.wrapping_add(segment_len as u32), ack))
+        .filter(|fin| fin.seq.wrapping_sub(tcb.rcv_nxt) < window);
     let slice = receive_window_slice(tcb.rcv_nxt, window, seq, segment_len);
     let payload_len = slice.len();
     let (seq_num, mut data_payload) = if payload_len == 0 {
-        let Some(fin_seq) = fin_at else {
+        let Some(fin) = fin else {
             send_ack_for_fast_path(runtime, &tcb, tcb.rcv_nxt);
             return;
         };
-        (fin_seq, None)
+        (fin.seq, None)
     } else {
         let payload = data.expect("nonempty receive window intersection has a payload");
         let first_seq = seq.wrapping_add(slice.start as u32);
@@ -1119,7 +1125,7 @@ fn handle_data_received_with_delayed_ack(
             tcb.remote,
             seq_num,
             data_payload,
-            fin_at.is_some(),
+            fin,
         );
         send_ack_for_fast_path(runtime, &tcb, tcb.rcv_nxt);
         return;
@@ -1142,8 +1148,8 @@ fn handle_data_received_with_delayed_ack(
             }
         }
 
-        if fin_at == Some(new_rcv_nxt) {
-            handle_fin_in_order(runtime, tcb, new_rcv_nxt);
+        if let Some(fin) = fin.filter(|fin| fin.seq == new_rcv_nxt) {
+            handle_fin_in_order(runtime, tcb, fin);
             return;
         }
 
@@ -1168,10 +1174,10 @@ fn handle_data_received_with_delayed_ack(
                 }
                 (next, drained_fin)
             })
-            .unwrap_or((new_rcv_nxt, false));
+            .unwrap_or((new_rcv_nxt, None));
         new_rcv_nxt = drained_nxt;
-        if ooo_fin {
-            handle_fin_in_order(runtime, tcb, new_rcv_nxt);
+        if let Some(fin) = ooo_fin {
+            handle_fin_in_order(runtime, tcb, fin);
             return;
         }
     }
@@ -1369,7 +1375,7 @@ fn process_admitted_segment(
                                     established_tcb,
                                     tcb.rcv_nxt,
                                     data_payload,
-                                    flags & tcp_flags::FIN != 0,
+                                    (flags & tcp_flags::FIN != 0).then_some(ack_num),
                                 );
                             } else {
                                 send_ack_for_fast_path(runtime, &established_tcb, tcb.rcv_nxt);
@@ -1866,18 +1872,10 @@ fn complete_passive_open(
 }
 
 /// 順序通りに到達した（またはOOOから復元された）FINを処理
-fn handle_fin_in_order(
-    runtime: NetRuntimeHandle,
-    tcb: TcpControlBlockSnapshot,
-    rcv_nxt_at_fin: u32,
-) {
-    let Some((final_rcv_nxt, should_ack)) = tcp_table_in(runtime).record_fin_received(
-        tcb.if_id,
-        tcb.local,
-        tcb.remote,
-        rcv_nxt_at_fin,
-        crate::time::get_uptime_ms(),
-    ) else {
+fn handle_fin_in_order(runtime: NetRuntimeHandle, tcb: TcpControlBlockSnapshot, fin: PeerFin) {
+    let Some((final_rcv_nxt, should_ack)) =
+        tcp_table_in(runtime).record_fin_received(&tcb, fin, crate::time::get_uptime_ms())
+    else {
         return;
     };
 
@@ -2194,6 +2192,86 @@ fn tcp_header_bounds_exclude_frame_padding() {
     let body = parse(15, 61).unwrap().data.unwrap();
     assert_eq!(body.total_len(), 1);
     assert_eq!(body.segments()[0].data(), &[0]);
+}
+
+#[test]
+fn crossed_ooo_fin_keeps_its_ack_across_wrap_and_gap_fill() {
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let table = tcp_table_in(runtime);
+    let if_id = NetIfId(7);
+    let local = EndpointAddr::new([192, 0, 2, 1], 12346);
+    let remote = EndpointAddr::new([192, 0, 2, 2], 80);
+    let socket = Socket::new_tcp_in(runtime, TcpSocketState::Connected);
+    let original_ack = u32::MAX - 2;
+    table
+        .insert(TcpControlBlock::start_connect(
+            socket.socket_id(),
+            local,
+            remote,
+            original_ack - 1,
+            false,
+            if_id,
+        ))
+        .unwrap();
+    assert!(table.establish_from_syn_ack(
+        if_id,
+        local,
+        remote,
+        AckSegment {
+            seq: u32::MAX - 2,
+            ack: original_ack,
+            window: 65535,
+            occupies_sequence_space: true,
+        },
+        TcpHandshakeOptions::default()
+    ));
+    assert!(table.mark_payload_sent(if_id, local, remote, 4, false));
+    let local_fin = table.begin_close(if_id, local, remote).unwrap();
+    let receive = |seq_num, ack_num, flags, body| {
+        process_parsed_tcp_segment(
+            runtime,
+            local,
+            remote,
+            if_id,
+            ParsedTcpHeader {
+                src_port: remote.port(),
+                dst_port: local.port(),
+                flags,
+                seq_num,
+                ack_num,
+                window: 65535,
+                urgent_ptr: 0,
+            },
+            &[],
+            body,
+        );
+    };
+    let flags = tcp_flags::ACK | tcp_flags::FIN;
+    // A two-byte gap precedes FIN. A repeat updates its ACK, then the
+    // gap-filler acknowledges our FIN. Neither owns the first FIN's ACK.
+    receive(0, original_ack, flags, None);
+    receive(0, local_fin.seq, flags, None);
+    let body = PacketPayload::try_single(packet_fixture_with_data(b"ab")).unwrap();
+    receive(
+        u32::MAX - 1,
+        local_fin.seq.wrapping_add(1),
+        tcp_flags::ACK,
+        Some(body),
+    );
+    let tw = table
+        .read(if_id, local, remote, |entry| {
+            TcpControlBlockSnapshot::from(entry)
+        })
+        .unwrap();
+    assert_eq!(tw.state, TcpConnectionState::TimeWait);
+    assert_eq!(tw.rcv_nxt, 1);
+    let now = crate::time::get_uptime_ms();
+    let refresh = |ack| table.refresh_time_wait_on_duplicate_fin(&tw, flags, 0, 0, ack, now);
+    assert!(refresh(original_ack));
+    assert!(refresh(tw.snd_nxt));
+    assert!(!refresh(local_fin.seq));
+    assert!(!refresh(original_ack.wrapping_sub(1)));
 }
 
 #[test]
