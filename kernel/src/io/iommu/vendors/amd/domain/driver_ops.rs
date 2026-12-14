@@ -3,6 +3,7 @@
 // ============================================================================
 
 use super::*;
+use core::sync::atomic::Ordering;
 
 impl AmdIommuDriver {
     pub(crate) fn ivhd_flags_for_device(&self, device: DeviceId) -> u8 {
@@ -108,13 +109,21 @@ impl AmdIommuDriver {
         numa_node: Option<usize>,
         domain_type: IommuDomainType,
     ) -> Result<u16, IommuError> {
-        let raw_id = self
-            .next_domain_id
-            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        // As on VT-d, lock the registry before the page-table pool. This
+        // excludes preemption through slab and root allocation on the creation
+        // path, but keeps the DID private until its owner is registered.
+        let mut domains = self.domains.lock().map_err(|_| IommuError::Poisoned)?;
+        let raw_id = self.next_domain_id.load(Ordering::Relaxed);
         if raw_id > u16::MAX as u64 {
             return Err(IommuError::OutOfMemory);
         }
         let domain_id = raw_id as u16;
+        domains
+            .try_reserve(1)
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        let hashbrown::hash_map::Entry::Vacant(slot) = domains.entry(domain_id) else {
+            return Err(IommuError::HardwareError);
+        };
         let domain = DomainState::try_new(
             domain_id,
             numa_node,
@@ -126,13 +135,10 @@ impl AmdIommuDriver {
             self.page_table_pool.clone(),
             PteFormat::Amd,
         )?;
-        let domain = Arc::new(domain);
-        let info = AmdDomainInfo { domain };
-
-        let mut domains = self.domains.lock().map_err(|_| IommuError::Poisoned)?;
-        if domains.insert(domain_id, info).is_some() {
-            return Err(IommuError::HardwareError);
-        }
+        slot.insert(AmdDomainInfo {
+            domain: Arc::new(domain),
+        });
+        self.next_domain_id.store(raw_id + 1, Ordering::Relaxed);
         Ok(domain_id)
     }
 
@@ -521,9 +527,11 @@ fn domain_creation_preserves_page_pool_placement_errors_without_registration() {
     )
     .unwrap();
     let unavailable_node = driver.page_table_pool.num_nodes();
+    let next_id = driver.next_domain_id.load(Ordering::Relaxed);
     assert_eq!(
         driver.create_domain(Some(unavailable_node), IommuDomainType::Translated),
         Err(IommuError::InvalidAddress)
     );
+    assert_eq!(driver.next_domain_id.load(Ordering::Relaxed), next_id);
     assert!(matches!(driver.domains.lock(), Ok(domains) if domains.is_empty()));
 }
