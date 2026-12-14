@@ -306,7 +306,7 @@ pub struct PoolStats {
 /// # Zero-Allocation Guarantee
 ///
 /// - `release()` never reallocates (capacity checked before push)
-/// - All vectors are pre-allocated with `with_capacity(max_per_node)`
+/// - Every node reserves its full cache capacity before the pool is returned
 #[derive(Debug)]
 pub struct PageTablePool {
     /// Per-NUMA-node pools of recycled page tables
@@ -332,13 +332,38 @@ impl PageTablePool {
             pools.push(IrqMutex::new(Vec::with_capacity(max_per_node)));
         }
 
-        Arc::new(Self {
+        Arc::new(Self::from_caches(pools, max_per_node))
+    }
+
+    /// Reserve empty per-node caches without acquiring or publishing any page tables.
+    pub(in crate::io::iommu) fn try_new(
+        num_nodes: usize,
+        max_per_node: usize,
+    ) -> Result<Arc<Self>, IommuError> {
+        let mut pools = Vec::new();
+        pools
+            .try_reserve_exact(num_nodes)
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        for _ in 0..num_nodes {
+            let mut cache = Vec::new();
+            cache
+                .try_reserve_exact(max_per_node)
+                .map_err(|_| IommuError::MetadataAllocation)?;
+            pools.push(IrqMutex::new(cache));
+        }
+
+        Arc::try_new(Self::from_caches(pools, max_per_node))
+            .map_err(|_| IommuError::MetadataAllocation)
+    }
+
+    fn from_caches(pools: Vec<IrqMutex<Vec<PooledPt>>>, max_per_node: usize) -> Self {
+        Self {
             pools,
             max_per_node,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evicts: AtomicU64::new(0),
-        })
+        }
     }
 
     /// Acquire a zeroed table only on the explicitly requested node.
@@ -380,7 +405,7 @@ impl PageTablePool {
     /// # Zero-Allocation Guarantee
     ///
     /// This method NEVER reallocates because:
-    /// - Vector capacity is pre-allocated in `new()`
+    /// - Both constructors pre-allocate each node's cache capacity
     /// - We check `len() < max_per_node` before push
     pub fn release(&self, pt: PooledPt) {
         let Some(node_pool) = self.pools.get(pt.node) else {
@@ -472,6 +497,22 @@ impl PageTablePool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn empty_pool_reserves_each_node_without_acquiring_tables() {
+        let pool = PageTablePool::try_new(2, 32).unwrap();
+        assert_eq!(pool.num_nodes(), 2);
+        assert_eq!(pool.max_per_node, 32);
+        for node in &pool.pools {
+            let cache = node.lock();
+            assert!(cache.is_empty());
+            assert!(cache.capacity() >= pool.max_per_node);
+        }
+        let stats = pool.stats();
+        assert_eq!((stats.hits, stats.misses, stats.evicts), (0, 0, 0));
+        assert_eq!(PageTablePool::new(0, 0).num_nodes(), 0);
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]

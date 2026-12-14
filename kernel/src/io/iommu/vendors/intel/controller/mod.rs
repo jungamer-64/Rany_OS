@@ -199,7 +199,10 @@ impl IommuController {
             pending_waiters: WakerQueue::new(),
             command_queue: crate::sync::InitOnce::new(),
             runtime_services_started: AtomicBool::new(false),
-            page_table_pool: PageTablePool::new(crate::mm::numa::topology::num_nodes().max(1), 32),
+            page_table_pool: PageTablePool::try_new(
+                crate::mm::numa::topology::num_nodes().max(1),
+                32,
+            )?,
             security_notifier: crate::sync::InitOnce::new(),
         })
     }
