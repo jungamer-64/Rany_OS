@@ -93,12 +93,11 @@ impl DnsClient {
 
     fn handle_response_code_payload(
         &self,
-        flags: u16,
+        rcode: DnsResponseCode,
         question: &DnsQuestion<'_>,
         current_tick: u64,
         negative_ttl: Option<u32>,
     ) -> Result<(), DnsResponseCode> {
-        let rcode = DnsResponseCode::from_u8((flags & 0x0F) as u8);
         if let Some(ttl) = negative_ttl {
             self.cache_negative_response_for_name(question, rcode, ttl, current_tick);
         }
@@ -233,17 +232,20 @@ impl DnsClient {
                 ambiguous = soa.replace(header).is_some();
             }
         }
+        let mut rcode = DnsResponseCode::from_u8((flags & 0x0F) as u8);
         for _ in 0..counts.arcount {
             let header = self.parse_record_header_payload(&payload, &view, &mut offset)?;
-            // An EDNS extended error must not look like success or NXDOMAIN.
+            // RFC 6891 §6.1.3: only the top byte extends RCODE. A nonzero
+            // value puts it outside our enum; use the usual unknown-code error.
             if header.rtype == DnsQueryType::OPT as u16 && header.ttl >> 24 != 0 {
+                rcode = DnsResponseCode::ServerFailure;
                 ambiguous = true;
             }
         }
         let negative_ttl = soa
             .filter(|_| !ambiguous)
             .and_then(|record| Self::negative_ttl(&payload, &view, question.name, &record));
-        self.handle_response_code_payload(flags, question, current_tick, negative_ttl)?;
+        self.handle_response_code_payload(rcode, question, current_tick, negative_ttl)?;
         self.stats
             .responses_received
             .fetch_add(1, Ordering::Relaxed);
@@ -636,6 +638,41 @@ mod tests {
         check(&extra);
     }
 
+    fn append_opt(reply: &mut Vec<u8>, metadata: [u8; 4]) {
+        reply[11] += 1;
+        // Root owner, OPT, payload size 4096, then RCODE/version/flags and no options.
+        reply.extend_from_slice(&[0, 0, 41, 16, 0]);
+        reply.extend_from_slice(&metadata);
+        reply.extend_from_slice(&[0, 0]);
+    }
+
+    #[test]
+    fn edns_badvers_is_distinct_from_the_version_and_flags() {
+        let client = DnsClient::new(crate::net::runtime::context::tests::runtime_fixture(), 1000);
+        let policy = client.resolver_policy().unwrap();
+        let name = host_test();
+        let question = DnsQuestion {
+            id: 0x0123,
+            name: &name,
+            kind: DnsQueryType::A,
+            policy: &policy,
+        };
+        let parse = |metadata| {
+            let mut reply = empty_reply(question.kind, DnsResponseCode::NoError);
+            append_opt(&mut reply, metadata);
+            client.parse_reply(payload(&reply), &question)
+        };
+        // BADVERS = 16: the header's four low bits alone would signal success.
+        assert!(matches!(
+            parse([1, 0, 0, 0]),
+            DnsReply::Answer(Err(DnsResponseCode::ServerFailure))
+        ));
+        assert!(matches!(parse([0, 1, 0x80, 0]), DnsReply::Answer(Ok(_))));
+        assert_eq!(client.stats.errors.load(Ordering::Relaxed), 1);
+        assert_eq!(client.stats.responses_received.load(Ordering::Relaxed), 1);
+        assert_eq!(client.cache_len(), (0, 0));
+    }
+
     #[test]
     fn opt_retains_the_extended_response_code_instead_of_ttl_normalization() {
         let client = DnsClient::new(crate::net::runtime::context::tests::runtime_fixture(), 1000);
@@ -649,12 +686,10 @@ mod tests {
         };
         let mut reply = empty_reply(question.kind, DnsResponseCode::NoError);
         append_soa(&mut reply, b"\xc0\x11", 60, 30);
-        reply[11] = 1;
-        // OPT: root owner, payload size 4096, extended RCODE 128, no options.
-        reply.extend_from_slice(&[0, 0, 41, 16, 0, 128, 0, 0, 0, 0, 0]);
+        append_opt(&mut reply, [128, 0, 0, 0]);
         assert!(matches!(
             client.parse_reply(payload(&reply), &question),
-            DnsReply::Answer(Ok(_))
+            DnsReply::Answer(Err(DnsResponseCode::ServerFailure))
         ));
         assert_eq!(client.cache_len(), (0, 0));
     }
