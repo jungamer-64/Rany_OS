@@ -703,12 +703,13 @@ impl NetworkStack {
             return;
         }
 
-        let current_time = self.current_time();
+        if !self.reconcile_multicast(crate::task::current_tick()) {
+            return;
+        }
         let result = {
             let Some(state) = self.interfaces.get_mut(&if_id) else {
                 return;
             };
-            state.igmp.update_time(current_time);
             state.igmp.process_payload(payload, src_ip)
         };
 
@@ -732,7 +733,7 @@ impl NetworkStack {
             }
         }
 
-        self.send_pending_igmp_reports();
+        self.flush_multicast();
     }
 }
 

@@ -259,6 +259,9 @@ pub struct NetworkStack {
     runtime: NetRuntimeHandle,
     /// Per-core protocol state derived from the manager-owned configurations.
     interfaces: BTreeMap<NetIfId, InterfaceStackState>,
+    // The bootstrap stack alone receives membership commands. Socket
+    // subscriptions outlive a temporary loss of per-link wire state.
+    multicast: Vec<MulticastMembership>,
     /// Manager topology revision fully reconciled into this core-local replica.
     applied_topology_revision: crate::net::runtime::manager::InterfaceTopologyRevision,
     /// Primary interface copied only as part of an atomic topology reconciliation.
@@ -267,6 +270,12 @@ pub struct NetworkStack {
     transmit_fn: TransmitFn,
     /// Current timestamp (ticks)
     current_time: AtomicU64,
+}
+
+struct MulticastMembership {
+    if_id: NetIfId,
+    group: Ipv4Address,
+    owners: Vec<crate::net::l4::types::SocketId>,
 }
 
 /// Per-interface stack state used by multi-interface APIs.
@@ -280,6 +289,7 @@ pub struct InterfaceStackState {
     icmp: IcmpProcessor,
     icmpv6: Option<Icmpv6Processor>,
     igmp: IgmpProcessor,
+    igmp_link_epoch: u64,
     ndp: Option<NdpProcessor>,
     stats: NetworkStats,
     redirect_cache: RedirectCache,
@@ -316,6 +326,7 @@ impl InterfaceStackState {
             icmp: IcmpProcessor::new(ip),
             icmpv6: icmpv6_proc,
             igmp: IgmpProcessor::new(ip),
+            igmp_link_epoch: 0,
             ndp: ndp_proc,
             stats: NetworkStats::default(),
             config,

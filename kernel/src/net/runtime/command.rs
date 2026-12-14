@@ -212,12 +212,13 @@ pub(crate) enum ControlCommand {
         target_ip: [u8; 16],
     },
     MulticastJoin {
+        owner: SocketId,
         if_id: NetIfId,
         group: [u8; 4],
         reply: CommandReplyTicket<bool>,
     },
     MulticastLeave {
-        if_id: NetIfId,
+        owner: SocketId,
         group: [u8; 4],
         reply: CommandReplyTicket<bool>,
     },
@@ -875,9 +876,42 @@ pub(crate) fn command_resources_for_cpu_in(
     runtime_context_for(runtime).cpu_resources(cpu_id)
 }
 
-fn command_target(command: &RuntimeCommand) -> Option<crate::cpu::CpuId> {
+// IGMP state and global timers live on the bootstrap stack. Classify by
+// the fixed IPv4 protocol field, present even on non-initial fragments.
+// This is only queue selection: ingress still validates the entire frame.
+fn uses_bootstrap_stack(command: &RuntimeCommand) -> bool {
+    use crate::net::l2::ethernet::{EtherType, EthernetFrame};
+    use crate::net::l3::ipv4::{IpProtocol, Ipv4Header};
+
+    match command {
+        RuntimeCommand::Control(
+            ControlCommand::MulticastJoin { .. }
+            | ControlCommand::MulticastLeave { .. }
+            | ControlCommand::ProcessGlobalTimeouts,
+        ) => true,
+        RuntimeCommand::Ingress(IngressCommand::Packet { packet, .. }) => {
+            let Some(frame) = EthernetFrame::parse(packet.data()) else {
+                return false;
+            };
+            let ip = match (frame.ether_type(), frame.payload()) {
+                (EtherType::Ipv4, ip) | (EtherType::Vlan, [_, _, 0x08, 0x00, ip @ ..]) => ip,
+                _ => return false,
+            };
+            crate::util::get_ref::<Ipv4Header>(ip, 0).is_some_and(|header| {
+                header.version() == 4 && header.protocol() == IpProtocol::Igmp
+            })
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn command_target(command: &RuntimeCommand) -> Option<crate::cpu::CpuId> {
     let cpu_runtime = crate::cpu::try_runtime()?;
     let snapshot = cpu_runtime.snapshot();
+    if uses_bootstrap_stack(command) {
+        let owner = crate::cpu::CpuId::BOOTSTRAP;
+        return snapshot.online().contains(owner).then_some(owner);
+    }
     match command {
         RuntimeCommand::Ingress(IngressCommand::Packet { packet, .. }) => {
             snapshot.online().select(u64::from(packet.meta().flow_hash))
@@ -1108,6 +1142,56 @@ impl CommandDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn igmp_membership_fragments_and_timer_share_one_stack() {
+        use crate::net::l4::test_support::packet_fixture_with_data;
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        let owner = SocketId::from_raw(42);
+        let if_id = NetIfId(1);
+        let group = [224, 1, 2, 3];
+        let (join, _joined) = new_command_channel_in(runtime);
+        let (leave, _left) = new_command_channel_in(runtime);
+        for control in [
+            ControlCommand::MulticastJoin {
+                owner,
+                if_id,
+                group,
+                reply: join,
+            },
+            ControlCommand::MulticastLeave {
+                owner,
+                group,
+                reply: leave,
+            },
+            ControlCommand::ProcessGlobalTimeouts,
+        ] {
+            assert!(uses_bootstrap_stack(&RuntimeCommand::Control(control)));
+        }
+        assert!(!uses_bootstrap_stack(&RuntimeCommand::Control(
+            ControlCommand::ProcessLocalTimeouts
+        )));
+        for tagged in [false, true] {
+            let mut frame = [0u8; 60];
+            let offset = if tagged {
+                frame[12..18].copy_from_slice(&[0x81, 0, 0, 1, 8, 0]);
+                18
+            } else {
+                frame[12..14].copy_from_slice(&[8, 0]);
+                14
+            };
+            frame[offset] = 0x45;
+            for fragment in [0u16, 0x2000, 1] {
+                frame[offset + 6..offset + 8].copy_from_slice(&fragment.to_be_bytes());
+                for protocol in [2, 6, 17] {
+                    frame[offset + 9] = protocol;
+                    let packet = packet_fixture_with_data(&frame);
+                    let command = RuntimeCommand::Ingress(IngressCommand::Packet { if_id, packet });
+                    assert_eq!(uses_bootstrap_stack(&command), protocol == 2);
+                }
+            }
+        }
+    }
 
     #[test]
     fn completed_frames_distinguish_saturation_and_closed_admission() {

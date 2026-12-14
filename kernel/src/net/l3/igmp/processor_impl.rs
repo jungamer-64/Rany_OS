@@ -6,12 +6,86 @@ use super::*;
 use crate::net::payload::PayloadSpanRef;
 use alloc::vec::Vec;
 
+fn queue_report(pending: &mut Vec<PendingIgmpReportEntry>, report: PendingIgmpReportEntry) -> bool {
+    if pending.contains(&report) {
+        // One response can answer multiple queries, but an unsent join
+        // must not consume the separate retransmission attempt.
+        return report.kind == PendingIgmpReportKind::QueryResponseCurrentState;
+    }
+    if pending.len() >= MAX_PENDING_REPORTS || pending.try_reserve(1).is_err() {
+        return false;
+    }
+    pending.push(report);
+    true
+}
+
+impl PendingIgmpReportEntry {
+    pub(crate) fn destination(self, version: IgmpReportVersion) -> Ipv4Address {
+        match (version, self.kind) {
+            (IgmpReportVersion::V3, _) => ALL_ROUTERS_V3_GROUP,
+            (_, PendingIgmpReportKind::LeaveStateChange) => Ipv4Address::new([224, 0, 0, 2]),
+            _ => self.group_addr,
+        }
+    }
+
+    /// RFC 2236 §2 and RFC 9776 §4: the IPv4 Router Alert is part of
+    /// the header checksum, never part of the IGMP message checksum.
+    pub(crate) fn write_ipv4(
+        self,
+        version: IgmpReportVersion,
+        source: Ipv4Address,
+        buffer: &mut [u8],
+    ) -> Option<usize> {
+        use crate::net::l3::ipv4::{IpProtocol, Ipv4Header, Ipv4PacketMut};
+        const ROUTER_ALERT: [u8; 4] = [0x94, 4, 0, 0];
+        const HEADER_LEN: usize = Ipv4Header::MIN_SIZE + ROUTER_ALERT.len();
+        let header = buffer.get_mut(..HEADER_LEN)?;
+        header.fill(0);
+        header[Ipv4Header::MIN_SIZE..].copy_from_slice(&ROUTER_ALERT);
+        let mut packet = Ipv4PacketMut::new(buffer)?;
+        packet
+            .set_version(4)
+            .set_ihl((HEADER_LEN / 4) as u8)
+            .set_dscp(0xc0)
+            .set_ttl(1)
+            .set_protocol(IpProtocol::Igmp)
+            .set_source(source)
+            .set_destination(self.destination(version));
+        let body = packet.payload_mut();
+        let len = match version {
+            IgmpReportVersion::V2 if self.kind == PendingIgmpReportKind::LeaveStateChange => {
+                IgmpProcessor::build_leave(self.group_addr, body)?
+            }
+            IgmpReportVersion::V2 => IgmpProcessor::build_report(self.group_addr, body)?,
+            IgmpReportVersion::V3 => {
+                let record = match self.kind {
+                    PendingIgmpReportKind::QueryResponseCurrentState => {
+                        IgmpV3GroupRecordType::ModeIsExclude
+                    }
+                    PendingIgmpReportKind::UnsolicitedJoinStateChange => {
+                        IgmpV3GroupRecordType::ChangeToExcludeMode
+                    }
+                    PendingIgmpReportKind::LeaveStateChange => {
+                        IgmpV3GroupRecordType::ChangeToIncludeMode
+                    }
+                };
+                IgmpProcessor::build_v3_single_record_report(record, self.group_addr, &[], body)?
+            }
+        };
+        let total = HEADER_LEN + len;
+        packet
+            .set_total_length(u16::try_from(total).ok()?)
+            .update_checksum();
+        Some(total)
+    }
+}
+
 impl IgmpProcessor {
     /// Create a new IGMP processor
     pub fn new(local_ip: Ipv4Address) -> Self {
         Self {
             local_ip,
-            groups: Vec::with_capacity(16),
+            groups: Vec::new(),
             current_time: 0,
             pending_reports: Vec::new(),
             report_version: IgmpReportVersion::V3,
@@ -36,11 +110,17 @@ impl IgmpProcessor {
                 group.timer = group.timer.saturating_sub(elapsed);
                 if group.timer == 0 && group.state == GroupState::DelayingMember {
                     // Timer expired - need to send report
-                    self.pending_reports.push(PendingIgmpReportEntry::new(
-                        group.address,
-                        PendingIgmpReportKind::QueryResponseCurrentState,
-                    ));
-                    group.state = GroupState::IdleMember;
+                    if queue_report(
+                        &mut self.pending_reports,
+                        PendingIgmpReportEntry::new(
+                            group.address,
+                            PendingIgmpReportKind::QueryResponseCurrentState,
+                        ),
+                    ) {
+                        group.state = GroupState::IdleMember;
+                    } else {
+                        group.timer = 1; // Retry after the next drain.
+                    }
                 }
             }
 
@@ -51,10 +131,15 @@ impl IgmpProcessor {
                 && self.current_time.saturating_sub(group.last_report_time)
                     >= UNSOLICITED_REPORT_INTERVAL
             {
-                self.pending_reports.push(PendingIgmpReportEntry::new(
-                    group.address,
-                    PendingIgmpReportKind::UnsolicitedJoinStateChange,
-                ));
+                if !queue_report(
+                    &mut self.pending_reports,
+                    PendingIgmpReportEntry::new(
+                        group.address,
+                        PendingIgmpReportKind::UnsolicitedJoinStateChange,
+                    ),
+                ) {
+                    continue;
+                }
                 group.unsolicited_reports_remaining =
                     group.unsolicited_reports_remaining.saturating_sub(1);
                 group.last_report_time = self.current_time;
@@ -79,19 +164,29 @@ impl IgmpProcessor {
             return Err(IgmpError::TooManyGroups);
         }
 
+        self.groups
+            .try_reserve(1)
+            .map_err(|_| IgmpError::ResourceExhausted)?;
+        // Reuse the slot of an unsent leave when rejoining. Removing that
+        // entry guarantees spare capacity, so a failed admission is atomic.
+        self.pending_reports
+            .retain(|entry| entry.group_addr != group_addr);
+        if !queue_report(
+            &mut self.pending_reports,
+            PendingIgmpReportEntry::new(
+                group_addr,
+                PendingIgmpReportKind::UnsolicitedJoinStateChange,
+            ),
+        ) {
+            return Err(IgmpError::ResourceExhausted);
+        }
         // Add new group
         let mut group = MulticastGroup::new(group_addr);
-        // First unsolicited report is queued immediately below.
+        // First unsolicited report is already queued.
         // Remaining reports are driven by update_time() interval handling.
         group.unsolicited_reports_remaining = UNSOLICITED_REPORT_COUNT.saturating_sub(1);
         group.last_report_time = self.current_time;
         self.groups.push(group);
-
-        // Schedule unsolicited report
-        self.pending_reports.push(PendingIgmpReportEntry::new(
-            group_addr,
-            PendingIgmpReportKind::UnsolicitedJoinStateChange,
-        ));
 
         Ok(())
     }
@@ -103,12 +198,20 @@ impl IgmpProcessor {
         match pos {
             Some(idx) => {
                 self.groups.remove(idx);
+                // Neither a pending join nor a query reply describes this group now.
+                self.pending_reports
+                    .retain(|entry| entry.group_addr != group_addr);
                 // Send leave message (only if not all-hosts group)
                 if group_addr != ALL_HOSTS_GROUP {
-                    self.pending_reports.push(PendingIgmpReportEntry::new(
-                        group_addr,
-                        PendingIgmpReportKind::LeaveStateChange,
-                    ));
+                    // Wire notification is best effort; local release must
+                    // not depend on allocating another report slot.
+                    let _ = queue_report(
+                        &mut self.pending_reports,
+                        PendingIgmpReportEntry::new(
+                            group_addr,
+                            PendingIgmpReportKind::LeaveStateChange,
+                        ),
+                    );
                 }
                 Ok(())
             }
@@ -123,6 +226,10 @@ impl IgmpProcessor {
 
     pub fn report_version(&self) -> IgmpReportVersion {
         self.report_version
+    }
+
+    pub(crate) fn has_pending_reports(&self) -> bool {
+        !self.pending_reports.is_empty()
     }
 
     pub fn take_pending_report_entries(&mut self) -> Vec<PendingIgmpReportEntry> {

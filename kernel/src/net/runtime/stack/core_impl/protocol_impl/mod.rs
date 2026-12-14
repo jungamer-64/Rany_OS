@@ -7,7 +7,7 @@
 //!   - `arp.rs`      — ARP packet processing, request/reply/probe sending, ARP cache
 //!   - `icmp.rs`     — ICMP processing, error messages, PMTUD, echo request/reply
 //!   - `udp_tx.rs`   — UDP raw send, packet-native TX, MAC resolution
-//!   - (this file)   — IGMP leave, DHCP lease, TCP/UDP data processing,
+//!   - (this file)   — DHCP lease, TCP/UDP data processing,
 //!                      transmit wrapper, configuration, periodic maintenance
 
 use super::*;
@@ -17,81 +17,6 @@ mod icmp;
 mod udp_tx;
 
 impl NetworkStack {
-    pub(super) fn send_igmp_leave_on(
-        &mut self,
-        if_id: NetIfId,
-        group_addr: Ipv4Address,
-        _current_time: u64,
-    ) {
-        let Some(config) = self.interface_config(if_id) else {
-            return;
-        };
-        // ── ファイアウォール Egress チェック ──
-        if !crate::net::security::firewall::check_egress_in(
-            self.runtime,
-            config.ipv4.address.octets(),
-            Ipv4Address::new([224, 0, 0, 2]).octets(), // all-routers
-            2,                                         // IGMP
-            0,
-            0,
-            0,
-        ) {
-            if let Some(stats) = self.interface_stats(if_id) {
-                stats.record_dropped();
-            }
-            return;
-        }
-
-        let mut packet = match self.alloc_ethernet_frame_packet(60) {
-            Some(packet) => packet,
-            None => return,
-        };
-
-        // Build Ethernet frame
-        if let Some(mut frame) = EthernetFrameMut::new(packet.data_mut()) {
-            // Leave messages are sent to all-routers group (224.0.0.2)
-            let all_routers = Ipv4Address::new([224, 0, 0, 2]);
-            let dst_mac = multicast_ip_to_mac(all_routers);
-            frame
-                .set_destination(dst_mac)
-                .set_source(config.mac)
-                .set_ether_type(EtherType::Ipv4);
-
-            let payload = frame.payload_mut();
-
-            // Build IPv4 header
-            if let Some(mut ip_pkt) = Ipv4PacketMut::new(payload) {
-                ip_pkt
-                    .set_version(4)
-                    .set_ihl(5)
-                    .set_dscp(0xc0)
-                    .set_ttl(1)
-                    .set_protocol(IpProtocol::Igmp)
-                    .set_source(config.ipv4.address)
-                    .set_destination(all_routers);
-
-                // Build IGMP leave into IPv4 payload.
-                let ip_payload = ip_pkt.payload_mut();
-                if ip_payload.len() >= 8
-                    && let Some(len) =
-                        crate::net::l3::igmp::IgmpProcessor::build_leave(group_addr, ip_payload)
-                {
-                    let total_len = (20 + len) as u16;
-                    ip_pkt.set_total_length(total_len).update_checksum();
-                    frame.set_payload_len(total_len as usize);
-                    let frame_len = frame.as_bytes().len();
-                    drop(frame);
-                    if set_packet_visible_len(&mut packet, frame_len).is_ok()
-                        && let Ok(payload) =
-                            kernel_api::resource::net::PacketPayload::try_single(packet)
-                    {
-                        let _ = self.transmit_frame_on(if_id, TxFrame::whole(payload));
-                    }
-                }
-            }
-        }
-    }
-
     pub fn process_udp_payload(
         &mut self,
         if_id: crate::net::runtime::manager::NetIfId,

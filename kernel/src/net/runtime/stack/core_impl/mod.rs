@@ -173,6 +173,7 @@ impl Ipv4FrameHeader {
 mod global_instance;
 pub(crate) use global_instance::*;
 /// Protocol-specific NetworkStack impl methods (IGMP, ARP, ICMP, TCP bind, UDP raw).
+mod multicast;
 mod protocol_impl;
 /// Receive path — IPv4/IPv6 incoming packet processing.
 mod receive;
@@ -605,6 +606,7 @@ impl NetworkStack {
         NetworkStack {
             runtime,
             interfaces: BTreeMap::new(),
+            multicast: Vec::new(),
             applied_topology_revision:
                 crate::net::runtime::manager::InterfaceTopologyRevision::INITIAL,
             transmit_fn: crate::net::runtime::bridge::transmit_from_stack_in,
@@ -671,6 +673,13 @@ impl NetworkStack {
 
         for entry in topology.into_entries() {
             self.register_interface_state(entry.if_id, entry.config);
+            if let Some(state) = self.interfaces.get_mut(&entry.if_id)
+                && state.igmp_link_epoch != entry.link_epoch
+            {
+                // Discard queued reports from a previous physical link.
+                state.igmp = IgmpProcessor::new(entry.config.ipv4.address);
+                state.igmp_link_epoch = entry.link_epoch;
+            }
         }
         self.applied_topology_revision = revision;
     }
@@ -949,28 +958,6 @@ impl NetworkStack {
         .map(|()| IpSendOutcome::PortAccepted)
     }
 
-    pub fn join_multicast_group_on(
-        &mut self,
-        if_id: NetIfId,
-        group: Ipv4Address,
-    ) -> Result<(), crate::net::l3::igmp::IgmpError> {
-        let Some(state) = self.interfaces.get_mut(&if_id) else {
-            return Err(crate::net::l3::igmp::IgmpError::InvalidGroupAddress);
-        };
-        state.igmp.join_group(group)
-    }
-
-    pub fn leave_multicast_group_on(
-        &mut self,
-        if_id: NetIfId,
-        group: Ipv4Address,
-    ) -> Result<(), crate::net::l3::igmp::IgmpError> {
-        let Some(state) = self.interfaces.get_mut(&if_id) else {
-            return Err(crate::net::l3::igmp::IgmpError::InvalidGroupAddress);
-        };
-        state.igmp.leave_group(group)
-    }
-
     /// Update current time (call periodically)
     pub fn update_time(&self, ticks: u64) {
         self.current_time.store(ticks, Ordering::Release);
@@ -985,12 +972,6 @@ impl NetworkStack {
     pub fn process_timeouts(&mut self) {
         let now = self.current_time();
 
-        // IGMPタイマー進行とpending送信を周期処理に接続する。
-        // これにより受信イベントが無い期間でもMembership Report/Leaveを排出できる。
-        for state in self.interfaces.values_mut() {
-            state.igmp.update_time(now);
-        }
-
         let revision =
             crate::net::runtime::manager::current_interface_topology_revision_in(self.runtime);
         if self.needs_interface_topology_revision(revision) {
@@ -1003,7 +984,6 @@ impl NetworkStack {
                 ),
             );
         }
-        self.send_pending_igmp_reports();
 
         // Expire timed-out pending packets
         self.expire_arp_pending();

@@ -749,44 +749,39 @@ impl NetworkStack {
     pub(crate) fn send_pending_igmp_reports(&mut self) {
         let mut pending_by_interface = Vec::new();
         for (if_id, state) in self.interfaces.iter_mut() {
+            if !state.igmp.has_pending_reports() {
+                continue;
+            }
+            // Leave this interface's reports queued if staging fails.
+            if pending_by_interface.try_reserve(1).is_err() {
+                break;
+            }
             let pending = state.igmp.take_pending_report_entries();
             let report_version = state.igmp.report_version();
-            if !pending.is_empty() {
-                pending_by_interface.push((*if_id, pending, report_version));
-            }
+            pending_by_interface.push((*if_id, pending, report_version));
         }
-        let current_time = self.current_time();
-
         for (if_id, pending, report_version) in pending_by_interface {
             for entry in pending {
-                if report_version == crate::net::l3::igmp::IgmpReportVersion::V3 {
-                    self.send_igmp_v3_report_on(if_id, entry.group_addr, entry.kind, current_time);
-                } else if entry.kind
-                    == crate::net::l3::igmp::PendingIgmpReportKind::LeaveStateChange
-                {
-                    self.send_igmp_leave_on(if_id, entry.group_addr, current_time);
-                } else {
-                    self.send_igmp_report_on(if_id, entry.group_addr, current_time);
-                }
+                self.send_igmp_on(if_id, entry, report_version);
             }
         }
     }
 
-    pub(crate) fn send_igmp_report_on(
+    fn send_igmp_on(
         &mut self,
         if_id: super::NetIfId,
-        group_addr: Ipv4Address,
-        _current_time: u64,
+        entry: crate::net::l3::igmp::PendingIgmpReportEntry,
+        version: crate::net::l3::igmp::IgmpReportVersion,
     ) {
-        let Some(config) = self.interface_config_or_runtime(if_id) else {
+        let Some(config) = self.interface_config(if_id) else {
             return;
         };
-        // ── ファイアウォール Egress チェック ──
+        let destination = entry.destination(version);
         if !crate::net::security::firewall::check_egress_in(
             self.runtime,
             config.ipv4.address.octets(),
-            group_addr.octets(),
-            2, // IGMP
+            destination.octets(),
+            IpProtocol::Igmp.into(),
             0,
             0,
             0,
@@ -796,141 +791,27 @@ impl NetworkStack {
             }
             return;
         }
-
-        let mut packet = match self.alloc_ethernet_frame_packet(60) {
-            Some(packet) => packet,
-            None => return,
-        };
-
-        // Build Ethernet frame
-        if let Some(mut frame) = EthernetFrameMut::new(packet.data_mut()) {
-            // Destination is the multicast MAC address for the group
-            let dst_mac = multicast_ip_to_mac(group_addr);
-            frame
-                .set_destination(dst_mac)
-                .set_source(config.mac)
-                .set_ether_type(EtherType::Ipv4);
-
-            let payload = frame.payload_mut();
-
-            // Build IPv4 header
-            // IGMPv2 reports are sent to the group address
-            if let Some(mut ip_pkt) = Ipv4PacketMut::new(payload) {
-                ip_pkt
-                    .set_version(4)
-                    .set_ihl(5)
-                    .set_dscp(0xc0) // Internetwork Control
-                    .set_ttl(1) // IGMP messages use TTL=1
-                    .set_protocol(IpProtocol::Igmp)
-                    .set_source(config.ipv4.address)
-                    .set_destination(group_addr);
-
-                // Build IGMP message into IPv4 payload.
-                let ip_payload = ip_pkt.payload_mut();
-                if ip_payload.len() >= 8
-                    && let Some(len) =
-                        crate::net::l3::igmp::IgmpProcessor::build_report(group_addr, ip_payload)
-                {
-                    let total_len = (20 + len) as u16;
-                    ip_pkt.set_total_length(total_len).update_checksum();
-                    frame.set_payload_len(total_len as usize);
-                    let frame_len = frame.as_bytes().len();
-                    drop(frame);
-                    if set_packet_visible_len(&mut packet, frame_len).is_ok()
-                        && let Ok(payload) =
-                            kernel_api::resource::net::PacketPayload::try_single(packet)
-                    {
-                        let _ = self.transmit_frame_on(if_id, TxFrame::whole(payload));
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn send_igmp_v3_report_on(
-        &mut self,
-        if_id: super::NetIfId,
-        group_addr: Ipv4Address,
-        kind: crate::net::l3::igmp::PendingIgmpReportKind,
-        _current_time: u64,
-    ) {
-        let dst_group = crate::net::l3::igmp::ALL_ROUTERS_V3_GROUP;
-        let Some(config) = self.interface_config_or_runtime(if_id) else {
+        let Some(mut packet) = self.alloc_ethernet_frame_packet(60) else {
             return;
         };
-
-        if !crate::net::security::firewall::check_egress_in(
-            self.runtime,
-            config.ipv4.address.octets(),
-            dst_group.octets(),
-            2,
-            0,
-            0,
-            0,
-        ) {
-            if let Some(stats) = self.interface_stats(if_id) {
-                stats.record_dropped();
-            }
-            return;
-        }
-
-        let record_type = match kind {
-            crate::net::l3::igmp::PendingIgmpReportKind::QueryResponseCurrentState => {
-                crate::net::l3::igmp::IgmpV3GroupRecordType::ModeIsExclude
-            }
-            crate::net::l3::igmp::PendingIgmpReportKind::UnsolicitedJoinStateChange => {
-                crate::net::l3::igmp::IgmpV3GroupRecordType::ChangeToExcludeMode
-            }
-            crate::net::l3::igmp::PendingIgmpReportKind::LeaveStateChange => {
-                crate::net::l3::igmp::IgmpV3GroupRecordType::ChangeToIncludeMode
-            }
-        };
-
-        let mut packet = match self.alloc_ethernet_frame_packet(60) {
-            Some(packet) => packet,
-            None => return,
-        };
-
-        if let Some(mut frame) = EthernetFrameMut::new(packet.data_mut()) {
-            let dst_mac = multicast_ip_to_mac(dst_group);
+        let frame_len = {
+            let Some(mut frame) = EthernetFrameMut::new(packet.data_mut()) else {
+                return;
+            };
             frame
-                .set_destination(dst_mac)
+                .set_destination(multicast_ip_to_mac(destination))
                 .set_source(config.mac)
                 .set_ether_type(EtherType::Ipv4);
-
-            let payload = frame.payload_mut();
-            if let Some(mut ip_pkt) = Ipv4PacketMut::new(payload) {
-                ip_pkt
-                    .set_version(4)
-                    .set_ihl(5)
-                    .set_dscp(0xc0)
-                    .set_ttl(1)
-                    .set_protocol(IpProtocol::Igmp)
-                    .set_source(config.ipv4.address)
-                    .set_destination(dst_group);
-
-                let ip_payload = ip_pkt.payload_mut();
-                if let Some(len) =
-                    crate::net::l3::igmp::IgmpProcessor::build_v3_single_record_report(
-                        record_type,
-                        group_addr,
-                        &[],
-                        ip_payload,
-                    )
-                {
-                    let total_len = (20 + len) as u16;
-                    ip_pkt.set_total_length(total_len).update_checksum();
-                    frame.set_payload_len(total_len as usize);
-                    let frame_len = frame.as_bytes().len();
-                    drop(frame);
-                    if set_packet_visible_len(&mut packet, frame_len).is_ok()
-                        && let Ok(payload) =
-                            kernel_api::resource::net::PacketPayload::try_single(packet)
-                    {
-                        let _ = self.transmit_frame_on(if_id, TxFrame::whole(payload));
-                    }
-                }
-            }
+            let Some(len) = entry.write_ipv4(version, config.ipv4.address, frame.payload_mut())
+            else {
+                return;
+            };
+            frame.set_payload_len(len).total_len()
+        };
+        if set_packet_visible_len(&mut packet, frame_len).is_ok()
+            && let Ok(payload) = kernel_api::resource::net::PacketPayload::try_single(packet)
+        {
+            let _ = self.transmit_frame_on(if_id, TxFrame::whole(payload));
         }
     }
 }

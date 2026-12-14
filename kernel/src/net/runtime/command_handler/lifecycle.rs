@@ -89,27 +89,28 @@ impl RuntimeCommandHandler {
             }
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::MulticastJoin {
+                    owner,
                     if_id,
                     group,
                     reply,
                 },
             ) => {
                 let ip = crate::net::l3::ipv4::Ipv4Address::new(group);
-                let success =
-                    stack.is_some_and(|stack| stack.join_multicast_group_on(if_id, ip).is_ok());
+                let success = stack.is_some_and(|stack| {
+                    stack.join_multicast_group_on(owner, if_id, ip, crate::task::current_tick())
+                });
                 complete_command(reply, success);
                 EventHandleResult::Success
             }
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::MulticastLeave {
-                    if_id,
+                    owner,
                     group,
                     reply,
                 },
             ) => {
                 let ip = crate::net::l3::ipv4::Ipv4Address::new(group);
-                let success =
-                    stack.is_some_and(|stack| stack.leave_multicast_group_on(if_id, ip).is_ok());
+                let success = stack.is_some_and(|stack| stack.leave_multicast_group(owner, ip));
                 complete_command(reply, success);
                 EventHandleResult::Success
             }
@@ -150,10 +151,12 @@ impl RuntimeCommandHandler {
                 crate::net::runtime::command::ControlCommand::ProcessGlobalTimeouts,
             ) => {
                 let has_stack = stack.is_some();
-                if let Some(stack) = stack
-                    && let Err(error) = stack.maintain_ipv6_addresses(crate::task::current_tick())
-                {
-                    log::warn!("[NET] IPv6 topology maintenance failed: {:?}", error);
+                if let Some(stack) = stack {
+                    let now = crate::task::current_tick();
+                    if let Err(error) = stack.maintain_ipv6_addresses(now) {
+                        log::warn!("[NET] IPv6 topology maintenance failed: {:?}", error);
+                    }
+                    stack.maintain_multicast(now);
                 }
                 // --- RFC Compliance: Process TCP periodic tasks ---
                 // 1. TCB table maintenance (RTO, TimeWait, FinWait2, etc.)

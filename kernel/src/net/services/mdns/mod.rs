@@ -218,23 +218,12 @@ impl MdnsService {
                 return Err("Failed to join mDNS multicast group");
             }
             let result = self.serve(&socket, binding).await;
-            // Cleanup belongs to the original link, even if it is now down.
-            let left = match binding.0 {
-                InterfaceScope::Pinned(id) => {
-                    crate::net::runtime::stack::leave_multicast_in(
-                        self.runtime,
-                        id,
-                        MDNS_MULTICAST_GROUP,
-                    )
-                    .await
-                        || matches!(
-                            crate::net::runtime::manager::get_interface_in(self.runtime, id),
-                            Ok(None)
-                        )
-                }
-                InterfaceScope::Any => socket.leave_multicast_group(MDNS_MULTICAST_GROUP).await,
-            };
-            if !left {
+            // The socket owns the original join even when the route changed.
+            if !socket.leave_multicast_group(MDNS_MULTICAST_GROUP).await
+                && !matches!(binding.0, InterfaceScope::Pinned(id) if matches!(
+                    crate::net::runtime::manager::get_interface_in(self.runtime, id), Ok(None)
+                ))
+            {
                 log::warn!("[NET] mDNS: multicast leave was not delivered");
             }
             result?;

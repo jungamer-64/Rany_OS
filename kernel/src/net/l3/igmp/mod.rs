@@ -213,7 +213,10 @@ struct IgmpV3GroupRecord {
 // ============================================================================
 
 /// Maximum number of multicast groups a host can join
-const MAX_MULTICAST_GROUPS: usize = 64;
+pub(crate) const MAX_MULTICAST_GROUPS: usize = 64;
+// One join and one query reply per active group, plus bounded departures
+// accumulated between drains even under rapid membership changes.
+const MAX_PENDING_REPORTS: usize = 3 * MAX_MULTICAST_GROUPS;
 
 /// IGMP message processor
 #[derive(Debug)]
@@ -271,6 +274,8 @@ pub enum IgmpError {
     NotMember,
     /// Maximum number of groups reached
     TooManyGroups,
+    /// Local membership or report storage is unavailable.
+    ResourceExhausted,
 }
 
 // ============================================================================
@@ -422,6 +427,49 @@ pub(crate) mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].group_addr, group);
         assert_eq!(reports[0].kind, PendingIgmpReportKind::LeaveStateChange);
+
+        // Membership can change more than once between two report drains.
+        let other = Ipv4Address::new([224, 1, 2, 4]);
+        processor.join_group(other).unwrap();
+        processor.join_group(group).unwrap();
+        processor.groups[1].state = GroupState::DelayingMember;
+        processor.groups[1].timer = 1;
+        processor.update_time(1);
+        processor.leave_group(group).unwrap();
+        let reports = processor.take_pending_report_entries();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].group_addr, other);
+        assert_eq!(reports[1].group_addr, group);
+        assert_eq!(reports[1].kind, PendingIgmpReportKind::LeaveStateChange);
+
+        processor.leave_group(other).unwrap();
+        processor.join_group(other).unwrap();
+        let reports = processor.take_pending_report_entries();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].group_addr, other);
+        assert_eq!(
+            reports[0].kind,
+            PendingIgmpReportKind::UnsolicitedJoinStateChange
+        );
+
+        // Saturated departure backlog cannot publish a join without a report.
+        for index in 0..MAX_PENDING_REPORTS {
+            let retiring = Ipv4Address::new([239, 1, 0, index as u8]);
+            processor.join_group(retiring).unwrap();
+            processor.leave_group(retiring).unwrap();
+        }
+        assert_eq!(
+            processor.join_group(group),
+            Err(IgmpError::ResourceExhausted)
+        );
+        assert!(!processor.is_member(group));
+        processor.leave_group(other).unwrap();
+        assert!(!processor.is_member(other));
+        assert_eq!(
+            processor.take_pending_report_entries().len(),
+            MAX_PENDING_REPORTS
+        );
+        processor.join_group(group).unwrap();
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -451,6 +499,7 @@ pub(crate) mod tests {
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     pub fn test_build_report() {
+        reports_carry_router_alert();
         let group = Ipv4Address::new([224, 1, 2, 3]);
         let mut buffer = [0u8; 8];
 
@@ -461,6 +510,40 @@ pub(crate) mod tests {
 
         // Verify checksum
         assert_eq!(compute_igmp_checksum(&buffer), 0);
+    }
+
+    fn reports_carry_router_alert() {
+        use IgmpReportVersion::{V2, V3};
+        use PendingIgmpReportKind::{
+            LeaveStateChange as Leave, QueryResponseCurrentState as Query,
+            UnsolicitedJoinStateChange as Join,
+        };
+        let source = Ipv4Address::new([192, 0, 2, 1]);
+        let group = Ipv4Address::new([239, 1, 2, 3]);
+        // Fixed wire checksums, independent of the production checksum functions.
+        for (version, kind, dst, ip_sum, msg_type, msg_sum, record) in [
+            (V2, Join, [239, 1, 2, 3], 0x7112u16, 0x16, 0xf8fau16, 0),
+            (V2, Leave, [224, 0, 0, 2], 0x8214, 0x17, 0xf7fa, 0),
+            (V3, Query, [224, 0, 0, 22], 0x81f8, 0x22, 0xeaf9, 2),
+            (V3, Join, [224, 0, 0, 22], 0x81f8, 0x22, 0xe8f9, 4),
+            (V3, Leave, [224, 0, 0, 22], 0x81f8, 0x22, 0xe9f9, 3),
+        ] {
+            let entry = PendingIgmpReportEntry::new(group, kind);
+            let mut bytes = [0xa5; 46];
+            let len = entry.write_ipv4(version, source, &mut bytes).unwrap();
+            assert_eq!(len, if version == V2 { 32 } else { 40 });
+            assert_eq!(&bytes[..10], &[0x46, 0xc0, 0, len as u8, 0, 0, 0, 0, 1, 2]);
+            assert_eq!(bytes[10..12], ip_sum.to_be_bytes());
+            assert_eq!(bytes[12..16], source.octets());
+            assert_eq!(bytes[16..20], dst);
+            assert_eq!(&bytes[20..26], &[0x94, 4, 0, 0, msg_type, 0]);
+            assert_eq!(bytes[26..28], msg_sum.to_be_bytes());
+            if version == V3 {
+                assert_eq!(&bytes[28..36], &[0, 0, 0, 1, record, 0, 0, 0]);
+            }
+            assert_eq!(bytes[len - 4..len], group.octets());
+            assert!(bytes[len..].iter().all(|&byte| byte == 0xa5));
+        }
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]

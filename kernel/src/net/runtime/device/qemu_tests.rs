@@ -712,6 +712,46 @@ fn stopped_interface_rejects_rx_at_the_device_boundary(runtime: NetRuntimeHandle
     assert!(unregister_test_port(runtime, if_id));
 }
 
+fn igmp_ingress_and_membership_share_bootstrap(runtime: NetRuntimeHandle) {
+    use crate::net::runtime::command::{
+        ControlCommand, IngressCommand, RuntimeCommand, command_target, new_command_channel_in,
+    };
+    let owner = crate::net::l4::types::SocketId::from_raw(42);
+    let if_id = NetIfId(1);
+    let group = [224, 1, 2, 3];
+    let (join, _joined) = new_command_channel_in(runtime);
+    let (leave, _left) = new_command_channel_in(runtime);
+    let bootstrap = Some(crate::cpu::CpuId::BOOTSTRAP);
+    for control in [
+        ControlCommand::MulticastJoin {
+            owner,
+            if_id,
+            group,
+            reply: join,
+        },
+        ControlCommand::MulticastLeave {
+            owner,
+            group,
+            reply: leave,
+        },
+        ControlCommand::ProcessGlobalTimeouts,
+    ] {
+        assert_eq!(command_target(&RuntimeCommand::Control(control)), bootstrap);
+    }
+    // Hash 1 selects a different worker on SMP. Only IGMP overrides it.
+    let ordinary = crate::cpu::snapshot().online().select(1);
+    for (protocol, expected) in [(2, bootstrap), (17, ordinary)] {
+        let mut packet = packet_fixture(60, 0x7400);
+        packet.meta_mut().flow_hash = 1;
+        let bytes = packet.data_mut();
+        bytes[12..14].copy_from_slice(&[8, 0]);
+        bytes[14] = 0x45;
+        bytes[23] = protocol;
+        let command = RuntimeCommand::Ingress(IngressCommand::Packet { if_id, packet });
+        assert_eq!(command_target(&command), expected);
+    }
+}
+
 fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntimeHandle) {
     use crate::net::runtime::command::{
         ControlCommand, IngressCommand, NETWORK_EVENT_QUEUE_CAPACITY, RuntimeCommand,
@@ -1461,6 +1501,10 @@ pub(crate) async fn device_ownership() -> bool {
         (
             "stopped_interface_rejects_rx_at_the_device_boundary",
             stopped_interface_rejects_rx_at_the_device_boundary,
+        ),
+        (
+            "igmp_ingress_and_membership_share_bootstrap",
+            igmp_ingress_and_membership_share_bootstrap,
         ),
         (
             "rx_completion_preserves_backing_and_rechecks_queued_frames",

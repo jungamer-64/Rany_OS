@@ -114,11 +114,13 @@ pub(crate) async fn timeout_task_in(runtime: NetRuntimeHandle) {
 
 pub(crate) async fn join_multicast_in(
     runtime: NetRuntimeHandle,
+    owner: crate::net::l4::types::SocketId,
     if_id: super::NetIfId,
     group: Ipv4Address,
 ) -> bool {
     let (reply, response) = new_command_channel_in(runtime);
     let command = RuntimeCommand::Control(ControlCommand::MulticastJoin {
+        owner,
         if_id,
         group: *group.as_bytes(),
         reply,
@@ -131,12 +133,12 @@ pub(crate) async fn join_multicast_in(
 
 pub(crate) async fn leave_multicast_in(
     runtime: NetRuntimeHandle,
-    if_id: super::NetIfId,
+    owner: crate::net::l4::types::SocketId,
     group: Ipv4Address,
 ) -> bool {
     let (reply, response) = new_command_channel_in(runtime);
     let command = RuntimeCommand::Control(ControlCommand::MulticastLeave {
-        if_id,
+        owner,
         group: *group.as_bytes(),
         reply,
     });

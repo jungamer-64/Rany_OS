@@ -334,8 +334,11 @@ impl UdpEndpoint {
             .map(|(if_id, addr, ttl, payload)| (if_id, udp_addr_from_socket(addr), ttl, payload))
     }
 
+    /// The stack associates each joined group with this endpoint until
+    /// leave or close. Cancellation after enqueue does not undo a join.
     pub fn join_multicast_group(&self, group: Ipv4Address) -> impl Future<Output = bool> {
         let runtime = self.runtime;
+        let owner = self.socket.socket_id();
         let scope = self.socket.with_inner(|inner| inner.scope);
         async move {
             let Some(if_id) = scope.and_then(|scope| match scope {
@@ -352,30 +355,14 @@ impl UdpEndpoint {
             }) else {
                 return false;
             };
-            crate::net::runtime::stack::join_multicast_in(runtime, if_id, group).await
+            crate::net::runtime::stack::join_multicast_in(runtime, owner, if_id, group).await
         }
     }
 
+    /// Release the original membership, not a newly selected route. Leave
+    /// remains valid after the joined interface goes down.
     pub fn leave_multicast_group(&self, group: Ipv4Address) -> impl Future<Output = bool> {
-        let runtime = self.runtime;
-        let scope = self.socket.with_inner(|inner| inner.scope);
-        async move {
-            let Some(if_id) = scope.and_then(|scope| match scope {
-                InterfaceScope::Pinned(if_id) => {
-                    crate::net::runtime::manager::is_interface_operational_in(runtime, if_id)
-                        .then_some(if_id)
-                }
-                InterfaceScope::Any => {
-                    crate::net::runtime::manager::lookup_ipv4_route_in(runtime, group)
-                        .ok()
-                        .flatten()
-                        .map(|route| route.if_id)
-                }
-            }) else {
-                return false;
-            };
-            crate::net::runtime::stack::leave_multicast_in(runtime, if_id, group).await
-        }
+        crate::net::runtime::stack::leave_multicast_in(self.runtime, self.socket.socket_id(), group)
     }
 
     /// Success means IP accepted the datagram, possibly for deferred neighbor

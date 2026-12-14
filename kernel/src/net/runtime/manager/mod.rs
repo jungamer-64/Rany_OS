@@ -63,6 +63,7 @@ impl InterfaceTopologyRevision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ActiveInterfaceConfig {
     pub(crate) if_id: NetIfId,
+    pub(crate) link_epoch: u64,
     pub(crate) config: NetworkConfig,
 }
 
@@ -177,6 +178,8 @@ pub struct NetworkInterfaceInfo {
     pub config: Option<NetworkConfig>,
     primary_preference: PrimaryPreference,
     was_operational: bool,
+    // A down/up cycle can be coalesced into one observed topology change.
+    link_epoch: u64,
     dhcp_v4: Option<DhcpV4Settings>,
     ipv6_discovery: Ipv6Discovery,
 }
@@ -268,6 +271,7 @@ impl NetworkManager {
                 config: None,
                 primary_preference,
                 was_operational: false,
+                link_epoch: 0,
                 dhcp_v4: None,
                 ipv6_discovery: Ipv6Discovery::default(),
             },
@@ -295,7 +299,11 @@ impl NetworkManager {
                         if let Some(ipv6) = &mut config.ipv6 {
                             ipv6.addresses = interface.ipv6_discovery.snapshot();
                         }
-                        ActiveInterfaceConfig { if_id, config }
+                        ActiveInterfaceConfig {
+                            if_id,
+                            config,
+                            link_epoch: interface.link_epoch,
+                        }
                     })
                 }),
         );
@@ -369,6 +377,9 @@ impl NetworkManager {
         if iface.config == Some(config) {
             return Ok(TopologyChange::Unchanged);
         }
+        if iface.config.is_some_and(|old| old.mac != config.mac) {
+            iface.link_epoch = iface.link_epoch.wrapping_add(1);
+        }
         if iface
             .config
             .map(|previous| (previous.mac, previous.ipv6.is_some()))
@@ -436,7 +447,11 @@ impl NetworkManager {
         if iface.administrative_state == state {
             return Ok(TopologyChange::Unchanged);
         }
+        let was_up = iface.is_operational();
         iface.administrative_state = state;
+        if was_up && !iface.is_operational() {
+            iface.link_epoch = iface.link_epoch.wrapping_add(1);
+        }
         if !iface.is_operational() {
             iface.ipv6_discovery.link_unavailable();
         }
@@ -457,7 +472,11 @@ impl NetworkManager {
         if iface.link_state == state {
             return Ok(TopologyChange::Unchanged);
         }
+        let was_up = iface.is_operational();
         iface.link_state = state;
+        if was_up && !iface.is_operational() {
+            iface.link_epoch = iface.link_epoch.wrapping_add(1);
+        }
         if !iface.is_operational() {
             iface.ipv6_discovery.link_unavailable();
         }
