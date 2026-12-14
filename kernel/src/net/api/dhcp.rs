@@ -235,7 +235,7 @@ impl Future for DhcpRenewFuture {
     type Output = Result<(), String>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
 
         if !this.sent {
             let mut enqueue = crate::net::runtime::command::send_command_in(
@@ -285,7 +285,7 @@ impl Future for DhcpReleaseFuture {
     type Output = bool;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
 
         if !this.sent {
             let mut enqueue = crate::net::runtime::command::send_command_in(
@@ -333,7 +333,7 @@ impl Future for DhcpDiscoverFuture {
     type Output = Option<DhcpOfferInfo>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
 
         if !this.sent {
             let mut enqueue = crate::net::runtime::command::send_command_in(
@@ -389,7 +389,7 @@ impl Future for DhcpInformFuture {
     type Output = Result<(), String>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
 
         if !this.sent {
             let mut enqueue = crate::net::runtime::command::send_command_in(
@@ -439,7 +439,7 @@ impl Future for DhcpLastDeclinedFuture {
     type Output = Option<[u8; 4]>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
 
         if !this.sent {
             let mut enqueue = crate::net::runtime::command::send_command_in(
@@ -489,7 +489,7 @@ impl Future for DhcpLastReleasedFuture {
     type Output = Option<[u8; 4]>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
 
         if !this.sent {
             let mut enqueue = crate::net::runtime::command::send_command_in(
