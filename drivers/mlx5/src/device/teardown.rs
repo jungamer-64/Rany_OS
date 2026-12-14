@@ -243,9 +243,11 @@ impl Mlx5Device {
             self.pd_allocation = super::PdAllocation::Unassigned;
             self.pd = 0;
         }
-        if self.td != 0 {
+        if let Some(number) = self.td_allocation.owned_number() {
             // SAFETY: owned TD consumers were destroyed before this release.
-            unsafe { self.dealloc_td_hw(self.td) }?;
+            unsafe { self.dealloc_td_hw(number) }?;
+        } else {
+            self.td_allocation = super::TdAllocation::Unassigned;
             self.td = 0;
         }
         // LOOP_PROOF: mode=condition; reason=The checked release consumes one recorded UAR only after a known completion, failure keeps its UID and grant.;
@@ -488,18 +490,22 @@ impl Mlx5Device {
         Ok(())
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if the resource is invalid, still in use, or cannot be released.
-    pub unsafe fn dealloc_pd_hw(&mut self, pd: u32) -> Mlx5Result<()> {
-        let consumers_retired = self.sqs.is_empty()
+    fn domain_consumers_retired(&self) -> bool {
+        self.sqs.is_empty()
             && self.rqs.is_empty()
             && self.cqs.is_empty()
             && self.eqs.is_empty()
             && self.tis_list.is_empty()
             && self.tir_list.is_empty()
             && self.owned_mkey.index().is_none()
-            && self.underlay_qp.number().is_none();
+            && self.underlay_qp.number().is_none()
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if the resource is invalid, still in use, or cannot be released.
+    pub unsafe fn dealloc_pd_hw(&mut self, pd: u32) -> Mlx5Result<()> {
+        let consumers_retired = self.domain_consumers_retired();
         let command = self
             .cmd
             .as_mut()
@@ -514,18 +520,14 @@ impl Mlx5Device {
     ///
     /// Returns an error if the resource is invalid, still in use, or cannot be released.
     pub unsafe fn dealloc_td_hw(&mut self, td: u32) -> Mlx5Result<()> {
-        self.cmd
-            .as_ref()
+        let consumers_retired = self.domain_consumers_retired();
+        let command = self
+            .cmd
+            .as_mut()
             .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        build_dealloc_td_input(in_mbox, td);
-        self.execute_command(
-            CmdOpcode::DeallocTransportDomain,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
+        self.td_allocation
+            .release(td, consumers_retired, command, &mut self.cmd_output)?;
+        self.td = 0;
         Ok(())
     }
 

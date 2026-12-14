@@ -78,6 +78,7 @@ pub struct Mlx5Device {
     pub(crate) pd: u32,
     pd_allocation: PdAllocation,
     pub(crate) td: u32,
+    td_allocation: TdAllocation,
     pub(crate) mkey: u32,
     pub(crate) tx_mkey: u32,
     underlay_qp: UnderlayQp,
@@ -171,10 +172,15 @@ impl GrantCommand for CmdQueue {
     }
 }
 
-/// A compatibility selection of zero is not a grant. A successful ALLOC_PD
-/// can also return zero; only that case requires DEALLOC_PD.
+// Both domains use the same UID and status policy, but a grant must
+// remain tied to its own ALLOC/DEALLOC opcode pair.
+type PdAllocation = DomainAllocation<false>;
+type TdAllocation = DomainAllocation<true>;
+
+/// A compatibility selection of zero is not a grant. A successful ALLOC
+/// can also return zero; only that case requires DEALLOC.
 #[derive(Default)]
-enum PdAllocation {
+enum DomainAllocation<const TRANSPORT: bool> {
     #[default]
     Unassigned,
     Compatibility,
@@ -184,7 +190,7 @@ enum PdAllocation {
     },
 }
 
-impl PdAllocation {
+impl<const TRANSPORT: bool> DomainAllocation<TRANSPORT> {
     fn owned_number(&self) -> Option<u32> {
         match self {
             Self::Owned { number, .. } => Some(*number),
@@ -204,18 +210,28 @@ impl PdAllocation {
         let previous = command.uid();
         let (uids, count) = Mlx5Device::uid_candidates(previous, is_vf);
         let mut input = CmdMailbox::zeroed();
-        crate::cmd::res::build_alloc_pd_input(&mut input);
+        let opcode = if TRANSPORT {
+            crate::cmd::res::build_alloc_td_input(&mut input);
+            CmdOpcode::AllocTransportDomain
+        } else {
+            crate::cmd::res::build_alloc_pd_input(&mut input);
+            CmdOpcode::AllocPd
+        };
         let mut saw_bad_sys_state = false;
         let result = try_uid_candidates(&uids[..count], |uid| {
             command.select(uid);
-            let completion = command.submit(CmdOpcode::AllocPd, &input, 0x10, output, 0x10);
+            let completion = command.submit(opcode, &input, 0x10, output, 0x10);
             saw_bad_sys_state |= matches!(completion, Err(CommandFailure::Rejected(0x04)));
             completion.map(|()| uid)
         });
         command.select(previous);
         match result {
             Ok(uid) => {
-                let number = crate::cmd::res::parse_alloc_pd_output(output);
+                let number = if TRANSPORT {
+                    crate::cmd::res::parse_alloc_td_output(output)
+                } else {
+                    crate::cmd::res::parse_alloc_pd_output(output)
+                };
                 *self = Self::Owned { number, uid };
                 Ok(number)
             }
@@ -246,10 +262,16 @@ impl PdAllocation {
             return Err(Mlx5Error::DeviceNotReady);
         }
         let mut input = CmdMailbox::zeroed();
-        crate::cmd::res::build_dealloc_pd_input(&mut input, *number);
+        let opcode = if TRANSPORT {
+            crate::cmd::res::build_dealloc_td_input(&mut input, *number);
+            CmdOpcode::DeallocTransportDomain
+        } else {
+            crate::cmd::res::build_dealloc_pd_input(&mut input, *number);
+            CmdOpcode::DeallocPd
+        };
         let previous = command.uid();
         command.select(*uid);
-        let result = command.submit(CmdOpcode::DeallocPd, &input, 0x10, output, 0x10);
+        let result = command.submit(opcode, &input, 0x10, output, 0x10);
         command.select(previous);
         result?;
         *self = Self::Unassigned;
@@ -503,6 +525,7 @@ impl Mlx5Device {
             pd: 0,
             pd_allocation: PdAllocation::default(),
             td: 0,
+            td_allocation: TdAllocation::default(),
             mkey: 0,
             tx_mkey: 0,
             underlay_qp: UnderlayQp::default(),
@@ -972,8 +995,10 @@ mod underlay_tests {
             // mlx5_ifc_destroy_mkey_in_bits: raw number at bit 72, not op_mod.
             // The same field position holds for mlx5_ifc_alloc_pd_out_bits
             // and mlx5_ifc_dealloc_pd_in_bits, with a 16-byte ALLOC input.
-            if matches!(op, 0x500 | 0x200 | 0x800) {
-                if op == 0x800 {
+            // Likewise mlx5_ifc_alloc_transport_domain_out_bits and
+            // mlx5_ifc_dealloc_transport_domain_in_bits.
+            if matches!(op, 0x500 | 0x200 | 0x800 | 0x816) {
+                if matches!(op, 0x800 | 0x816) {
                     assert_eq!(in_len, 16);
                     assert_eq!(&input.data[..16], &[0; 16]);
                 } else {
@@ -983,7 +1008,7 @@ mod underlay_tests {
                 output.data[8..12].copy_from_slice(&number.to_be_bytes());
                 output.data[8] = 0xee;
             } else {
-                assert!(matches!(op, 0x501 | 0x202 | 0x801));
+                assert!(matches!(op, 0x501 | 0x202 | 0x801 | 0x817));
                 assert_eq!(in_len, 16);
                 let mut expected = [0u8; 16];
                 expected[9..12].copy_from_slice(&number.to_be_bytes()[1..]);
@@ -1085,6 +1110,101 @@ mod underlay_tests {
                 assert_eq!((cmd.uid(), pd.owned_number()), (9, None));
             } else {
                 assert!(pd.release(42, true, &mut cmd, &mut output).is_err());
+            }
+            assert!(cmd.steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn td_release_requires_the_granted_number_and_allocating_uid() {
+        for granted in [0, 0x123456, 0xffffff] {
+            let mut td = TdAllocation::default();
+            let mut cmd = Script::new(
+                7,
+                [
+                    (0x816, 7, 0xdead, Err(CommandFailure::Rejected(4))),
+                    (0x816, 0xffff, granted, Ok(())),
+                    (0x817, 0xffff, granted, Ok(())),
+                ],
+            );
+            let mut output = CmdMailbox::zeroed();
+            assert_eq!(td.acquire(&mut cmd, true, &mut output), Ok(granted));
+            output.data.fill(0);
+            assert_eq!((cmd.uid(), td.owned_number()), (7, Some(granted)));
+            assert!(td.acquire(&mut cmd, true, &mut output).is_err());
+            assert!(
+                td.release(granted ^ 1, true, &mut cmd, &mut output)
+                    .is_err()
+            );
+            assert!(td.release(granted, false, &mut cmd, &mut output).is_err());
+            cmd.select(9);
+            td.release(granted, true, &mut cmd, &mut output).unwrap();
+            assert_eq!((cmd.uid(), td.owned_number()), (9, None));
+            assert!(td.release(granted, true, &mut cmd, &mut output).is_err());
+            assert!(cmd.steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn td_compatibility_requires_only_definitive_rejections_and_grants_no_release() {
+        for (last, expected) in [
+            (CommandFailure::Rejected(3), Ok(0)),
+            (
+                CommandFailure::NotPublished(Mlx5Error::InvalidResponse),
+                Err(Mlx5Error::InvalidResponse),
+            ),
+            (
+                CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout),
+                Err(Mlx5Error::CommandTimeout),
+            ),
+        ] {
+            let mut td = TdAllocation::default();
+            let mut cmd = Script::new(
+                7,
+                [
+                    (0x816, 7, 0xdead, Err(CommandFailure::Rejected(4))),
+                    (0x816, 0, 0xbeef, Err(last)),
+                ],
+            );
+            let mut output = CmdMailbox::zeroed();
+            assert_eq!(td.acquire(&mut cmd, false, &mut output), expected);
+            assert_eq!(matches!(td, TdAllocation::Compatibility), expected.is_ok());
+            assert_eq!((cmd.uid(), td.owned_number()), (7, None));
+            assert!(td.release(0, true, &mut cmd, &mut output).is_err());
+            assert!(cmd.steps.is_empty());
+        }
+        let mut td = TdAllocation::default();
+        let mut cmd = Script::new(0, [(0x816, 0, 0, Err(CommandFailure::Rejected(3)))]);
+        assert_eq!(
+            td.acquire(&mut cmd, false, &mut CmdMailbox::zeroed()),
+            Err(Mlx5Error::CommandFailed(3))
+        );
+        assert_eq!(td.owned_number(), None);
+    }
+
+    #[test]
+    fn td_release_retains_even_a_zero_grant_until_acknowledgement() {
+        for failure in [
+            CommandFailure::Rejected(3),
+            CommandFailure::NotPublished(Mlx5Error::DeviceNotReady),
+            CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout),
+        ] {
+            let mut td = TdAllocation::default();
+            let mut cmd = Script::new(7, [(0x816, 7, 0, Ok(())), (0x817, 7, 0, Err(failure))]);
+            let mut output = CmdMailbox::zeroed();
+            td.acquire(&mut cmd, false, &mut output).unwrap();
+            cmd.select(9);
+            assert_eq!(
+                td.release(0, true, &mut cmd, &mut output),
+                Err(failure.cause())
+            );
+            assert_eq!((cmd.uid(), td.owned_number()), (9, Some(0)));
+            if cmd.idle() {
+                cmd.steps.push_back((0x817, 7, 0, Ok(())));
+                td.release(0, true, &mut cmd, &mut output).unwrap();
+                assert_eq!((cmd.uid(), td.owned_number()), (9, None));
+            } else {
+                assert!(td.release(0, true, &mut cmd, &mut output).is_err());
             }
             assert!(cmd.steps.is_empty());
         }

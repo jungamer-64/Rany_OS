@@ -1111,52 +1111,15 @@ impl Mlx5Device {
     pub unsafe fn alloc_td(&mut self) -> Mlx5Result<u32> {
         let is_vf = self.is_vf();
         let cmd = self.cmd.as_mut().ok_or(Mlx5Error::DeviceNotReady)?;
-        let prev_uid = cmd.uid();
-        let (uids, len) = Self::uid_candidates(prev_uid, is_vf);
-
-        let mut last_err: Mlx5Result<u32> = Err(Mlx5Error::NotSupported);
-        let mut fallback_td = None;
-        for &uid in &uids[..len] {
-            cmd.set_uid(uid);
-            let mut command_input = CmdMailbox::zeroed();
-            let in_mbox = &mut command_input;
-            build_alloc_td_input(in_mbox);
-
-            match cmd.execute(
-                CmdOpcode::AllocTransportDomain,
-                in_mbox,
-                0x10,
-                &mut self.cmd_output,
-                0x10,
-            ) {
-                Ok(()) => {
-                    let out_mbox = &*self.cmd_output;
-                    self.td = parse_alloc_td_output(out_mbox);
-                    log::info!(target: "mlx5", "ALLOC_TD assigned td={}", self.td);
-                    cmd.set_uid(prev_uid);
-                    return Ok(self.td);
-                }
-                Err(crate::error::CommandFailure::Rejected(status)) if status == 0x04 => {
-                    fallback_td = Some(0);
-                    last_err = Err(Mlx5Error::CommandFailed(status));
-                    continue;
-                }
-                Err(crate::error::CommandFailure::Rejected(status)) => {
-                    last_err = Err(Mlx5Error::CommandFailed(status));
-                }
-                Err(failure) => {
-                    cmd.set_uid(prev_uid);
-                    return Err(failure.cause());
-                }
-            }
-        }
-        cmd.set_uid(prev_uid);
-        if let Some(td) = fallback_td {
-            self.td = td;
+        self.td = self
+            .td_allocation
+            .acquire(cmd, is_vf, &mut self.cmd_output)?;
+        if self.td_allocation.owned_number().is_some() {
+            log::info!(target: "mlx5", "ALLOC_TD assigned td={}", self.td);
+        } else {
             log::warn!(target: "mlx5", "ALLOC_TD fell back to td={}", self.td);
-            return Ok(self.td);
         }
-        last_err
+        Ok(self.td)
     }
 
     /// # Errors

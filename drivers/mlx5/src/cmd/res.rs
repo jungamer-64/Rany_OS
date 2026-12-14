@@ -85,7 +85,8 @@ pub fn parse_alloc_td_output(out_mbox: &CmdMailbox) -> u32 {
 /// DEALLOC_TRANSPORT_DOMAIN コマンド入力の構築
 pub fn build_dealloc_td_input(in_mbox: &mut CmdMailbox, td: u32) {
     *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, td & 0x00FF_FFFF);
+    // Linux adc218676eef mlx5_ifc_dealloc_transport_domain_in_bits: bit 72.
+    in_mbox.write_be32(0x08, td & 0x00ff_ffff);
 }
 
 /// CREATE_QP コマンド入力の構築（IPoIB underlay QP probe と同等の最小形）
