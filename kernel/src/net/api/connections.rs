@@ -59,7 +59,9 @@ pub(crate) fn udp_endpoint_infos_from_runtime_in(
 // 非同期API（推奨）
 // ============================================================================
 
-use crate::net::runtime::command::{CommandFuture, CommandReplyTicket, new_command_channel_in};
+use crate::net::runtime::command::{
+    self, CommandFuture, CommandReplyTicket, new_command_channel_in,
+};
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -112,22 +114,41 @@ pub fn get_arp_cache_in(runtime: NetRuntimeHandle) -> GetArpCacheFuture {
     GetArpCacheFuture::new(runtime)
 }
 
+/// Best-effort compatibility entry point; does not wait for the cache update.
 pub fn enqueue_arp_cache_insert_in(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
     ip: Ipv4Address,
     mac: MacAddress,
 ) {
-    let _ = crate::net::runtime::command::try_enqueue_command_in(
-        runtime,
-        crate::net::runtime::command::RuntimeCommand::Control(
-            crate::net::runtime::command::ControlCommand::ArpInsert {
-                if_id,
-                ip: *ip.as_bytes(),
-                mac: *mac.as_bytes(),
-            },
-        ),
-    );
+    let _ = try_enqueue_arp_cache_insert_in(runtime, if_id, ip, mac);
+}
+
+/// Reports queue admission only, not whether the worker updated the cache.
+pub(crate) fn try_enqueue_arp_cache_insert_in(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+    ip: Ipv4Address,
+    mac: MacAddress,
+) -> bool {
+    enqueue_arp_cache_insert(if_id, ip, mac, |request| {
+        command::try_enqueue_command_in(runtime, request).is_ok()
+    })
+}
+
+fn enqueue_arp_cache_insert(
+    if_id: NetIfId,
+    ip: Ipv4Address,
+    mac: MacAddress,
+    enqueue: impl FnOnce(command::RuntimeCommand) -> bool,
+) -> bool {
+    enqueue(command::RuntimeCommand::Control(
+        command::ControlCommand::ArpInsert {
+            if_id,
+            ip: *ip.as_bytes(),
+            mac: *mac.as_bytes(),
+        },
+    ))
 }
 
 /// 非同期UDPエンドポイント一覧取得Future
@@ -228,4 +249,39 @@ impl Future for GetTcpConnectionsFuture {
 
 pub fn get_tcp_connections_in(runtime: NetRuntimeHandle) -> GetTcpConnectionsFuture {
     GetTcpConnectionsFuture::new(runtime)
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn arp_insert_reports_queue_admission_without_updating_the_cache() {
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let cpu = runtime
+        .context()
+        .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
+        .unwrap();
+    let queue = &cpu.command_queue;
+    let if_id = NetIfId(7);
+    let ip = Ipv4Address::new([192, 0, 2, 17]);
+    let mac = MacAddress::new([2, 0, 0, 0, 0, 17]);
+
+    // No host CPU is installed. Exercise that refusal, then select the
+    // isolated queue directly to observe admission and drain without a worker.
+    assert!(crate::cpu::try_runtime().is_none());
+    assert!(!try_enqueue_arp_cache_insert_in(runtime, if_id, ip, mac));
+    assert!(queue.is_quiescent());
+    let enqueue = || enqueue_arp_cache_insert(if_id, ip, mac, |request| queue.send(request));
+    assert!(enqueue());
+    queue.begin_drain();
+    assert!(!enqueue());
+    assert!(matches!(
+        queue.recv(),
+        Some(command::RuntimeCommand::Control(
+            command::ControlCommand::ArpInsert {
+                if_id: NetIfId(7),
+                ip: [192, 0, 2, 17],
+                mac: [2, 0, 0, 0, 0, 17],
+            }
+        ))
+    ));
+    assert!(queue.is_quiescent());
 }

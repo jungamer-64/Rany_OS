@@ -111,13 +111,13 @@ impl NetNamespace {
             Ok(if_id) => if_id,
             Err(err) => return err,
         };
-        match crate::net::api::config::get_interface_stats_in(
+        match crate::net::api::config::try_get_interface_stats_in(
             crate::net::runtime::default_runtime(),
             if_id,
         )
         .await
         {
-            Some(stats) => {
+            Ok(Some(stats)) => {
                 let mut map = BTreeMap::new();
                 map.insert(String::from("if_id"), ExoValue::Int(stats.if_id as i64));
                 map.insert(
@@ -150,7 +150,8 @@ impl NetNamespace {
                 );
                 ExoValue::Map(map)
             }
-            None => ExoValue::Error(String::from("No network statistics")),
+            Ok(None) => ExoValue::Error(String::from("No network statistics")),
+            Err(error) => ExoValue::Error(String::from(error)),
         }
     }
 
@@ -187,6 +188,7 @@ impl NetNamespace {
     /// ARPキャッシュ挿入（非同期版）
     ///
     /// イベントキュー経由でARP挿入を行い、NETWORK_STACKロックを回避する。
+    /// 戻り値はキューへの登録成否のみを示し、キャッシュの更新完了を意味しない。
     pub async fn arp_insert(args: &[ExoValue<'static>]) -> ExoValue<'static> {
         if args.len() != 3 {
             return ExoValue::Error(String::from("usage: net.arp_insert(if_id, ip, mac)"));
@@ -232,13 +234,13 @@ impl NetNamespace {
             }
             _ => return ExoValue::Error(String::from("mac must be string")),
         };
-        crate::net::api::connections::enqueue_arp_cache_insert_in(
+        let accepted = crate::net::api::connections::try_enqueue_arp_cache_insert_in(
             crate::net::runtime::default_runtime(),
             if_id,
             ip,
             mac,
         );
-        ExoValue::Bool(true)
+        ExoValue::Bool(accepted)
     }
 
     fn format_mac(mac: crate::net::l2::ethernet::MacAddress) -> ExoValue<'static> {

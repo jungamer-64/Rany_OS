@@ -3,7 +3,9 @@
 // ============================================================================
 
 use crate::net::runtime::{
-    NetRuntimeHandle, device,
+    NetRuntimeHandle,
+    command::{self, CommandFuture, ControlCommand, RuntimeCommand},
+    device,
     manager::{self, NetIfId, NetworkInterfaceInfo},
     stack,
 };
@@ -279,21 +281,47 @@ pub async fn list_interface_configs_in(
     }
 }
 
+fn interface_stats_query(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+) -> (
+    RuntimeCommand,
+    CommandFuture<Option<InterfaceStatsSnapshot>>,
+) {
+    let (reply, command_future) = command::new_command_channel_in(runtime);
+    let event = RuntimeCommand::Control(ControlCommand::GetInterfaceStats {
+        if_id: if_id.0,
+        reply,
+    });
+    (event, command_future)
+}
+
 pub async fn get_interface_stats_in(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
 ) -> Option<InterfaceStatsSnapshot> {
-    let (reply, command_future) = crate::net::runtime::command::new_command_channel_in::<
-        Option<InterfaceStatsSnapshot>,
-    >(runtime);
-    let event = crate::net::runtime::command::RuntimeCommand::Control(
-        crate::net::runtime::command::ControlCommand::GetInterfaceStats {
-            if_id: if_id.0,
-            reply,
-        },
-    );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
+    let (event, command_future) = interface_stats_query(runtime, if_id);
+    let _ = command::send_command_in(runtime, event).await;
     command_future.await
+}
+
+/// Only the worker can report a missing snapshot. A failed submission must
+/// not run driver callbacks on the caller or wait for an unsubmitted reply.
+pub(crate) async fn try_get_interface_stats_in(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+) -> Result<Option<InterfaceStatsSnapshot>, &'static str> {
+    let (event, reply) = interface_stats_query(runtime, if_id);
+    let admission = command::send_command_in(runtime, event).await;
+    admitted_interface_stats(admission, reply).await
+}
+
+async fn admitted_interface_stats(
+    admission: Result<(), crate::net::l4::types::EndpointError>,
+    reply: CommandFuture<Option<InterfaceStatsSnapshot>>,
+) -> Result<Option<InterfaceStatsSnapshot>, &'static str> {
+    admission.map_err(|_| "network event dispatch failed")?;
+    Ok(reply.await)
 }
 
 pub async fn list_interface_stats_in(
@@ -374,4 +402,60 @@ fn unsubmitted_interface_queries_read_the_selected_runtime_manager() {
         .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
         .unwrap();
     assert!(cpu.command_queue.is_quiescent());
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn checked_interface_stats_distinguish_dispatch_failure_from_a_worker_reply() {
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    assert!(crate::cpu::try_runtime().is_none());
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let id = NetIfId(7);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut checked = pin!(try_get_interface_stats_in(runtime, id));
+    assert!(matches!(
+        checked.as_mut().poll(&mut cx),
+        Poll::Ready(Err("network event dispatch failed"))
+    ));
+    let cpu = runtime
+        .context()
+        .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
+        .unwrap();
+    assert!(cpu.command_queue.is_quiescent());
+
+    // Complete only the isolated reply tickets; no driver or stack is needed.
+    let stats = InterfaceStatsSnapshot {
+        if_id: id.0,
+        rx_packets: 1,
+        tx_packets: 0,
+        rx_bytes: 72,
+        tx_bytes: 0,
+        rx_errors: 0,
+        tx_errors: 0,
+        rx_dropped: 0,
+    };
+    for value in [None, Some(stats)] {
+        let (event, reply) = interface_stats_query(runtime, id);
+        let RuntimeCommand::Control(ControlCommand::GetInterfaceStats {
+            if_id,
+            reply: ticket,
+        }) = event
+        else {
+            panic!("expected an interface statistics query");
+        };
+        assert_eq!(if_id, id.0);
+        let mut admitted = pin!(admitted_interface_stats(Ok(()), reply));
+        assert!(admitted.as_mut().poll(&mut cx).is_pending());
+        command::complete_command(ticket, value);
+        let Poll::Ready(Ok(received)) = admitted.as_mut().poll(&mut cx) else {
+            panic!("expected the worker reply");
+        };
+        assert_eq!(
+            received.map(|s| (s.if_id, s.rx_bytes)),
+            value.map(|s| (s.if_id, s.rx_bytes))
+        );
+    }
 }
