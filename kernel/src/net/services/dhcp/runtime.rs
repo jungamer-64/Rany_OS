@@ -120,10 +120,6 @@ pub(crate) fn runtime_state_for(runtime: NetRuntimeHandle) -> &'static DhcpRunti
     &runtime.context().dhcp
 }
 
-pub(crate) fn primary_v6_client_in(runtime: NetRuntimeHandle) -> Option<Arc<DhcpV6Client>> {
-    primary_interface_runtime_in(runtime).map(|runtime| Arc::clone(&runtime.v6))
-}
-
 pub(crate) fn ensure_interface_runtime_in(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
@@ -268,6 +264,15 @@ fn primary_interface_runtime_in(runtime: NetRuntimeHandle) -> Option<Arc<DhcpInt
         .get(&primary_if)
         .filter(|interface| interface.is_active())
         .cloned()
+}
+
+/// Select both clients from one active owner. A later primary change must
+/// not redirect the second half of a dual-stack command to another link.
+pub(crate) fn primary_clients_in(
+    runtime: NetRuntimeHandle,
+) -> Option<(Arc<DhcpClient>, Arc<DhcpV6Client>)> {
+    let owner = primary_interface_runtime_in(runtime)?;
+    Some((Arc::clone(&owner.v4), Arc::clone(&owner.v6)))
 }
 
 pub(crate) fn primary_v4_client_in(runtime: NetRuntimeHandle) -> Option<Arc<DhcpClient>> {
@@ -760,9 +765,19 @@ fn unsubmitted_dhcp_list_and_primary_match_the_worker_on_two_interfaces() {
             .insert(id, interface);
         id
     };
+    assert!(primary_clients_in(runtime).is_none());
     let first = register("query-a", DhcpState::Selecting);
+    let (old_v4, old_v6) = primary_clients_in(runtime).unwrap();
     let primary = register("query-b", DhcpState::Requesting);
     manager::set_primary_interface_in(runtime, primary).unwrap();
+
+    let first_owner = interface_runtime_in(runtime, first).unwrap();
+    let primary_owner = interface_runtime_in(runtime, primary).unwrap();
+    let (new_v4, new_v6) = primary_clients_in(runtime).unwrap();
+    assert!(Arc::ptr_eq(&old_v4, &first_owner.v4));
+    assert!(Arc::ptr_eq(&old_v6, &first_owner.v6));
+    assert!(Arc::ptr_eq(&new_v4, &primary_owner.v4));
+    assert!(Arc::ptr_eq(&new_v6, &primary_owner.v6));
 
     // There is no host CurrentCpu. Check real values before comparing each
     // unsubmitted query to the command handler on this same runtime.
@@ -798,6 +813,8 @@ fn unsubmitted_dhcp_list_and_primary_match_the_worker_on_two_interfaces() {
     let (reply, mut result) = new_command_channel_in(runtime);
     dispatch(ControlCommand::GetDhcpState { if_id: None, reply });
     assert_eq!(Pin::new(&mut result).poll(&mut cx), Poll::Ready(selected));
+    assert!(primary_owner.change_activity(InterfaceActivity::Suspended));
+    assert!(primary_clients_in(runtime).is_none());
     unregister_interface_runtime_in(runtime, first);
     unregister_interface_runtime_in(runtime, primary);
 }

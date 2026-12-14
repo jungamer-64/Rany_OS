@@ -20,15 +20,12 @@ impl RuntimeCommandHandler {
         stack: Option<&mut crate::net::runtime::stack::NetworkStack>,
     ) -> EventHandleResult {
         use crate::net::services::dhcp;
-        let v4 = dhcp::primary_v4_client_in(runtime);
-        let v6 = dhcp::primary_v6_client_in(runtime);
-        if let Some(client) = v4.as_deref() {
-            client.release(stack);
-        }
-        if let Some(client) = v6.as_deref() {
-            client.release();
-        }
-        finish_command(reply, v4.is_some() || v6.is_some())
+        let Some((v4, v6)) = dhcp::primary_clients_in(runtime) else {
+            return finish_command(reply, false);
+        };
+        v4.release(stack);
+        v6.release();
+        finish_command(reply, true)
     }
 
     pub(super) fn handle_query_event(
@@ -59,32 +56,15 @@ impl RuntimeCommandHandler {
                 use crate::net::services::dhcp;
 
                 let now = crate::task::current_tick();
-                let mut touched = false;
-                let mut err_msg: Option<alloc::string::String> = None;
-
-                if let Some(client) = dhcp::primary_v4_client_in(runtime) {
-                    client.force_renew_or_restart(now);
-                    touched = true;
-                }
-
-                if err_msg.is_none()
-                    && let Some(client6) = dhcp::primary_v6_client_in(runtime)
-                {
-                    if let Err(e) = client6.force_renew_or_restart(now) {
-                        err_msg = Some(alloc::string::String::from(e));
-                    } else {
-                        touched = true;
+                let result = match dhcp::primary_clients_in(runtime) {
+                    Some((v4, v6)) => {
+                        v4.force_renew_or_restart(now);
+                        v6.force_renew_or_restart(now)
+                            .map_err(alloc::string::String::from)
                     }
-                }
-
-                let result = if let Some(error) = err_msg {
-                    Err(error)
-                } else if !touched {
-                    Err(alloc::string::String::from(
+                    None => Err(alloc::string::String::from(
                         "DHCP runtime is not initialized",
-                    ))
-                } else {
-                    Ok(())
+                    )),
                 };
 
                 complete_command(reply, result);
