@@ -10,7 +10,7 @@ missing_panics_doc = "deny"
 [dependencies]
 spin = "0.12"
 
-rand = "0.10"
+rand = "0.10.5"
 
 [workspace]
 

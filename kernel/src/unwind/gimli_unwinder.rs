@@ -13,9 +13,17 @@
 use crate::util::debug_check_ptr_range;
 use core::ops::Range;
 use gimli::{
-    BaseAddresses, CieOrFde, EhFrame, EndianSlice, LittleEndian, UninitializedUnwindContext,
-    UnwindSection,
+    BaseAddresses, CieOrFde, EhFrame, EndianSlice, LittleEndian, UnwindContext, UnwindSection,
 };
+
+// Keep the optional read-core unwinder independent of the allocator. One rule per
+// tracked x86-64 register; deeper CFI state or extra rules return a gimli error.
+struct FrameStorage;
+
+impl<T: gimli::ReaderOffset> gimli::UnwindContextStorage<T> for FrameStorage {
+    type Rules = [(gimli::Register, gimli::RegisterRule<T>); 17];
+    type Stack = [gimli::UnwindTableRow<T, Self>; 4];
+}
 
 /// gimli用のエンディアン型
 pub type Endian = LittleEndian;
@@ -123,7 +131,7 @@ impl<'a> GimliUnwinder<'a> {
         let fde = self.find_fde(address)?;
 
         // アンワインドコンテキストを初期化
-        let mut ctx = UninitializedUnwindContext::new();
+        let mut ctx = UnwindContext::<_, FrameStorage>::new_in();
 
         // アンワインドテーブル行を取得
         let unwind_info = fde
@@ -150,7 +158,9 @@ impl<'a> GimliUnwinder<'a> {
 
         // 各レジスタのルールを適用
         for reg_num in 0..17 {
-            let rule = unwind_info.register(gimli::Register(reg_num as u16));
+            let Some(rule) = unwind_info.register(gimli::Register(reg_num as u16)) else {
+                continue;
+            };
 
             let value = match rule {
                 gimli::RegisterRule::Undefined => continue,
@@ -392,13 +402,13 @@ impl EhFrameSection {
     /// # Safety
     /// リンカシンボルが正しく定義されている必要がある
     pub unsafe fn from_linker_symbols() -> Option<Self> {
-        extern "C" {
+        unsafe extern "C" {
             static __eh_frame_start: u8;
             static __eh_frame_end: u8;
         }
 
-        let start = &__eh_frame_start as *const u8 as u64;
-        let end = &__eh_frame_end as *const u8 as u64;
+        let start = &raw const __eh_frame_start as u64;
+        let end = &raw const __eh_frame_end as u64;
 
         if start != 0 && end > start {
             Some(Self { start, end })

@@ -14,8 +14,8 @@ workspace = true
 
 [dependencies]
 ap_trampoline = { path = "../libs/ap_trampoline" }
-uefi = { version = "0.41", features = ["alloc", "global_allocator", "panic_handler", "logger"] }
-uefi-raw = "0.17"
+uefi = { version = "0.42", features = ["alloc", "global_allocator", "panic_handler", "logger"] }
+uefi-raw = "0.18"
 log = "0.4"
 xmas-elf = "0.10"
 boot_proto = { path = "../libs/boot_proto" }
