@@ -212,7 +212,7 @@ impl MdnsService {
             }
             // パケット受信を待機
             match crate::task::with_timeout(socket.recv(), 100).await {
-                crate::task::TimeoutResult::Completed(Some((_if_id, src, ttl, packet))) => {
+                crate::task::TimeoutResult::Completed(Ok((_if_id, src, ttl, packet))) => {
                     let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
                         continue;
                     };
@@ -247,7 +247,12 @@ impl MdnsService {
                         _ => {}
                     }
                 }
-                crate::task::TimeoutResult::Completed(None) => {
+                crate::task::TimeoutResult::Completed(Err(
+                    crate::net::types::NetworkError::ResourceExhausted,
+                )) => {
+                    return Err("mDNS receive resources exhausted");
+                }
+                crate::task::TimeoutResult::Completed(Err(_)) => {
                     return Err("mDNS socket closed");
                 }
                 crate::task::TimeoutResult::TimerFailed(cause) => {

@@ -906,7 +906,10 @@ async fn measure_interrupt_rx(
             }
             crate::task::TimeoutResult::TimedOut => return Err("benchmark RX wake timed out"),
         };
-    let (received_if_id, _, _, packet) = received.ok_or("benchmark UDP receiver closed")?;
+    let (received_if_id, _, _, packet) = received.map_err(|error| match error {
+        crate::net::types::NetworkError::ResourceExhausted => "benchmark UDP receiver exhausted",
+        _ => "benchmark UDP receiver closed",
+    })?;
     let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
         return Err("expected UDP benchmark bytes");
     };

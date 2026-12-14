@@ -739,6 +739,47 @@ impl SocketState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn udp_waiter_exhaustion_preserves_existing_receive_and_empty_datagram() {
+        use crate::net::l4::udp::{UdpEndpoint, UdpPayload};
+        use crate::net::types::NetworkError;
+        use core::future::Future;
+        use core::task::{Context, Poll};
+
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        let endpoint = UdpEndpoint::bind_in(runtime, InterfaceScope::Any, 42123, None).unwrap();
+        let if_id = NetIfId(3);
+        let socket = crate::net::l4::socket::find_udp_by_port_in(runtime, 42123, if_id).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first = core::pin::pin!(endpoint.recv());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+
+        // Exhaust the ID counter, not host memory, at the same registration boundary.
+        socket
+            .with_inner_mut(|state| state.udp_mut().unwrap().next_waiter = u64::MAX)
+            .unwrap();
+        let mut second = core::pin::pin!(endpoint.recv());
+        assert!(matches!(
+            second.as_mut().poll(&mut cx),
+            Poll::Ready(Err(NetworkError::ResourceExhausted))
+        ));
+
+        let peer = EndpointAddr::new([192, 0, 2, 2], 4567);
+        socket
+            .deliver_udp_payload(if_id, peer, 63, UdpPayload::Empty)
+            .unwrap();
+        assert!(matches!(
+            first.as_mut().poll(&mut cx),
+            Poll::Ready(Ok((_, _, 63, UdpPayload::Empty)))
+        ));
+        let mut after_close = core::pin::pin!(endpoint.recv());
+        drop(endpoint);
+        assert!(matches!(
+            after_close.as_mut().poll(&mut cx),
+            Poll::Ready(Err(NetworkError::ConnectionClosed))
+        ));
+    }
+
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     fn rejected_send_window_is_restored_in_order() {

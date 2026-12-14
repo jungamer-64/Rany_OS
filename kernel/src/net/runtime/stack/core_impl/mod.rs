@@ -9,6 +9,15 @@ use crate::net::runtime::device::{TxAdmissionError, TxBody, TxFrame};
 use crate::net::types::NetworkError;
 use kernel_api::resource::net::{PacketByteCount, PacketPayload, PacketRef, RetainedPayloadFront};
 
+/// The original datagram must fit the IPv4 total-length field even when
+/// the path MTU requires fragmentation. Check before deferring to ARP too.
+fn validate_ipv4_payload_len(length: usize) -> Result<(), NetworkError> {
+    if length > u16::MAX as usize - crate::net::l3::ipv4::Ipv4Header::MIN_SIZE {
+        return Err(NetworkError::BufferTooSmall);
+    }
+    Ok(())
+}
+
 enum Ipv4Neighbor {
     Resolved(MacAddress),
     Resolving(Ipv4Address),
@@ -793,12 +802,8 @@ impl NetworkStack {
         path_mtu: usize,
     ) -> Result<(), crate::net::types::NetworkError> {
         const IPV4_HEADER_LEN: usize = crate::net::l3::ipv4::Ipv4Header::MIN_SIZE;
-        const MAX_IPV4_PAYLOAD_LEN: usize = (u16::MAX as usize) - IPV4_HEADER_LEN;
         let payload_len = body.total_len();
-
-        if payload_len > MAX_IPV4_PAYLOAD_LEN {
-            return Err(crate::net::types::NetworkError::BufferTooSmall);
-        }
+        validate_ipv4_payload_len(payload_len)?;
 
         let Some(unfragmented_payload_limit) = path_mtu.checked_sub(IPV4_HEADER_LEN) else {
             return Err(crate::net::types::NetworkError::BufferTooSmall);

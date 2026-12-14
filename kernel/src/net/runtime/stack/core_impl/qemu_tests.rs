@@ -1099,6 +1099,36 @@ fn ipv4_queue_resolves_the_gateway_and_preserves_the_datagram() {
     DELIVERED.store(0, Ordering::Relaxed);
     let now = crate::time::get_uptime_ms();
     stack.update_time(now);
+    // IPv4 total length includes both headers. A rejected datagram must not
+    // consume any of the pending queue slots exercised below.
+    let send_sized = |stack: &mut NetworkStack, len: usize| {
+        let segments = (0..len)
+            .step_by(1024)
+            .map(|start| {
+                let mut segment = crate::net::payload::alloc_packet_with_headroom_in(
+                    runtime,
+                    (len - start).min(1024),
+                    0,
+                )
+                .expect("UDP segment");
+                segment.data_mut().fill(0);
+                segment
+            })
+            .collect();
+        let payload = PacketPayload::try_from_segments(segments).expect("UDP data");
+        stack.send_ipv4_udp(
+            if_id,
+            None,
+            DESTINATION,
+            UdpPorts::new(5000, 5001),
+            crate::net::l4::udp::UdpPayload::Data(payload),
+            64,
+        )
+    };
+    assert_eq!(
+        send_sized(&mut stack, 65_508),
+        Err(NetworkError::BufferTooSmall)
+    );
     for _ in 0..ARP_PENDING_QUEUE_SIZE {
         assert_eq!(
             stack.send_ipv4_udp(
@@ -1135,6 +1165,18 @@ fn ipv4_queue_resolves_the_gateway_and_preserves_the_datagram() {
     assert_eq!(
         DELIVERED.load(Ordering::Relaxed),
         ARP_PENDING_QUEUE_SIZE + 1
+    );
+    assert_eq!(
+        send_sized(&mut stack, 65_508),
+        Err(NetworkError::BufferTooSmall)
+    );
+    assert_eq!(
+        DELIVERED.load(Ordering::Relaxed),
+        ARP_PENDING_QUEUE_SIZE + 1
+    );
+    assert_eq!(
+        send_sized(&mut stack, 65_507),
+        Ok(IpSendOutcome::PortAccepted)
     );
 }
 

@@ -40,10 +40,9 @@ impl DnsClient {
             let reply = async move {
                 // LOOP_PROOF: mode=event; reason=Each receive awaits a datagram and unrelated traffic yields to the attempt deadline.;
                 loop {
-                    let Some((if_id, src, _ttl, packet)) = socket.recv().await else {
-                        return None;
-                    };
+                    let (if_id, src, _ttl, packet) = socket.recv().await?;
                     let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
+                        task::yield_now().await;
                         continue;
                     };
                     if Self::source_matches_server(src, server)
@@ -57,18 +56,23 @@ impl DnsClient {
                         };
                         match self.parse_reply(packet, &question) {
                             DnsReply::Unrelated => {}
-                            matched => return Some(matched),
+                            matched => return Ok(matched),
                         }
                     }
                     task::yield_now().await;
                 }
             };
             match task::with_timeout(reply, DNS_RETRY_TIMEOUT_MS).await {
-                TimeoutResult::Completed(Some(DnsReply::Answer(result))) => {
+                TimeoutResult::Completed(Ok(DnsReply::Answer(result))) => {
                     return result.map_err(|_| (name, "DNS answer rejected"));
                 }
-                TimeoutResult::Completed(Some(DnsReply::Truncated)) => {
+                TimeoutResult::Completed(Ok(DnsReply::Truncated)) => {
                     return self.query_tcp(server, name, qtype).await;
+                }
+                TimeoutResult::Completed(Err(
+                    crate::net::types::NetworkError::ResourceExhausted,
+                )) => {
+                    return Err((name, "DNS receive resources exhausted"));
                 }
                 TimeoutResult::Completed(_) => return Err((name, "DNS receive ended")),
                 TimeoutResult::TimedOut => {}

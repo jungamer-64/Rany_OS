@@ -412,7 +412,7 @@ async fn dhcp_v4_dispatcher_task(runtime: NetRuntimeHandle) {
     // LOOP_PROOF: mode=event; reason=Each iteration awaits a datagram and socket closure ends the retained IPv4 dispatcher.;
     loop {
         match socket.recv().await {
-            Some((if_id, _src, _ttl, packet)) => {
+            Ok((if_id, _src, _ttl, packet)) => {
                 let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
                     continue;
                 };
@@ -467,8 +467,8 @@ async fn dhcp_v4_dispatcher_task(runtime: NetRuntimeHandle) {
                     }
                 }
             }
-            None => {
-                log::warn!("[NET] DHCPv4 dispatcher socket closed unexpectedly");
+            Err(error) => {
+                log::warn!("[NET] DHCPv4 dispatcher receive failed: {error:?}");
                 runtime_state_for(runtime)
                     .v4_dispatcher_started
                     .store(false, Ordering::Release);
@@ -500,7 +500,7 @@ async fn dhcp_v6_dispatcher_task(runtime: NetRuntimeHandle) {
     // LOOP_PROOF: mode=event; reason=Each iteration awaits a datagram and socket closure ends the retained IPv6 dispatcher.;
     loop {
         match socket.recv().await {
-            Some((if_id, src, _ttl, packet)) => {
+            Ok((if_id, src, _ttl, packet)) => {
                 let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
                     continue;
                 };
@@ -522,8 +522,8 @@ async fn dhcp_v6_dispatcher_task(runtime: NetRuntimeHandle) {
                     log::debug!("[NET] DHCPv6 response ignored on if{}: {error}", if_id.0);
                 }
             }
-            None => {
-                log::warn!("[NET] DHCPv6 dispatcher socket closed unexpectedly");
+            Err(error) => {
+                log::warn!("[NET] DHCPv6 dispatcher receive failed: {error:?}");
                 runtime_state_for(runtime)
                     .v6_dispatcher_started
                     .store(false, Ordering::Release);

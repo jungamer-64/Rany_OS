@@ -56,6 +56,7 @@ impl NetworkStack {
             .resolve_ipv4_egress_on(if_id, source)
             .inspect_err(|_| self.record_dropped_on(if_id))?;
         let length = datagram_length(data.total_len())?;
+        validate_ipv4_payload_len(usize::from(length))?;
         if !crate::net::security::firewall::check_egress_in(
             self.runtime,
             source.octets(),

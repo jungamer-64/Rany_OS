@@ -205,7 +205,7 @@ pub async fn sync_time_in(
     const NTP_TIMEOUT_MS: u64 = 5_000;
 
     match with_timeout(socket.recv(), NTP_TIMEOUT_MS).await {
-        TimeoutResult::Completed(Some((_if_id, src, _ttl, packet))) => {
+        TimeoutResult::Completed(Ok((_if_id, src, _ttl, packet))) => {
             let crate::net::l4::udp::UdpPayload::Data(packet) = packet else {
                 return Err(EndpointError::Internal);
             };
@@ -245,10 +245,13 @@ pub async fn sync_time_in(
             apply_synced_unix_time(unix_time);
             Ok(unix_time)
         }
-        TimeoutResult::Completed(None) => {
-            log::warn!("[NTP] Socket closed during recv");
-            Err(EndpointError::Internal)
+        TimeoutResult::Completed(Err(crate::net::types::NetworkError::ResourceExhausted)) => {
+            Err(EndpointError::ResourceExhausted)
         }
+        TimeoutResult::Completed(Err(crate::net::types::NetworkError::ConnectionClosed)) => {
+            Err(EndpointError::NotConnected)
+        }
+        TimeoutResult::Completed(Err(_)) => Err(EndpointError::Internal),
         TimeoutResult::TimerFailed(cause) => Err(EndpointError::Timer(cause)),
         TimeoutResult::TimedOut => {
             log::warn!("[NTP] Response timed out ({}ms)", NTP_TIMEOUT_MS);

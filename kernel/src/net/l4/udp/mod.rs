@@ -318,6 +318,8 @@ impl UdpEndpoint {
         });
     }
 
+    /// Empty datagrams are successful receives. An exhausted waiter registration
+    /// does not close the endpoint or consume a datagram.
     pub fn recv(&self) -> UdpRecvFuture {
         UdpRecvFuture {
             socket: self.socket,
@@ -418,16 +420,19 @@ impl Drop for UdpRecvFuture {
 }
 
 impl Future for UdpRecvFuture {
-    type Output = Option<(NetIfId, UdpAddr, u8, UdpPayload)>;
+    type Output = Result<(NetIfId, UdpAddr, u8, UdpPayload), NetworkError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         this.socket
             .poll_recv_udp_payload(&mut this.waiter, cx.waker())
             .map(|result| {
-                result.ok().map(|(if_id, addr, ttl, payload)| {
-                    (if_id, udp_addr_from_socket(addr), ttl, payload)
-                })
+                let (if_id, addr, ttl, payload) = result.map_err(|error| match error {
+                    // A receive future can outlive its endpoint's registry entry.
+                    EndpointError::NotFound => NetworkError::ConnectionClosed,
+                    error => socket_error_to_network(error),
+                })?;
+                Ok((if_id, udp_addr_from_socket(addr), ttl, payload))
             })
     }
 }
@@ -488,7 +493,7 @@ mod tests {
         }
         assert_eq!(old_waiter.0.load(Ordering::Relaxed), 0);
         assert_eq!(waiter.0.load(Ordering::Relaxed), 1);
-        let Poll::Ready(Some((received_if, source, ttl, UdpPayload::Data(first)))) =
+        let Poll::Ready(Ok((received_if, source, ttl, UdpPayload::Data(first)))) =
             Pin::new(&mut recv).poll(&mut cx)
         else {
             panic!("first datagram must be ready");
@@ -513,7 +518,7 @@ mod tests {
         assert_eq!(waiter.0.load(Ordering::Relaxed), wakes_before_close + 1);
         assert!(matches!(
             Pin::new(&mut recv).poll(&mut cx),
-            Poll::Ready(None)
+            Poll::Ready(Err(NetworkError::ConnectionClosed))
         ));
     }
 
