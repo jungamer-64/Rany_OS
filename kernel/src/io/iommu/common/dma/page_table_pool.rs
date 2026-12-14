@@ -383,6 +383,8 @@ impl PageTablePool {
         let mut pool = pool.lock();
 
         if let Some(pt) = pool.pop() {
+            // The popped table is exclusively owned; zeroing needs no node cache guard.
+            drop(pool);
             // CRITICAL: Zero the page table before returning (security + correctness)
             // Old PTEs from previous domain could leak information or cause faults
             // SAFETY: an unpublished or completed owner exclusively retains this table.
