@@ -17,7 +17,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
+use crate::net::runtime::command::{CommandFuture, CommandReplyPayload};
 use crate::net::security::firewall::{
     self, FirewallAction, FirewallDirection, FirewallProtocol, FirewallRule, IpMatch, PortMatch,
 };
@@ -59,14 +61,27 @@ pub(crate) fn firewall_stats_text_in(runtime: NetRuntimeHandle) -> String {
     format!("{}", firewall::get_stats_in(runtime))
 }
 
+// An unsubmitted command has no worker to complete its ticket. Returning
+// here drops the reply owner; successful admission still needs the real reply.
+async fn admitted_reply<T, E: From<&'static str>>(
+    admission: Result<(), EndpointError>,
+    reply: CommandFuture<Result<T, E>>,
+) -> Result<T, E>
+where
+    Result<T, E>: CommandReplyPayload,
+{
+    admission.map_err(|_| "network event dispatch failed")?;
+    reply.await
+}
+
 pub async fn firewall_enable_in(runtime: NetRuntimeHandle) -> Result<(), &'static str> {
     let (reply, command_future) =
         crate::net::runtime::command::new_command_channel_in::<Result<(), &'static str>>(runtime);
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::FirewallEnable { reply },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    let admission = crate::net::runtime::command::send_command_in(runtime, event).await;
+    admitted_reply(admission, command_future).await
 }
 
 pub async fn firewall_disable_in(runtime: NetRuntimeHandle) -> Result<(), &'static str> {
@@ -75,8 +90,8 @@ pub async fn firewall_disable_in(runtime: NetRuntimeHandle) -> Result<(), &'stat
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::FirewallDisable { reply },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    let admission = crate::net::runtime::command::send_command_in(runtime, event).await;
+    admitted_reply(admission, command_future).await
 }
 
 pub async fn firewall_status_in(runtime: NetRuntimeHandle) -> String {
@@ -165,8 +180,8 @@ pub async fn firewall_add_rule_in(
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::FirewallAddRule { rule, reply },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    let admission = crate::net::runtime::command::send_command_in(runtime, event).await;
+    admitted_reply(admission, command_future).await
 }
 
 pub async fn firewall_remove_rule_in(runtime: NetRuntimeHandle, id: u64) -> Result<bool, String> {
@@ -175,8 +190,8 @@ pub async fn firewall_remove_rule_in(runtime: NetRuntimeHandle, id: u64) -> Resu
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::FirewallRemoveRule { id, reply },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    let admission = crate::net::runtime::command::send_command_in(runtime, event).await;
+    admitted_reply(admission, command_future).await
 }
 
 pub async fn firewall_clear_rules_in(runtime: NetRuntimeHandle) -> Result<(), String> {
@@ -185,8 +200,8 @@ pub async fn firewall_clear_rules_in(runtime: NetRuntimeHandle) -> Result<(), St
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::FirewallClearRules { reply },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    let admission = crate::net::runtime::command::send_command_in(runtime, event).await;
+    admitted_reply(admission, command_future).await
 }
 
 pub async fn firewall_set_default_policy_in(
@@ -205,8 +220,8 @@ pub async fn firewall_set_default_policy_in(
             reply,
         },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    let admission = crate::net::runtime::command::send_command_in(runtime, event).await;
+    admitted_reply(admission, command_future).await
 }
 
 // ============================================================================
@@ -379,4 +394,58 @@ fn parse_port_match(s: &str) -> Result<PortMatch, String> {
         .parse::<u16>()
         .map_err(|_| format!("invalid port: '{}'", s))?;
     Ok(PortMatch::Exact(port))
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn firewall_results_release_rejected_tickets_and_wait_for_accepted_replies() {
+    use crate::net::runtime::command::{complete_command, new_command_channel_in};
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
+    use core::future::Future;
+    use core::pin::{Pin, pin};
+    use core::task::{Context, Poll, Waker};
+
+    struct Observer;
+    impl Wake for Observer {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let mut cx = Context::from_waker(Waker::noop());
+    // Observe the isolated registry's ownership without dispatching a command.
+    let (_, mut reply) = new_command_channel_in::<Result<(), &'static str>>(runtime);
+    let observer = Arc::new(Observer);
+    let retained = Arc::downgrade(&observer);
+    let waker = Waker::from(observer);
+    assert!(
+        Pin::new(&mut reply)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(waker);
+    assert!(retained.upgrade().is_some());
+    let mut rejected = pin!(admitted_reply(
+        Err(EndpointError::NetworkUnreachable),
+        reply
+    ));
+    assert_eq!(
+        rejected.as_mut().poll(&mut cx),
+        Poll::Ready(Err("network event dispatch failed"))
+    );
+    assert!(retained.upgrade().is_none());
+
+    let (_, reply) = new_command_channel_in::<Result<bool, String>>(runtime);
+    let mut rejected = pin!(admitted_reply(Err(EndpointError::Internal), reply));
+    assert_eq!(
+        rejected.as_mut().poll(&mut cx),
+        Poll::Ready(Err(String::from("network event dispatch failed")))
+    );
+    for result in [Ok(17u64), Err(String::from("worker error"))] {
+        let (ticket, reply) = new_command_channel_in::<Result<u64, String>>(runtime);
+        let mut admitted = pin!(admitted_reply(Ok(()), reply));
+        assert!(admitted.as_mut().poll(&mut cx).is_pending());
+        complete_command(ticket, result.clone());
+        assert_eq!(admitted.as_mut().poll(&mut cx), Poll::Ready(result));
+    }
 }
