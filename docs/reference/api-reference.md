@@ -504,7 +504,7 @@ ExoShell の公開 namespace は、呼び出し元ドメインの `CapabilitySet
 
 | Method | Required Capability | 備考 |
 | --- | --- | --- |
-| `net.config()` / `net.stats()` | `CAP_NET_ADMIN` | interface 観測 |
+| `net.config(if_id)` / `net.stats(if_id)` | `CAP_NET_ADMIN` | interface 観測 |
 | `net.tcp()` / `net.udp()` / `net.netstat()` | `CAP_NET_ADMIN` | 接続情報の列挙 |
 | `net.interfaces()` / `net.routes()` | `CAP_NET_ADMIN` | トポロジ・ルーティング観測 |
 | `net.firewall_rules()` / `net.firewall_stats()` | `CAP_NET_ADMIN` | セキュリティポリシ観測 |

@@ -167,7 +167,7 @@ This document lists deprecated symbols and recent removals that still matter for
 
 - `kernel/src/net/api/connections.rs`
   - Default-runtime wrappers (`get_arp_cache()`, `enqueue_arp_cache_insert()`, `get_udp_endpoints()`, `get_tcp_connections()`) ❌ **removed**
-    - Migration: Use `get_arp_cache_in(runtime)`, `enqueue_arp_cache_insert_in(runtime, ip, mac)`, `get_udp_endpoints_in(runtime)`, `get_tcp_connections_in(runtime)`. Default-runtime callers should pass `crate::net::runtime::default_runtime()` explicitly.
+    - Migration: Use `get_arp_cache_in(runtime)`, `enqueue_arp_cache_insert_in(runtime, if_id, ip, mac)`, `get_udp_endpoints_in(runtime)`, `get_tcp_connections_in(runtime)`. Default-runtime callers should pass `crate::net::runtime::default_runtime()` explicitly.
 
 - `kernel/src/net/api/diagnostics.rs`
   - Default-runtime wrappers (`network_snapshot()`, `network_recent_events(limit)`) ❌ **removed**

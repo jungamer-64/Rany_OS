@@ -111,7 +111,7 @@ impl ExoShell {
     net.config(if_id)     - Show network configuration
     net.stats(if_id)      - Show TX/RX statistics
     net.arp()             - Show ARP cache
-    net.arp_insert(ip,mac)- Insert ARP entry manually
+    net.arp_insert(if_id, ip, mac) - Request an ARP cache insert; true confirms queue admission, not a cache update
     net.arp_resolve(if_id, ip)  - Resolve IPv4 neighbor via ARP
     net.ndp_resolve(if_id, ip6) - Resolve IPv6 neighbor via NDP
     net.ping("ip", count) - Send ICMP echo
