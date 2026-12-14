@@ -377,7 +377,6 @@ impl MdnsService {
     }
 
     fn parse_a_record_view(
-        &self,
         view: &PacketPayloadView<'_>,
         offset: &mut usize,
     ) -> Result<Option<(DnsNameView, Ipv4Address, u32)>, ()> {
@@ -398,32 +397,20 @@ impl MdnsService {
     /// Aレコードを host table に追加・更新する。TTL=0 の goodbye は削除。
     /// 正常に更新された場合 true を返す。
     fn cache_a_record_view(
-        &mut self,
+        &self,
         response: &PacketPayload,
         name: &DnsNameView,
         ip: Ipv4Address,
         ttl: u32,
         current_time: u64,
-        ingress: Option<CacheOrigin>,
+        binding: Option<CacheOrigin>,
     ) -> bool {
         let Some(key) = DnsNormalizedName::from_labels(response, name.labels()) else {
             return false;
         };
         if !key.as_str().ends_with(".local") {
-            log::warn!("[NET] mDNS: Ignoring non-local name");
             return false;
         }
-        let binding = if self.follow_primary {
-            let Some(received_on) = ingress else {
-                return false;
-            };
-            if current_origin(self.runtime) != Some(received_on) {
-                return false;
-            }
-            Some(received_on)
-        } else {
-            None
-        };
         let Ok(mut table) = runtime_state_for(self.runtime).hosts.lock() else {
             return false;
         };
@@ -433,7 +420,11 @@ impl MdnsService {
         }
         let hosts = &mut table.entries;
         if ttl == 0 {
-            hosts.remove(&key);
+            // A goodbye retires that address, not a replacement learned
+            // under the same name earlier in this response.
+            if hosts.get(&key).is_some_and(|host| host.ip == ip) {
+                hosts.remove(&key);
+            }
             return false;
         }
         if !hosts.contains_key(&key) && hosts.len() >= MDNS_MAX_CACHE_ENTRIES {
@@ -519,8 +510,8 @@ impl MdnsService {
         ingress: Option<CacheOrigin>,
         current_time: u64,
     ) -> MdnsResult {
-        let parsed_answer = {
-            let view = PacketPayloadView::new(&packet);
+        let view = PacketPayloadView::new(&packet);
+        let (mut offset, ancount) = {
             if view.total_len() < DNS_HEADER_SIZE {
                 return MdnsResult::InvalidPacket;
             }
@@ -577,7 +568,7 @@ impl MdnsService {
                 return MdnsResult::Ignored;
             }
 
-            // Response path: skip question section, then parse answer records into cache.
+            // Response path: skip the question section.
             for _ in 0..qdcount {
                 let Some((_, next_offset)) = decode_dns_name_range_view(&view, offset) else {
                     return MdnsResult::InvalidPacket;
@@ -587,23 +578,49 @@ impl MdnsService {
                 }
                 offset = next_offset + 4;
             }
-            let mut parsed_answer = None;
-            for _ in 0..ancount {
-                match self.parse_a_record_view(&view, &mut offset) {
-                    Ok(Some(answer)) if parsed_answer.is_none() => parsed_answer = Some(answer),
-                    Ok(_) => {}
-                    Err(()) => return MdnsResult::InvalidPacket,
-                }
-            }
-            parsed_answer
+            (offset, ancount)
         };
 
-        if let Some((name, ip, ttl)) = parsed_answer {
-            if self.cache_a_record_view(&packet, &name, ip, ttl, current_time, ingress) {
-                MdnsResult::CacheUpdated
-            } else {
-                MdnsResult::Ignored
+        // RFC 6762 §6.4 allows multiple answers in one response. Validate the
+        // entire section before publishing any entry, then replay the immutable
+        // bytes in wire order without staging an ANCOUNT-sized batch.
+        let mut end = offset;
+        let mut has_a = false;
+        for _ in 0..ancount {
+            match Self::parse_a_record_view(&view, &mut end) {
+                Ok(record) => has_a |= record.is_some(),
+                Err(()) => return MdnsResult::InvalidPacket,
             }
+        }
+        if !has_a {
+            return MdnsResult::Ignored;
+        }
+        // One link epoch per datagram. Never hold the host table's spinlock
+        // while decoding a name or consulting the interface manager.
+        let binding = if self.follow_primary {
+            let Some(received_on) = ingress else {
+                return MdnsResult::Ignored;
+            };
+            if current_origin(self.runtime) != Some(received_on) {
+                return MdnsResult::Ignored;
+            }
+            Some(received_on)
+        } else {
+            None
+        };
+        let mut updated = false;
+        for _ in 0..ancount {
+            match Self::parse_a_record_view(&view, &mut offset) {
+                Ok(Some((name, ip, ttl))) => {
+                    updated |=
+                        self.cache_a_record_view(&packet, &name, ip, ttl, current_time, binding);
+                }
+                Ok(None) => {}
+                Err(()) => return MdnsResult::InvalidPacket,
+            }
+        }
+        if updated {
+            MdnsResult::CacheUpdated
         } else {
             MdnsResult::Ignored
         }
@@ -988,6 +1005,95 @@ fn rejected_task_admission_keeps_the_configured_mdns_owner() {
     assert!(start_background_task(runtime).is_err());
     assert!(take_service_for_task_in(runtime).is_some());
     assert!(take_service_for_task_in(runtime).is_none());
+}
+
+#[cfg(test)]
+fn aggregate_fixture(answers: &[(u8, u32, &[u8])], complete: bool) -> PacketPayload {
+    use crate::net::l4::test_support::packet_fixture_with_data;
+
+    // A and AAAA answers may share a message and compressed suffixes.
+    let mut bytes = Vec::from(*b"\0\0\x84\0\0\0\0\0\0\0\0\0");
+    bytes[6..8].copy_from_slice(&(answers.len() as u16).to_be_bytes());
+    for (index, &(host, ttl, address)) in answers.iter().enumerate() {
+        bytes.extend_from_slice(&[1, host]);
+        if index == 0 {
+            bytes.extend_from_slice(b"\x05local\0");
+        } else {
+            bytes.extend_from_slice(b"\xc0\x0e");
+        }
+        let rtype = if address.len() == 16 { 28 } else { DNS_TYPE_A };
+        bytes.extend_from_slice(&rtype.to_be_bytes());
+        bytes.extend_from_slice(&(DNS_CLASS_IN | MDNS_CACHE_FLUSH_BIT).to_be_bytes());
+        bytes.extend_from_slice(&ttl.to_be_bytes());
+        bytes.extend_from_slice(&(address.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(address);
+    }
+    if !complete {
+        bytes.pop();
+    }
+    PacketPayload::try_single(packet_fixture_with_data(&bytes)).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn aggregate_answers_apply_all_hosts_only_after_validation() {
+    let aggregate = |ttl: u32, complete: bool| {
+        aggregate_fixture(
+            &[
+                (b'x', ttl, &[192, 0, 2, 1]),
+                (b'v', ttl, &[0; 16]),
+                (b'y', ttl, &[192, 0, 2, 2]),
+            ],
+            complete,
+        )
+    };
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let mut service = MdnsService::new_in(runtime, "fixture".into(), Ipv4Address::ANY);
+    let now = crate::task::current_tick() / 1000;
+    let name = |text| DnsNormalizedName::parse_ascii(text).unwrap();
+    let x = name("x.local");
+    let y = name("y.local");
+    let first = Ipv4Address::new([192, 0, 2, 1]);
+    let second = Ipv4Address::new([192, 0, 2, 2]);
+    assert!(matches!(
+        service.process_packet_on(aggregate(120, true), None, now),
+        MdnsResult::CacheUpdated
+    ));
+    assert_eq!(lookup_host_in(runtime, &x), Some(first));
+    assert_eq!(lookup_host_in(runtime, &y), Some(second));
+    assert_eq!(lookup_host_in(runtime, &name("v.local")), None);
+    assert!(matches!(
+        service.process_packet_on(aggregate(0, false), None, now),
+        MdnsResult::InvalidPacket
+    ));
+    assert_eq!(lookup_host_in(runtime, &x), Some(first));
+    assert_eq!(lookup_host_in(runtime, &y), Some(second));
+    let _ = service.process_packet_on(aggregate(0, true), None, now);
+    assert!(hosts_in(runtime).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn goodbye_retires_only_its_address_in_either_order() {
+    let old = [192, 0, 2, 1];
+    let replacement = [192, 0, 2, 2];
+    let goodbye = (b'x', 0, old.as_slice());
+    let update = (b'x', 120, replacement.as_slice());
+    let name = DnsNormalizedName::parse_ascii("x.local").unwrap();
+    for answers in [[goodbye, update], [update, goodbye]] {
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        let mut service = MdnsService::new_in(runtime, "fixture".into(), Ipv4Address::ANY);
+        let now = crate::task::current_tick() / 1000;
+        let initial = aggregate_fixture(&[(b'x', 120, &old)], true);
+        let _ = service.process_packet_on(initial, None, now);
+        assert_eq!(lookup_host_in(runtime, &name), Some(Ipv4Address::new(old)));
+        let result = service.process_packet_on(aggregate_fixture(&answers, true), None, now);
+        assert!(matches!(result, MdnsResult::CacheUpdated));
+        assert_eq!(
+            lookup_host_in(runtime, &name),
+            Some(Ipv4Address::new(replacement))
+        );
+    }
 }
 
 #[cfg(test)]
