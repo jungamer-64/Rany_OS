@@ -793,6 +793,7 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
     // Check the exact allocation delta before any port workers share the pool.
     dhcp::qemu_v4_tests::verify_payload_pool(runtime);
     crate::net::services::ntp::tests::verify_request_pool(runtime);
+    crate::net::l3::icmp::IcmpProcessor::verify_error_pool(runtime);
     let mut pending_stack = crate::net::runtime::stack::NetworkStack::new_in(runtime);
     verify_unavailable_egress_rejection(runtime, &mut pending_stack)?;
     log::info!(target: "qemu::net", "egress rejection before topology publication verified");

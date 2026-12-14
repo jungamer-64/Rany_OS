@@ -220,9 +220,12 @@ impl NetworkStack {
             return;
         };
 
-        let Some(icmp_payload) =
-            IcmpProcessor::build_dest_unreachable_payload(code, next_hop_mtu, original_packet)
-        else {
+        let Some(icmp_payload) = IcmpProcessor::build_dest_unreachable_payload(
+            self.runtime,
+            code,
+            next_hop_mtu,
+            original_packet,
+        ) else {
             self.record_dropped_on(if_id);
             return;
         };
@@ -459,9 +462,11 @@ impl NetworkStack {
             }
         };
 
-        let Some(icmp_payload) =
-            crate::net::l3::icmp::IcmpProcessor::build_time_exceeded_payload(code, original_packet)
-        else {
+        let Some(icmp_payload) = crate::net::l3::icmp::IcmpProcessor::build_time_exceeded_payload(
+            self.runtime,
+            code,
+            original_packet,
+        ) else {
             self.record_dropped_on(if_id);
             return false;
         };
