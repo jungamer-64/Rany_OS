@@ -83,13 +83,12 @@ fn resolve_single_driver_handle_for_domain(
         return Err(KapiError::NotSupported);
     };
 
-    let handles = manager
-        .with_cell(id, |cell| cell.driver_handles.clone())
-        .map_err(|_| KapiError::NotFound)?;
-    match handles.as_slice() {
-        [handle] => Ok(*handle),
-        _ => Err(KapiError::NotSupported),
-    }
+    manager
+        .with_cell(id, |cell| match cell.driver_handles.as_slice() {
+            [handle] => Ok(*handle),
+            _ => Err(KapiError::NotSupported),
+        })
+        .map_err(|_| KapiError::NotFound)?
 }
 
 #[cfg(not(any(not(test), feature = "full_mm_tests", feature = "qemu-test-export")))]
