@@ -28,6 +28,29 @@ fn registered_scheduler() -> Arc<IoScheduler> {
 
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+fn registered_block_keeps_the_prepared_mode_controller_until_unregister() {
+    let scheduler = IoScheduler::new();
+    let device = DeviceId::RegisteredBlock { handle: 1 };
+    let mode = Arc::try_new(DeviceIoModeController::new(device, Default::default())).unwrap();
+    let weak = Arc::downgrade(&mode);
+    scheduler.register_prepared_mode(device, mode.clone());
+    {
+        let modes = scheduler
+            .mode_controllers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(Arc::ptr_eq(modes.get(&device).unwrap(), &mode));
+    }
+    assert_eq!(scheduler.device_mode(device), IoMode::Interrupt);
+    drop(mode);
+    assert!(weak.upgrade().is_some());
+    // Unregister reports removal of device ops, not the controller.
+    assert!(!scheduler.unregister_device(device));
+    assert!(weak.upgrade().is_none());
+}
+
+#[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+#[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 fn admitted_request_retains_the_original_device_through_registry_replacement() {
     let scheduler = Arc::new(IoScheduler::new());
     let device = DeviceId::Custom(1);

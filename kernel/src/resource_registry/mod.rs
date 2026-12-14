@@ -11,7 +11,8 @@ use crate::domain::DomainId;
 use crate::driver_domain::driver_domain_manager;
 use crate::driver_registry::DriverHandle;
 use crate::io::io_scheduler::{
-    DeviceId as IoDeviceId, IoError, IoResult, hybrid_coordinator, io_scheduler,
+    DeviceId as IoDeviceId, DeviceIoModeController, IoError, IoResult, hybrid_coordinator,
+    io_scheduler,
 };
 use crate::io::iommu::types::DeviceId as IommuDeviceId;
 use crate::net::runtime::device::{self as net_device_runtime};
@@ -165,9 +166,15 @@ impl BlockBridgeRegistry {
         let adapter = Arc::try_new(BlockDeviceAdapter::prepare(owner, *registration)?)
             .map_err(|_| AbiErrorCode::OutOfMemory)?;
         let queue = registration.queue.identity()?;
-        // Publication is serialized with domain admission closing. Prepare all
-        // callback and per-request storage before acquiring that authority.
-        crate::domain::with_resource_admission(owner, adapter, |_admission, adapter| {
+        // Prepare the controller outside admission, but keep owner and queue
+        // rejection ahead of its allocation error. Return unused owners so
+        // they are dropped after both publication locks have been released.
+        let mode = Arc::try_new(DeviceIoModeController::new(
+            scheduler_device,
+            Default::default(),
+        ));
+        let prepared = (adapter, mode);
+        crate::domain::with_resource_admission(owner, prepared, |_admission, prepared| {
             let mut entries = self
                 .entries
                 .write()
@@ -176,9 +183,12 @@ impl BlockBridgeRegistry {
                 .values()
                 .any(|entry| entry.adapter.claims_queue(queue))
             {
-                return Err(AbiErrorCode::DeviceBusy);
+                return Err((AbiErrorCode::DeviceBusy, prepared));
             }
-            io_scheduler().register_device(scheduler_device, Default::default());
+            let (adapter, Ok(mode)) = prepared else {
+                return Err((AbiErrorCode::OutOfMemory, prepared));
+            };
+            io_scheduler().register_prepared_mode(scheduler_device, mode);
             io_scheduler().register_device_ops(scheduler_device, adapter.clone());
             hybrid_coordinator()
                 .polling_executor()
@@ -194,7 +204,7 @@ impl BlockBridgeRegistry {
             );
             Ok(handle)
         })
-        .map_err(|(cause, _adapter)| match cause {
+        .map_err(|(cause, _prepared)| match cause {
             crate::domain::DomainResourceAdmissionError::UnknownOwner => {
                 AbiErrorCode::DeviceNotFound
             }
@@ -205,6 +215,7 @@ impl BlockBridgeRegistry {
                 AbiErrorCode::DeviceBusy
             }
         })?
+        .map_err(|(cause, _prepared)| cause)
     }
 
     fn unregister(&self, owner: DomainId, handle: u64) -> Result<(), AbiErrorCode> {

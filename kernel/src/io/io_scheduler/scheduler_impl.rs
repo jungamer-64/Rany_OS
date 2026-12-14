@@ -30,13 +30,21 @@ impl IoScheduler {
     }
 
     pub fn register_device(&self, device: DeviceId, thresholds: ModeThresholds) {
+        self.register_prepared_mode(
+            device,
+            Arc::new(DeviceIoModeController::new(device, thresholds)),
+        );
+    }
+
+    pub(crate) fn register_prepared_mode(
+        &self,
+        device: DeviceId,
+        controller: Arc<DeviceIoModeController>,
+    ) {
         self.mode_controllers
             .write()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                device,
-                Arc::new(DeviceIoModeController::new(device, thresholds)),
-            );
+            .insert(device, controller);
     }
 
     pub fn register_device_ops(&self, device: DeviceId, ops: Arc<dyn DeviceOps>) {
