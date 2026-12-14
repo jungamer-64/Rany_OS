@@ -125,29 +125,31 @@ fn prepare_command_state(unit: &AmdIommuUnit) -> Result<AmdCommandState, IommuEr
     })
 }
 
-fn prepare_command_states(
-    units: &[AmdIommuUnit],
-) -> Result<Vec<PoisonLock<AmdCommandState>>, IommuError> {
-    units
-        .iter()
-        .map(|unit| prepare_command_state(unit).map(PoisonLock::new))
-        .collect()
+type UnitSlots = (Vec<PoisonLock<AmdCommandState>>, Vec<Option<AmdEventLog>>);
+
+fn reserve_unit_slots(unit_count: usize) -> Result<UnitSlots, IommuError> {
+    let mut cmd_states = Vec::new();
+    let mut event_logs = Vec::new();
+    cmd_states
+        .try_reserve_exact(unit_count)
+        .map_err(|_| IommuError::MetadataAllocation)?;
+    event_logs
+        .try_reserve_exact(unit_count)
+        .map_err(|_| IommuError::MetadataAllocation)?;
+    Ok((cmd_states, event_logs))
 }
 
-fn prepare_event_logs(units: &[AmdIommuUnit]) -> Vec<Option<AmdEventLog>> {
-    units
-        .iter()
-        .map(|unit| match AmdEventLog::new() {
-            Ok(log) => Some(log),
-            Err(error) => {
-                log::warn!(
-                    "AMD-Vi event log unavailable for {:#x}: {error:?}",
-                    unit.base_addr
-                );
-                None
-            }
-        })
-        .collect()
+fn prepare_event_log(unit: &AmdIommuUnit) -> Option<AmdEventLog> {
+    match AmdEventLog::new() {
+        Ok(log) => Some(log),
+        Err(error) => {
+            log::warn!(
+                "AMD-Vi event log unavailable for {:#x}: {error:?}",
+                unit.base_addr
+            );
+            None
+        }
+    }
 }
 
 pub(super) fn max_devid_for_entries(entries: &[IvhdDeviceEntry]) -> u16 {
@@ -318,9 +320,10 @@ pub fn init_iommu_from_ivrs(ivrs: &[u8], _config: IommuConfig) -> Result<(), Iom
         return Err(IommuError::NotPresent);
     }
 
-    // Reserve the empty caches before acquiring command, event or device-table
-    // RAM: those physical allocations require explicit retirement.
+    // Reserve empty caches and both per-unit vectors before acquiring command,
+    // event or device-table RAM: those allocations require explicit retirement.
     let page_table_pool = AmdIommuDriver::prepare_page_table_pool()?;
+    let (mut cmd_states, mut event_logs) = reserve_unit_slots(units.len())?;
 
     // Security: Register IOMMU register ranges as protected
     for unit in &units {
@@ -333,9 +336,14 @@ pub fn init_iommu_from_ivrs(ivrs: &[u8], _config: IommuConfig) -> Result<(), Iom
 
     let ivmd_ranges = collect_ivmd_ranges(&ivrs_info);
 
-    let cmd_states = prepare_command_states(&units)?;
+    for unit in &units {
+        cmd_states.push(PoisonLock::new(prepare_command_state(unit)?));
+    }
     let cmd_ready = cmd_states.len();
-    let event_logs = prepare_event_logs(&units);
+    for unit in &units {
+        // Keep the unit's index even if its optional event log is unavailable.
+        event_logs.push(prepare_event_log(unit));
+    }
     let evt_ready = event_logs.iter().filter(|log| log.is_some()).count();
     let device_tables = init_device_tables(&units)?;
 
@@ -365,6 +373,21 @@ pub fn init_iommu_from_ivrs(ivrs: &[u8], _config: IommuConfig) -> Result<(), Iom
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn unit_slots_reserve_both_vectors_before_buffer_setup() {
+        let (cmd_states, mut event_logs) = reserve_unit_slots(2).unwrap();
+        assert!(cmd_states.is_empty());
+        assert!(event_logs.is_empty());
+        assert!(cmd_states.capacity() >= 2);
+        let capacity = event_logs.capacity();
+        assert!(capacity >= 2);
+        event_logs.push(None);
+        event_logs.push(None);
+        assert_eq!(event_logs.len(), 2);
+        assert_eq!(event_logs.capacity(), capacity);
+    }
 
     #[cfg(any(feature = "std", target_os = "linux"))]
     #[test]
