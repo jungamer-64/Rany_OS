@@ -36,6 +36,7 @@ use crate::driver_registry::{
     register_exports_driver_owned_with_context,
 };
 use crate::sync::PoisonLock;
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::collections::btree_map::Entry;
 use alloc::string::{String, ToString};
@@ -581,6 +582,28 @@ fn validate_cell_requirements(name: &str, loader: &elf::ElfLoader<'_>) -> Result
     Ok(())
 }
 
+fn prepare_import_names(imports: Vec<Cow<'_, str>>) -> Result<Vec<String>, LoadError> {
+    let mut names = Vec::new();
+    names
+        .try_reserve_exact(imports.len())
+        .map_err(|_| LoadError::OutOfMemory)?;
+    // LOOP_PROOF: mode=bounded; reason=Each parsed import is consumed once from the finite list.;
+    for import in imports {
+        let name = match import {
+            Cow::Owned(name) => name,
+            Cow::Borrowed(source) => {
+                let mut name = String::new();
+                name.try_reserve_exact(source.len())
+                    .map_err(|_| LoadError::OutOfMemory)?;
+                name.push_str(source);
+                name
+            }
+        };
+        names.push(name);
+    }
+    Ok(names)
+}
+
 fn load_cell_with_flags<'a>(
     name: &str,
     elf_data: impl Into<ArtifactBytes<'a>>,
@@ -604,6 +627,13 @@ fn load_cell_with_flags<'a>(
 
     let generation = alloc::sync::Arc::try_new(code::CodeGeneration::new())
         .map_err(|_| LoadError::OutOfMemory)?;
+    // Mapping only needs the segment plan. Own the resolved names before
+    // acquiring image resources or publishing anything in the registry.
+    let imports = prepare_import_names(cell_info.imports)?;
+    let cell_info = CellInfo {
+        imports: Vec::new(),
+        ..cell_info
+    };
     let loaded = loader.load(&cell_info)?;
 
     let resolver = |s: &str| with_registry(|r| r.resolve_symbol(s));
@@ -616,7 +646,6 @@ fn load_cell_with_flags<'a>(
             .iter()
             .map(|(n, v)| (n.to_string(), loaded.base_address + *v as usize))
             .collect();
-        let imports = cell_info.imports.iter().map(|s| s.to_string()).collect();
         let entry = CellEntry {
             id,
             code: generation,
@@ -838,6 +867,20 @@ mod tests {
     use super::*;
 
     const TEST_ELF_BYTES: &[u8] = b"\x7fELFdriver-pack-test";
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn import_names_outlive_borrows_and_reuse_owned_storage() {
+        let source = String::from("仮想NIC");
+        let owned = String::from("clock_ticks");
+        let storage = owned.as_ptr();
+        let imports = alloc::vec![Cow::Borrowed(source.as_str()), Cow::Owned(owned)];
+        let names = prepare_import_names(imports).expect("prepare import names");
+        drop(source);
+
+        assert_eq!(names, ["仮想NIC", "clock_ticks"]);
+        assert_eq!(names[1].as_ptr(), storage);
+    }
 
     fn registry_snapshot() -> (usize, usize) {
         with_registry(|r| (r.all_cells().count(), r.symbol_table.len()))
