@@ -17,7 +17,13 @@ use crate::net::runtime::transport::tcp_table_in;
 // RFC 9293 §3.9.2.3: silently discard group traffic before TCP can
 // consult a listener or generate a reply, including after reassembly.
 fn tcp_ipv4_destination(config: &Ipv4Config, destination: Ipv4Address) -> bool {
-    if destination.is_any() || destination.is_multicast() || destination.is_broadcast() {
+    // IPv4 accepts unicast DHCP offers before assignment. A TCP listener
+    // must only see the address assigned to its ingress interface.
+    if destination != config.address
+        || destination.is_any()
+        || destination.is_multicast()
+        || destination.is_broadcast()
+    {
         return false;
     }
     // Neither a point-to-point /31 (RFC 3021) nor a /32 has a directed broadcast.
@@ -817,6 +823,19 @@ mod tcp_destination_tests {
     use super::*;
 
     #[test]
+    fn tcp_ipv4_requires_assignment_on_ingress() {
+        let destination = Ipv4Address::new([10, 1, 2, 9]);
+        let mut config = Ipv4Config::default();
+        assert!(!tcp_ipv4_destination(&config, destination));
+        config.address = Ipv4Address::new([10, 1, 2, 10]);
+        assert!(!tcp_ipv4_destination(&config, destination));
+        config.address = destination;
+        assert!(tcp_ipv4_destination(&config, destination));
+        config.address = Ipv4Address::LOOPBACK;
+        assert!(tcp_ipv4_destination(&config, Ipv4Address::LOOPBACK));
+    }
+
+    #[test]
     fn tcp_ipv4_delivery_uses_unicast_destinations() {
         let mut config = Ipv4Config {
             address: Ipv4Address::new([10, 1, 2, 9]),
@@ -830,7 +849,12 @@ mod tcp_destination_tests {
             Ipv4Address::new([10, 1, 2, 15]),
             Ipv4Address::new([224, 0, 0, 1]),
         ] {
-            assert!(!tcp_ipv4_destination(&config, destination));
+            // Equality alone cannot make a non-unicast address admissible.
+            let invalid = Ipv4Config {
+                address: destination,
+                ..config
+            };
+            assert!(!tcp_ipv4_destination(&invalid, destination));
         }
         // The upper endpoint remains unicast even with all host bits set.
         config.subnet_mask = Ipv4Address::new([255, 255, 255, 254]);
@@ -852,8 +876,6 @@ mod tcp_destination_tests {
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 mod tests {
     use super::*;
-    use crate::net::l3::delivery::IpDelivery;
-    use crate::net::l3::ipv6::Ipv6IngressPacket;
     use crate::net::l4::test_support::packet_fixture_with_data;
     use crate::net::l4::udp::UdpEndpoint;
     use crate::net::types::InterfaceScope;
