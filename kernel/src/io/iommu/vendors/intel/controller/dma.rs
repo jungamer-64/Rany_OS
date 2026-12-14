@@ -8,6 +8,7 @@
 
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
+use hashbrown::hash_map::Entry;
 
 use crate::io::iommu::common::domain::IommuDomain;
 use crate::io::iommu::types::{DeviceId, IommuDomainType, IommuError, PteFormat};
@@ -153,6 +154,22 @@ pub(in crate::io::iommu) enum ContextRevocation {
     Isolate(crate::io::iommu::runtime::security::IsolationReason),
 }
 
+/// The caller reserves a vacant slot before the transition. Reuse an occupied
+/// bucket in place: removing it first need not restore insertion capacity.
+fn transition_slot<K: core::hash::Hash, V, S: core::hash::BuildHasher>(
+    entry: Entry<'_, K, V, S>,
+    next: impl FnOnce(Option<V>) -> V,
+) {
+    match entry {
+        Entry::Occupied(slot) => {
+            slot.replace_entry_with(|_, old| Some(next(Some(old))));
+        }
+        Entry::Vacant(slot) => {
+            slot.insert(next(None));
+        }
+    }
+}
+
 impl IommuController {
     pub(in crate::io::iommu) fn domain_for_device(
         &self,
@@ -171,7 +188,7 @@ impl IommuController {
     pub(super) fn revoke_device_context(
         &self,
         device: DeviceId,
-        operation: ContextRevocation,
+        mut operation: ContextRevocation,
     ) -> Result<(), IommuError> {
         use crate::io::iommu::runtime::security::{AtsChangeReason, SecurityEvent};
 
@@ -190,34 +207,42 @@ impl IommuController {
                 .try_reserve(1)
                 .map_err(|_| IommuError::MetadataAllocation)?;
         }
-        let (context, operation) = match bindings.remove(&device) {
-            Some(DeviceBinding::Attached(context) | DeviceBinding::Publishing(context)) => {
-                (Some(context), operation)
-            }
-            Some(DeviceBinding::Revoking {
-                context,
-                operation: pending,
-            }) => {
-                let operation = match pending {
-                    ContextRevocation::Detach => operation,
-                    ContextRevocation::Isolate(_) => pending,
-                };
-                (context, operation)
-            }
-            Some(DeviceBinding::Isolated) => unreachable!("isolated binding handled above"),
-            None => (None, operation),
-        };
-        bindings.insert(device, DeviceBinding::Revoking { context, operation });
+        transition_slot(bindings.entry(device), |previous| {
+            let context = match previous {
+                Some(DeviceBinding::Attached(context) | DeviceBinding::Publishing(context)) => {
+                    Some(context)
+                }
+                Some(DeviceBinding::Revoking {
+                    context,
+                    operation: pending,
+                }) => {
+                    operation = match pending {
+                        ContextRevocation::Detach => operation,
+                        ContextRevocation::Isolate(_) => pending,
+                    };
+                    context
+                }
+                Some(DeviceBinding::Isolated) => unreachable!("isolated binding handled above"),
+                None => None,
+            };
+            DeviceBinding::Revoking { context, operation }
+        });
         let domain_id = bindings
             .get(&device)
             .and_then(DeviceBinding::retained_domain_id);
         self.clear_context_present(device);
         let ats_closed = self.close_ats(device)?;
         self.invalidate_context_translations(domain_id)?;
-        let retired = bindings.remove(&device);
-        if matches!(operation, ContextRevocation::Isolate(_)) {
-            bindings.insert(device, DeviceBinding::Isolated);
-        }
+        let retired = if matches!(operation, ContextRevocation::Isolate(_)) {
+            let mut retired = None;
+            transition_slot(bindings.entry(device), |previous| {
+                retired = previous;
+                DeviceBinding::Isolated
+            });
+            retired
+        } else {
+            bindings.remove(&device)
+        };
         drop(bindings);
         if let Some(DeviceBinding::Revoking {
             context: Some(context),
@@ -387,5 +412,34 @@ impl IommuController {
         // Retain the domain through hardware and device-registry publication.
         // Observed addresses alone would allow teardown to race this attach.
         Ok((domain_arc, bus, devfn))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transition_slot;
+
+    #[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+    #[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+    fn admitted_slot_transfers_noncopy_metadata_in_place() {
+        struct Token(u32);
+
+        let mut slots = hashbrown::HashMap::new();
+        assert!(slots.try_reserve(1).is_ok());
+        let capacity = slots.capacity();
+        let first = Token(11);
+        transition_slot(slots.entry(2u8), |previous| {
+            assert!(previous.is_none());
+            first
+        });
+        let mut previous = None;
+        transition_slot(slots.entry(2), |old| {
+            previous = old;
+            Token(23)
+        });
+        assert!(matches!(previous, Some(Token(11))));
+        assert!(matches!(slots.get(&2), Some(Token(23))));
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots.capacity(), capacity);
     }
 }
