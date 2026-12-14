@@ -5,8 +5,8 @@
 
 use crate::error::{Mlx5Error, Mlx5Result};
 use kernel_api::dma::{
-    CpuDmaLease, DmaDeviceAddress, DmaDirection, DmaLeaseError, DmaQueueIdentity,
-    DmaQuiesceWitness, PreparedSharedDmaLease, SharedDmaLease, UnmapFailedDmaLease,
+    CpuDmaLease, DmaDeviceAddress, DmaDirection, DmaQueueIdentity, DmaQuiesceWitness,
+    PreparedSharedDmaLease, SharedDmaLease, UnmapFailedDmaLease,
 };
 
 enum Region {
@@ -16,7 +16,7 @@ enum Region {
         lease: SharedDmaLease,
         address: DmaDeviceAddress,
     },
-    UnmapFailed(UnmapFailedDmaLease, DmaLeaseError),
+    UnmapFailed(UnmapFailedDmaLease),
     Released,
 }
 
@@ -345,10 +345,10 @@ impl<const N: usize> QueueMemory<N> {
     pub(crate) unsafe fn close_quiesced(&mut self) -> Mlx5Result<()> {
         for region in &mut self.regions {
             let owned = core::mem::replace(region, Region::Released);
-            let cpu = match owned {
-                Region::Cpu(cpu) => cpu,
+            let result = match owned {
+                Region::Cpu(cpu) => cpu.close(),
                 Region::Prepared(prepared) => match prepared.abort() {
-                    Ok(cpu) => cpu,
+                    Ok(cpu) => cpu.close(),
                     Err(error) => {
                         let (cause, prepared) = error.into_parts();
                         *region = Region::Prepared(prepared);
@@ -362,7 +362,7 @@ impl<const N: usize> QueueMemory<N> {
                         DmaQuiesceWitness::after_queue_quiesced(self.identity, lease.lease_id())
                     };
                     match lease.quiesce(witness) {
-                        Ok(cpu) => cpu,
+                        Ok(cpu) => cpu.close(),
                         Err(error) => {
                             let (cause, lease) = error.into_parts();
                             *region = Region::Shared { lease, address };
@@ -370,15 +370,14 @@ impl<const N: usize> QueueMemory<N> {
                         }
                     }
                 }
-                Region::UnmapFailed(lease, cause) => {
-                    *region = Region::UnmapFailed(lease, cause);
-                    return Err(Mlx5Error::DmaLease(cause));
-                }
+                // Only resume this lease's final unmap. The queue was already
+                // quiesced and this region must not regain CPU access.
+                Region::UnmapFailed(lease) => lease.retry_close(),
                 Region::Released => continue,
             };
-            if let Err(error) = cpu.close() {
+            if let Err(error) = result {
                 let (cause, failed) = error.into_parts();
-                *region = Region::UnmapFailed(failed, cause);
+                *region = Region::UnmapFailed(failed);
                 return Err(Mlx5Error::DmaLease(cause));
             }
         }
