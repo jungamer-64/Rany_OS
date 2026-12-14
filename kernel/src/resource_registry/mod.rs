@@ -1282,11 +1282,12 @@ unsafe impl NetDevicePort for NetdevPortAdapter {
             log::warn!("network packet translation retirement remains incomplete: {cause:?}");
             kernel_api::error::KapiError::Busy
         })?;
-        let _ = self
+        let retired = self
             .runtime_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        drop(retired);
         Ok(())
     }
 }
