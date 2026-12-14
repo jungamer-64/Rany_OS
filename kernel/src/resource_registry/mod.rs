@@ -321,27 +321,23 @@ impl NvmeNamespaceRegistry {
         owner: DomainId,
         registration: &AbiNvmeNamespaceRegistration,
     ) -> Result<u64, AbiErrorCode> {
+        // Keep the namespace claim exclusive through publication of its handle.
+        let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if entries
+            .values()
+            .any(|entry| entry.info.namespace_id == registration.info.namespace_id)
         {
-            let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
-            if entries
-                .values()
-                .any(|entry| entry.info.namespace_id == registration.info.namespace_id)
-            {
-                return Err(AbiErrorCode::DeviceBusy);
-            }
+            return Err(AbiErrorCode::DeviceBusy);
         }
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                handle,
-                NvmeNamespaceEntry {
-                    owner,
-                    info: registration.info,
-                },
-            );
+        entries.insert(
+            handle,
+            NvmeNamespaceEntry {
+                owner,
+                info: registration.info,
+            },
+        );
         Ok(handle)
     }
 
@@ -1873,7 +1869,16 @@ mod tests {
             registry.unregister(owner_b, handle),
             Err(AbiErrorCode::PermissionDenied)
         );
-        registry.cleanup_owner(owner_a);
+        let other = AbiNvmeNamespaceRegistration::new(AbiNvmeNamespaceInfo {
+            namespace_id: 8,
+            ..registration.info
+        });
+        let next = registry
+            .register(owner_b, &other)
+            .expect("distinct namespace");
+        assert_eq!(next, handle + 1);
+        assert_eq!(registry.cleanup_owner(owner_a), 1);
+        assert_eq!(registry.unregister(owner_b, next), Ok(()));
         assert!(
             registry
                 .entries
