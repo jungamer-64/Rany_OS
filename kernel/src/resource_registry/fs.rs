@@ -47,6 +47,30 @@ impl FileHandleRegistry {
         }
         handles.remove(&id).ok_or(FileHandleError::InvalidHandle)
     }
+
+    fn cleanup_owner(&self, owner: u64) -> kernel_api::KapiResult<usize> {
+        let entries = {
+            let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            // Keep the count stable and reserve before detaching any grants.
+            let count = handles
+                .values()
+                .filter(|entry| entry.owner == owner)
+                .count();
+            let mut removed = alloc::vec::Vec::new();
+            removed
+                .try_reserve_exact(count)
+                .map_err(|_| kernel_api::KapiError::OutOfMemory)?;
+            for (_, entry) in handles.extract_if(.., |_, entry| entry.owner == owner) {
+                removed.push(entry);
+            }
+            removed
+        };
+
+        let count = entries.len();
+        // Grant owners are dropped after releasing the registry lock.
+        drop(entries);
+        Ok(count)
+    }
 }
 
 static FILE_HANDLE_REGISTRY: FileHandleRegistry = FileHandleRegistry::new();
@@ -62,25 +86,30 @@ pub(crate) fn unregister_handle_owned(
     FILE_HANDLE_REGISTRY.unregister_owned(id, caller)
 }
 
-pub(crate) fn cleanup_owner(owner: u64) -> usize {
-    let entries = {
-        let mut handles = FILE_HANDLE_REGISTRY
-            .handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let ids: alloc::vec::Vec<u64> = handles
-            .iter()
-            .filter_map(|(id, entry)| (entry.owner == owner).then_some(*id))
-            .collect();
-        let mut removed = alloc::vec::Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(entry) = handles.remove(&id) {
-                removed.push(entry);
-            }
-        }
-        removed
-    };
+pub(crate) fn cleanup_owner(owner: u64) -> kernel_api::KapiResult<usize> {
+    FILE_HANDLE_REGISTRY.cleanup_owner(owner)
+}
 
-    // Grant owners are dropped after releasing the registry lock.
-    entries.len()
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn file_cleanup_preserves_other_owners_and_repeated_cleanup() {
+    let registry = FileHandleRegistry::new();
+    let register = |owner| registry.register(FileHandleEntry { token: None, owner });
+    let first = register(101);
+    let other = register(102);
+    let last = register(101);
+
+    assert_eq!(registry.cleanup_owner(101), Ok(2));
+    assert_eq!(registry.cleanup_owner(101), Ok(0));
+    for id in [first, last] {
+        assert!(matches!(
+            registry.unregister_owned(id, 101),
+            Err(FileHandleError::InvalidHandle)
+        ));
+    }
+    assert!(matches!(
+        registry.unregister_owned(other, 101),
+        Err(FileHandleError::PermissionDenied)
+    ));
+    assert_eq!(registry.cleanup_owner(102), Ok(1));
 }

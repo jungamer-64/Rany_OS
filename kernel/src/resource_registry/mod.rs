@@ -1545,7 +1545,7 @@ pub(crate) fn cleanup_owner_domain(
     };
     ipc::exchange::cleanup(owner).map_err(cleanup_error)?;
     Ok(OwnerCleanupStats {
-        files: fs::cleanup_owner(owner.as_u64()),
+        files: fs::cleanup_owner(owner.as_u64()).map_err(cleanup_error)?,
         channels,
         dma,
         direct_blocks: direct_block::cleanup_owner(owner.as_u64()).map_err(cleanup_error)?,
