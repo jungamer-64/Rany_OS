@@ -4,9 +4,12 @@
 //! Internal socket state and protocol-specific entries.
 
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 use core::task::Waker;
 
+use crate::net::l3::igmp::MAX_MULTICAST_GROUPS;
+use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l4::tcp::TcpStats;
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId, SocketResult};
 use crate::net::runtime::manager::NetIfId;
@@ -347,6 +350,8 @@ impl UdpWaiters {
 
 pub(crate) struct UdpSocketEntry {
     pub state: UdpSocketState,
+    // Sole receive authority, read under this socket's lock on every CPU.
+    multicast: Vec<(NetIfId, Ipv4Address)>,
     pub pending_packets: VecDeque<ReceivedDatagram>,
     pub(super) waiters: UdpWaiters,
     next_waiter: u64,
@@ -377,6 +382,7 @@ impl UdpSocketEntry {
         Self {
             state,
             pending_packets: VecDeque::with_capacity(16),
+            multicast: Vec::new(),
             send_ttl: 64,
             waiters: UdpWaiters::default(),
             next_waiter: 0,
@@ -565,6 +571,64 @@ impl SocketState {
     #[inline]
     pub fn is_udp_bound(&self) -> bool {
         matches!(self.udp_state(), Some(UdpSocketState::Bound))
+    }
+
+    pub(crate) fn is_multicast_member(&self, if_id: NetIfId, group: Ipv4Address) -> bool {
+        self.is_udp_bound()
+            && self.scope.matches_if(if_id)
+            && self.multicast_link(group) == Some(if_id)
+    }
+
+    pub(crate) fn multicast_link(&self, group: Ipv4Address) -> Option<NetIfId> {
+        self.udp()?
+            .multicast
+            .iter()
+            .find_map(|&(id, joined)| (group == joined).then_some(id))
+    }
+
+    /// The bootstrap stack reserves its reverse index and admits IGMP before
+    /// publishing the receive permission. No fallible work follows admission.
+    pub(crate) fn admit_multicast(
+        &mut self,
+        if_id: NetIfId,
+        group: Ipv4Address,
+        admit: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(udp) = self.udp_mut() else {
+            return false;
+        };
+        if udp.multicast.len() >= MAX_MULTICAST_GROUPS
+            || udp.multicast.try_reserve(1).is_err()
+            || !admit()
+        {
+            return false;
+        }
+        udp.multicast.push((if_id, group));
+        true
+    }
+
+    pub(crate) fn revoke_multicast(&mut self, if_id: NetIfId, group: Ipv4Address) -> bool {
+        let Some(udp) = self.udp_mut() else {
+            return false;
+        };
+        let Some(index) = udp
+            .multicast
+            .iter()
+            .position(|&entry| entry == (if_id, group))
+        else {
+            return false;
+        };
+        udp.multicast.swap_remove(index);
+        true
+    }
+
+    pub(super) fn clear_multicast(&mut self) -> bool {
+        let Some(udp) = self.udp_mut() else {
+            return false;
+        };
+        let subscribed = !udp.multicast.is_empty();
+        udp.multicast.clear();
+        subscribed
     }
 
     #[inline]
@@ -766,7 +830,7 @@ mod tests {
 
         let peer = EndpointAddr::new([192, 0, 2, 2], 4567);
         socket
-            .deliver_udp_payload(if_id, peer, 63, UdpPayload::Empty)
+            .deliver_udp_payload(if_id, None, peer, 63, UdpPayload::Empty)
             .unwrap();
         assert!(matches!(
             first.as_mut().poll(&mut cx),

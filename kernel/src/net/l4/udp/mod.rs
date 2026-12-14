@@ -334,8 +334,9 @@ impl UdpEndpoint {
             .map(|(if_id, addr, ttl, payload)| (if_id, udp_addr_from_socket(addr), ttl, payload))
     }
 
-    /// The stack associates each joined group with this endpoint until
-    /// leave or close. Cancellation after enqueue does not undo a join.
+    /// Admit IPv4 multicast UDP on this endpoint for the joined group and
+    /// interface until leave or close. A leave does not discard datagrams
+    /// already queued. Cancellation after enqueue does not undo a join.
     pub fn join_multicast_group(&self, group: Ipv4Address) -> impl Future<Output = bool> {
         let runtime = self.runtime;
         let owner = self.socket.socket_id();
@@ -472,6 +473,7 @@ mod tests {
             socket
                 .deliver_udp_payload(
                     if_id,
+                    None,
                     peer,
                     63,
                     UdpPayload::Data(PacketPayload::try_single(packet).unwrap()),
@@ -640,6 +642,98 @@ mod datagram_tests {
         let (received_if, source, ttl, body) = socket.try_recv_udp_payload().unwrap();
         assert_eq!((received_if, source.port(), ttl), (if_id, 12345, 255));
         assert!(matches!(body, UdpPayload::Empty));
+
+        // IPv6 multicast is independent of IPv4 subscriptions. Same source
+        // and ports as above, with the checksum for destination ff02::fb.
+        let dst = Ipv6Address::new([0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb]);
+        let bytes = [0x30, 0x39, 0x1f, 0x90, 0, 8, 0x82, 0x5c];
+        let payload = PacketPayload::try_single(packet_fixture_with_data(&bytes)).unwrap();
+        let window = crate::net::payload::OwnedPayloadBounds::checked(&payload, 0, 8)
+            .unwrap()
+            .take_from(payload)
+            .unwrap();
+        let result = UdpProcessor::process_window_v6_on(runtime, if_id, window, v6(2), dst, 255);
+        assert_eq!(result.map_err(|(error, _)| error), Ok(()));
+        assert!(matches!(
+            socket.try_recv_udp_payload(),
+            Ok((_, _, _, UdpPayload::Empty))
+        ));
+    }
+
+    #[test]
+    fn ipv4_multicast_delivery_tracks_socket_group_and_ingress() {
+        use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+        use crate::net::runtime::stack::{NetworkConfig, NetworkStack};
+        let runtime = runtime_fixture();
+        manager::init_network_manager_in(runtime);
+        let add = |name| {
+            let id =
+                manager::register_interface_in(runtime, name, PrimaryPreference::Auto).unwrap();
+            manager::set_interface_config_in(runtime, id, NetworkConfig::default()).unwrap();
+            manager::set_interface_link_state_in(runtime, id, LinkState::Up).unwrap();
+            id
+        };
+        let a = add("first");
+        let b = add("second");
+        let mut control = NetworkStack::new_in(runtime);
+        control.refresh_interface_topology();
+        let any = UdpEndpoint::bind_in(runtime, InterfaceScope::Any, 5354, None).unwrap();
+        let pinned = UdpEndpoint::bind_in(runtime, InterfaceScope::Pinned(a), 5353, None).unwrap();
+        let other = UdpEndpoint::bind_in(runtime, InterfaceScope::Pinned(b), 5353, None).unwrap();
+        let mdns = Ipv4Address::new([224, 0, 0, 251]);
+        let ingress = |link, dst, port: u16, empty| {
+            let mut bytes = [0x30, 0x39, 0, 0, 0, 9, 0, 0, 42];
+            bytes[2..4].copy_from_slice(&port.to_be_bytes());
+            if empty {
+                bytes[5] = 8;
+            }
+            let len = usize::from(bytes[5]);
+            let packet =
+                PacketPayload::try_single(packet_fixture_with_data(&bytes[..len])).unwrap();
+            let window = crate::net::payload::OwnedPayloadBounds::checked(&packet, 0, len)
+                .unwrap()
+                .take_from(packet)
+                .unwrap();
+            // RX has only the runtime, never the bootstrap stack's local IGMP table.
+            UdpProcessor::process_window_on(
+                runtime,
+                link,
+                window,
+                Ipv4Address::new([192, 0, 2, 2]),
+                dst,
+                255,
+            )
+            .map_err(|(reason, _)| reason)
+        };
+        let rejected = Err(UdpResult::DeliveryRejected);
+        let owner = pinned.socket.socket_id();
+        assert!(control.join_multicast_group_on(owner, a, mdns, 1));
+        assert_eq!(ingress(a, mdns, 5354, false), rejected);
+        assert_eq!(ingress(b, mdns, 5353, true), rejected);
+        assert!(other.try_recv().is_none());
+        assert!(control.join_multicast_group_on(any.socket.socket_id(), a, mdns, 2));
+        assert_eq!(ingress(b, mdns, 5354, false), rejected);
+        assert_eq!(
+            ingress(a, Ipv4Address::new([224, 0, 0, 1]), 5354, true),
+            rejected
+        );
+        assert!(any.try_recv().is_none());
+        assert_eq!(ingress(a, mdns, 5353, false), Ok(()));
+        assert!(control.leave_multicast_group(owner, mdns));
+        assert_eq!(ingress(a, mdns, 5353, false), rejected);
+        let (link, _, ttl, UdpPayload::Data(body)) = pinned.try_recv().unwrap() else {
+            panic!("leave must preserve the previously admitted packet");
+        };
+        assert_eq!((link, ttl), (a, 255));
+        assert_eq!(body.segments()[0].data(), &[42]);
+        assert!(pinned.try_recv().is_none());
+        assert_eq!(ingress(a, mdns, 5354, true), Ok(()));
+        assert!(matches!(any.try_recv(), Some((_, _, _, UdpPayload::Empty))));
+        assert_eq!(ingress(a, Ipv4Address::new([255; 4]), 5353, true), Ok(()));
+        assert!(matches!(
+            pinned.try_recv(),
+            Some((_, _, _, UdpPayload::Empty))
+        ));
     }
 
     #[test]
@@ -648,6 +742,7 @@ mod datagram_tests {
         let deliver = || {
             socket.deliver_udp_payload(
                 NetIfId(2),
+                None,
                 EndpointAddr::new([192, 0, 2, 2], 12345),
                 64,
                 UdpPayload::Empty,
@@ -703,6 +798,7 @@ mod datagram_tests {
         socket
             .deliver_udp_payload(
                 NetIfId(3),
+                None,
                 EndpointAddr::new([192, 0, 2, 2], 80),
                 63,
                 UdpPayload::Data(

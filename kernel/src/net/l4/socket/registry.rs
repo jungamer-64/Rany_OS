@@ -4,7 +4,7 @@
 //! Socket registry indexed by protocol-specific lookup tables.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::task::{Poll, Waker};
 use kernel_api::resource::net::ReceiveRetentionBudget;
 
@@ -488,10 +488,21 @@ pub(crate) struct SocketRegistry {
     udp_ports: PoisonRwLock<UdpBindings>,
     raw_scopes: PoisonRwLock<RawScopeTable>,
     next_socket_id: AtomicU32,
+    multicast_retirements: AtomicU64,
     retention: ReceiveRetentionBudget,
 }
 
 impl SocketRegistry {
+    pub(crate) fn multicast_retirements(&self) -> u64 {
+        self.multicast_retirements.load(Ordering::Acquire)
+    }
+
+    fn retire_multicast(&self, state: &mut SocketState) {
+        if state.clear_multicast() {
+            self.multicast_retirements.fetch_add(1, Ordering::Release);
+        }
+    }
+
     pub(crate) const fn retention(&self) -> &ReceiveRetentionBudget {
         &self.retention
     }
@@ -503,6 +514,7 @@ impl SocketRegistry {
             udp_ports: PoisonRwLock::new(UdpBindings::new()),
             raw_scopes: PoisonRwLock::new(RawScopeTable::new()),
             next_socket_id: AtomicU32::new(1),
+            multicast_retirements: AtomicU64::new(0),
             retention: ReceiveRetentionBudget::new(super::RX_SOCKET_RETENTION_LIMIT),
         }
     }
@@ -622,6 +634,7 @@ impl SocketRegistry {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove_socket(socket_id);
             } else if state.is_udp() {
+                self.retire_multicast(&mut state);
                 self.udp_ports
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -667,7 +680,12 @@ impl SocketRegistry {
         let sockets = self.sockets.read().unwrap_or_else(|e| e.into_inner());
         let record = sockets.get(socket_id)?;
         let mut state = record.state.lock().unwrap_or_else(|e| e.into_inner());
-        Some(f(&mut state))
+        let result = f(&mut state);
+        // Close may precede unregister or fail to enqueue its cleanup command.
+        if state.is_udp() && !state.is_udp_bound() {
+            self.retire_multicast(&mut state);
+        }
+        Some(result)
     }
 
     /// A successful bind admits one record for both IP families. Rejection

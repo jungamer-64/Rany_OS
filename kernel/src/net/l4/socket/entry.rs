@@ -4,6 +4,7 @@
 //! Socket value handle backed by registry-owned socket state.
 
 use super::state::UdpWaiterId;
+use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l4::udp::UdpPayload;
 use core::task::{Poll, Waker};
 
@@ -251,9 +252,10 @@ impl Socket {
         }
     }
 
-    pub fn deliver_udp_payload(
+    pub(crate) fn deliver_udp_payload(
         &self,
         if_id: NetIfId,
+        ipv4_group: Option<Ipv4Address>,
         addr: EndpointAddr,
         ttl: u8,
         payload: UdpPayload,
@@ -263,6 +265,14 @@ impl Socket {
             .with_inner_mut(|inner| {
                 if !inner.is_udp_bound() {
                     return Err(EndpointError::NotConnected);
+                }
+                // Serialize receive admission with join/leave, before retaining
+                // backing or taking waiters. Host IGMP membership (including
+                // all-hosts) is not a subscription for every UDP port.
+                if let Some(group) = ipv4_group
+                    && !inner.is_multicast_member(if_id, group)
+                {
+                    return Err(EndpointError::PermissionDenied);
                 }
                 let Some(udp) = inner.udp_mut() else {
                     return Err(EndpointError::InvalidArgument);

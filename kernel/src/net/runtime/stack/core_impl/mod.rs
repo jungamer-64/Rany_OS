@@ -607,6 +607,7 @@ impl NetworkStack {
             runtime,
             interfaces: BTreeMap::new(),
             multicast: Vec::new(),
+            multicast_retirements_seen: 0,
             applied_topology_revision:
                 crate::net::runtime::manager::InterfaceTopologyRevision::INITIAL,
             transmit_fn: crate::net::runtime::bridge::transmit_from_stack_in,

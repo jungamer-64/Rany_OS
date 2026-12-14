@@ -400,7 +400,7 @@ fn send_header_only_datagram(
     endpoint.set_ttl(255);
     let socket = crate::net::l4::socket::find_udp_by_port_in(runtime, 42555, if_id).unwrap();
     socket
-        .deliver_udp_payload(if_id, remote, 63, UdpPayload::Empty)
+        .deliver_udp_payload(if_id, None, remote, 63, UdpPayload::Empty)
         .unwrap();
     assert!(matches!(
         endpoint.try_recv(),
@@ -775,7 +775,7 @@ fn full_udp_queue_counts_local_drops(
     let source = crate::net::l4::EndpointAddr::new_v6(src.octets(), 30_000);
     for _ in 0..RX_SOCKET_RETENTION_LIMIT {
         socket
-            .deliver_udp_payload(if_id, source, 63, UdpPayload::Empty)
+            .deliver_udp_payload(if_id, None, source, 63, UdpPayload::Empty)
             .unwrap();
     }
     let window = |bytes: &[u8]| {

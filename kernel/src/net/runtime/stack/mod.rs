@@ -259,9 +259,9 @@ pub struct NetworkStack {
     runtime: NetRuntimeHandle,
     /// Per-core protocol state derived from the manager-owned configurations.
     interfaces: BTreeMap<NetIfId, InterfaceStackState>,
-    // The bootstrap stack alone receives membership commands. Socket
-    // subscriptions outlive a temporary loss of per-link wire state.
+    // Bootstrap-only reverse index of socket-owned receive permissions.
     multicast: Vec<MulticastMembership>,
+    multicast_retirements_seen: u64,
     /// Manager topology revision fully reconciled into this core-local replica.
     applied_topology_revision: crate::net::runtime::manager::InterfaceTopologyRevision,
     /// Primary interface copied only as part of an atomic topology reconciliation.

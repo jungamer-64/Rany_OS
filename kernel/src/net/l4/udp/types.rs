@@ -87,6 +87,7 @@ impl UdpProcessor {
             if_id,
             packet,
             ttl,
+            dst_ip.is_multicast().then_some(dst_ip),
             |port| EndpointAddr::new(src_ip.octets(), port),
             |segment, length, checksum| {
                 checksum == 0
@@ -111,6 +112,7 @@ impl UdpProcessor {
             if_id,
             packet,
             hop_limit,
+            None,
             |port| EndpointAddr::new_v6(src_ip.octets(), port),
             |segment, length, checksum| {
                 checksum != 0
@@ -136,6 +138,7 @@ impl UdpProcessor {
         if_id: NetIfId,
         packet: OwnedPayloadWindow,
         ttl: u8,
+        ipv4_group: Option<Ipv4Address>,
         source_endpoint: impl FnOnce(u16) -> EndpointAddr,
         checksum_valid: impl FnOnce(PayloadSpanRef<'_>, u16, u16) -> bool,
     ) -> Result<(), (UdpResult, PacketPayload)> {
@@ -163,14 +166,14 @@ impl UdpProcessor {
         let source = source_endpoint(u16::from_be_bytes([header[0], header[1]]));
         if data_len == 0 {
             return endpoint
-                .deliver_udp_payload(if_id, source, ttl, UdpPayload::Empty)
+                .deliver_udp_payload(if_id, ipv4_group, source, ttl, UdpPayload::Empty)
                 .map_err(|_| (UdpResult::DeliveryRejected, packet.into_original_payload()));
         }
         let data = packet
             .try_into_subpayload(UdpHeader::SIZE, data_len)
             .map_err(|error| (UdpResult::Invalid, error.into_owner()))?;
         endpoint
-            .deliver_udp_payload(if_id, source, ttl, UdpPayload::Data(data))
+            .deliver_udp_payload(if_id, ipv4_group, source, ttl, UdpPayload::Data(data))
             .map_err(|(_, payload)| match payload {
                 UdpPayload::Data(owner) => (UdpResult::DeliveryRejected, owner),
                 UdpPayload::Empty => unreachable!("rejection returns the original data owner"),
