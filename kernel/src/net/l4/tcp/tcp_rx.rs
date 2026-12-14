@@ -519,6 +519,16 @@ pub(crate) fn process_tcp_window_on(
     );
 }
 
+// Header prediction skips the SACK scoreboard. When SACK is negotiated,
+// only bypass option processing if there cannot be any SACK blocks.
+fn options_allow_fast_path(sack_enabled: bool, options: &[u8]) -> bool {
+    use super::window_scale::tcp_option_kind::{NOP, TIMESTAMP};
+
+    !sack_enabled
+        || options.is_empty()
+        || (options.len() == 12 && options.starts_with(&[NOP, NOP, TIMESTAMP, 10]))
+}
+
 fn process_parsed_tcp_segment(
     runtime: NetRuntimeHandle,
     local: EndpointAddr,
@@ -546,6 +556,7 @@ fn process_parsed_tcp_segment(
         let can_try_fast_path = tcb.state == TcpConnectionState::Established
             && header.seq_num == tcb.rcv_nxt
             && payload_len > 0
+            && options_allow_fast_path(tcb.sack_enabled, options)
             && (base_flags == tcp_flags::ACK || base_flags == (tcp_flags::ACK | tcp_flags::PSH));
         if can_try_fast_path {
             let payload = data_payload
@@ -2105,6 +2116,27 @@ fn passive_open_reset_releases_only_the_handshake() {
     assert_eq!(
         listener.with_inner(|inner| inner.tcp_state()),
         Some(Some(TcpSocketState::Listening))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn piggybacked_sack_requires_scoreboard_processing() {
+    let timestamp = [1, 1, 8, 10, 0, 0, 0, 5, 0, 0, 0, 3];
+    let sack = [1, 1, 5, 10, 0, 0, 0, 20, 0, 0, 0, 30];
+    let mut combined = [0; 24];
+    combined[..12].copy_from_slice(&timestamp);
+    combined[12..].copy_from_slice(&sack);
+
+    assert!(options_allow_fast_path(true, &[]));
+    assert!(options_allow_fast_path(true, &timestamp));
+    assert!(!options_allow_fast_path(true, &sack));
+    assert!(!options_allow_fast_path(true, &combined));
+    assert_eq!(
+        TcpOptionParser::new(&combined)
+            .find_sack_blocks()
+            .as_deref(),
+        Some(&[(20, 30)][..])
     );
 }
 
