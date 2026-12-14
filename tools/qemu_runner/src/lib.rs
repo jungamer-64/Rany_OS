@@ -228,6 +228,7 @@ pub enum RunError {
         log_path: Box<PathBuf>,
         qemu_stderr_path: Box<PathBuf>,
     },
+    UnexpectedPanic(Box<RunReport>),
     ProfileFailed(Box<RunReport>),
 }
 
@@ -279,6 +280,13 @@ impl fmt::Display for RunError {
                 "full-boot profile timed out after {timeout_secs}s (serial log: {}, qemu stderr log: {})",
                 log_path.display(),
                 qemu_stderr_path.display()
+            ),
+            Self::UnexpectedPanic(report) => write!(
+                f,
+                "full-boot profile '{}' halted on kernel panic (serial log: {}, qemu stderr log: {})",
+                report.profile,
+                report.log_path.display(),
+                report.qemu_stderr_path.display()
             ),
             Self::ProfileFailed(report) => write!(
                 f,
@@ -1254,6 +1262,32 @@ fn make_report(
     }
 }
 
+fn unexpected_panic(config: &RunConfig, log_path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    // Expected fatal tests validate their own complete, case-specific reports.
+    if config.profile == "fatal" {
+        return false;
+    }
+    // Bound polling cost independently of the amount of earlier guest output.
+    let read_tail = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(log_path)?;
+        let len = file.metadata()?.len();
+        let start = len.saturating_sub(16 * 1024);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        file.take(len - start).read_to_end(&mut tail)?;
+        Ok(tail)
+    };
+    let Ok(tail) = read_tail() else {
+        return false;
+    };
+    let output = String::from_utf8_lossy(&tail);
+    let mut lines = output.lines();
+    lines.any(|line| line == "!!! KERNEL PANIC DETECTED !!!")
+        && lines.any(|line| line == "[PANIC] Halting reporting CPU")
+}
+
 fn observed_fatal_report(config: &RunConfig, log_path: &Path) -> bool {
     if config.profile != "fatal" {
         return false;
@@ -1405,6 +1439,24 @@ fn poll_qemu(
         let serial_complete = serial_probe.as_ref().is_some_and(SerialProbe::is_complete);
         let fatal_complete = observed_fatal_report(config, &log_path);
         let status = child.try_wait();
+        if let Ok(exit) = &status
+            && unexpected_panic(config, &log_path)
+        {
+            let status = if let Some(status) = exit {
+                *status
+            } else {
+                child.kill().map_err(RunError::QemuLaunch)?;
+                child.wait().map_err(RunError::QemuLaunch)?
+            };
+            return Err(RunError::UnexpectedPanic(Box::new(make_report(
+                config.profile.clone(),
+                artifact_path,
+                log_path,
+                qemu_stderr_path,
+                status.code().unwrap_or(-1),
+                start.elapsed(),
+            ))));
+        }
         if let Some(started) = boot_started
             && std::fs::read(&log_path).is_ok_and(|serial| {
                 let marker = b"[boot] BOOT COMPLETE!";
@@ -1684,6 +1736,49 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_panic_fails_normal_profile_and_preserves_diagnostics() {
+        let log = std::env::temp_dir().join(format!(
+            "exorust-qemu-unexpected-panic-{}.log",
+            std::process::id()
+        ));
+        let config = RunConfig::for_profile("network");
+        let header = "!!! KERNEL PANIC DETECTED !!!\r\n";
+        let halt = "[PANIC] Halting reporting CPU\r\n";
+        for partial in [header, halt, &format!("{halt}{header}")] {
+            std::fs::write(&log, partial).unwrap();
+            assert!(!unexpected_panic(&config, &log));
+        }
+        let serial = format!(
+            "{}{header}panic details\r\n{halt}",
+            "x".repeat(20000) + "\n"
+        );
+        std::fs::write(&log, &serial).unwrap();
+        assert!(!unexpected_panic(&RunConfig::for_profile("fatal"), &log));
+        #[cfg(windows)]
+        let child = Command::new("cmd").args(["/C", "exit", "33"]).spawn();
+        #[cfg(not(windows))]
+        let child = Command::new("sh").args(["-c", "exit 33"]).spawn();
+        let result = poll_qemu(
+            &config,
+            "test-image".into(),
+            log.clone(),
+            "test-stderr".into(),
+            child.unwrap(),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), serial);
+        std::fs::remove_file(&log).unwrap();
+        assert!(matches!(
+            result,
+            Err(RunError::UnexpectedPanic(report))
+                if report.log_path == log && report.artifact_path == Path::new("test-image")
+                    && report.qemu_stderr_path == Path::new("test-stderr")
+        ));
+    }
 
     #[test]
     fn serial_diagnostics_cannot_override_the_guest_exit_status() {

@@ -302,6 +302,20 @@ fn register_test_port(
     driver: Box<dyn NetDevicePort>,
     primary_policy: PrimaryPortPolicy,
 ) -> Result<NetIfId, NetPortRegistrationError> {
+    // The panic reporter cannot format the dynamic error embedded by expect().
+    try_register_test_port(runtime, index, driver, primary_policy).inspect_err(|error| {
+        log::error!(
+            "[kernel-test] register_port index={index} policy={primary_policy:?} error={error:?}"
+        );
+    })
+}
+
+fn try_register_test_port(
+    runtime: NetRuntimeHandle,
+    index: u16,
+    driver: Box<dyn NetDevicePort>,
+    primary_policy: PrimaryPortPolicy,
+) -> Result<NetIfId, NetPortRegistrationError> {
     let info = NetDeviceInfo {
         port_id: test_port_id(index),
         driver_name: "fake",
@@ -527,7 +541,7 @@ fn register_port_rolls_back_device_state_when_driver_start_fails(runtime: NetRun
     let (_state, driver) = fake_driver_with_start_error("start-fail", "start failed");
 
     assert_eq!(
-        register_test_port(runtime, 88, driver, PrimaryPortPolicy::Never),
+        try_register_test_port(runtime, 88, driver, PrimaryPortPolicy::Never),
         Err(NetPortRegistrationError::Released("start failed"))
     );
     assert_eq!(lookup_if_by_port_id_in(runtime, test_port_id(88)), None);
@@ -548,7 +562,7 @@ fn failed_start_retains_owned_interface_until_shutdown_acknowledges(runtime: Net
         start_error: Some("start failed"),
         stop_error: Some(kernel_api::error::KapiError::Busy),
     });
-    let result = register_test_port(runtime, 84, driver, PrimaryPortPolicy::Never);
+    let result = try_register_test_port(runtime, 84, driver, PrimaryPortPolicy::Never);
     let if_id = lookup_if_by_port_id_in(runtime, test_port_id(84))
         .expect("failed shutdown retains the owned index");
     assert_eq!(
