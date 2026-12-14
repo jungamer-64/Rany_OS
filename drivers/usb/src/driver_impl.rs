@@ -87,8 +87,11 @@ impl Driver for UsbDriverWrapper {
     }
 
     fn start(&mut self) -> KapiResult<()> {
-        let UsbDriverState::Prepared(controller) = &mut self.state else {
-            return Err(KapiError::Busy);
+        let controller = match &mut self.state {
+            UsbDriverState::Prepared(controller) => controller,
+            // A halted instance can retire, but no pending work can prepare it again.
+            UsbDriverState::Halted(_) => return Err(KapiError::NotSupported),
+            _ => return Err(KapiError::Busy),
         };
         let unique = Arc::get_mut(controller).ok_or(KapiError::Busy)?;
         if let Err(cause) = unique.init() {

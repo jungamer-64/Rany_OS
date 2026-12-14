@@ -13,6 +13,7 @@ use kernel_api::abi::driver::{
 };
 use kernel_api::driver::Driver;
 use kernel_api::driver::DriverType;
+use kernel_api::{KapiError, KapiResult};
 
 use crate::driver_impl::UsbDriverWrapper;
 
@@ -46,13 +47,20 @@ extern "C" fn usb_probe(ctx: *mut DriverContext) -> i32 {
     })
 }
 
+fn start_status(result: Option<KapiResult<()>>) -> i32 {
+    use kernel_api::abi::driver::AbiError;
+
+    match result {
+        Some(Ok(())) => AbiError::Success as i32,
+        Some(Err(KapiError::NotSupported)) => AbiError::NotSupported as i32,
+        _ => AbiError::Error as i32,
+    }
+}
+
 /// Start function for USB driver.
 extern "C" fn usb_start(_ctx: *mut DriverContext) -> i32 {
     kernel_api::abi::driver::invoke_cell(kernel_api::abi::driver::AbiError::IoError as i32, || {
-        match with_usb_driver(|driver| driver.start()) {
-            Some(Ok(())) => 0,
-            _ => -1,
-        }
+        start_status(with_usb_driver(|driver| driver.start()))
     })
 }
 
@@ -156,4 +164,20 @@ pub fn standalone_driver_vtable() -> *const DriverVTable {
 #[unsafe(export_name = "_exorust_driver_entry")]
 pub extern "C" fn _exorust_driver_entry() -> *const DriverVTable {
     kernel_api::abi::driver::invoke_cell(core::ptr::null(), || standalone_driver_vtable())
+}
+
+#[cfg(test)]
+#[test]
+fn start_status_preserves_unsupported_restart_and_other_codes() {
+    use kernel_api::abi::driver::AbiError;
+
+    assert_eq!(start_status(Some(Ok(()))), 0);
+    let status = start_status(Some(Err(KapiError::NotSupported)));
+    assert_eq!(
+        AbiError::from_raw(status).into_result(),
+        Err(KapiError::NotSupported)
+    );
+    assert_eq!(start_status(Some(Err(KapiError::Busy))), -1);
+    assert_eq!(start_status(Some(Err(KapiError::Timeout))), -1);
+    assert_eq!(start_status(None), -1);
 }
