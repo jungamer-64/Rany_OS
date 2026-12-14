@@ -34,6 +34,7 @@ struct Binding {
 
 struct Exchange {
     xid: [u8; 3],
+    started_at: u64,
     last_attempt: u64,
     attempts: u32,
 }
@@ -42,11 +43,16 @@ impl Exchange {
     fn begin(now: u64) -> Result<Self, &'static str> {
         let random = crate::net::security::tls::crypto::generate_random()
             .map_err(|_| "Secure DHCPv6 XID entropy unavailable")?;
-        Ok(Self {
-            xid: [random[0], random[1], random[2]],
+        Ok(Self::with_xid([random[0], random[1], random[2]], now))
+    }
+
+    fn with_xid(xid: [u8; 3], now: u64) -> Self {
+        Self {
+            xid,
+            started_at: now,
             last_attempt: now,
             attempts: 0,
-        })
+        }
     }
 
     fn due(&self, now: u64, jitter_seed: u8, initial: u64, maximum: u64) -> bool {
@@ -258,6 +264,11 @@ impl DhcpV6Client {
             // servers, the search list and SOL_MAX_RT in a single top-level ORO.
             option(bytes, &mut offset, 6, &[0, 23, 0, 24, 0, 82]);
         }
+        // RFC 9915 §21.9: hundredths of a second since the first attempt
+        // in this exchange, not since the previous retransmission.
+        let elapsed_ms = exchange.last_attempt.saturating_sub(exchange.started_at);
+        let elapsed = u16::try_from(elapsed_ms / 10).unwrap_or(u16::MAX);
+        option(bytes, &mut offset, 8, &elapsed.to_be_bytes());
         offset
     }
 
@@ -462,6 +473,12 @@ pub(crate) mod tests {
     const OTHER_ID: [u8; 6] = [0, 3, 0, 1, 2, 4];
     const XID: [u8; 3] = [1, 2, 3];
     const ORO: [u8; 10] = [0, 6, 0, 6, 0, 23, 0, 24, 0, 82];
+    const INITIAL_ELAPSED: [u8; 6] = [0, 8, 0, 2, 0, 0];
+
+    fn assert_initial_options(options: &[u8]) {
+        assert_eq!(&options[..ORO.len()], &ORO);
+        assert_eq!(&options[ORO.len()..], &INITIAL_ELAPSED);
+    }
 
     fn payload(bytes: &[u8]) -> PacketPayload {
         #[cfg(all(test, any(feature = "std", target_os = "linux")))]
@@ -477,11 +494,7 @@ pub(crate) mod tests {
     }
 
     fn exchange() -> Exchange {
-        Exchange {
-            xid: XID,
-            last_attempt: 0,
-            attempts: 0,
-        }
+        Exchange::with_xid(XID, 0)
     }
 
     fn interface() -> DhcpV6Client {
@@ -606,9 +619,38 @@ pub(crate) mod tests {
         let mut bytes = [0; 256];
         let len = client.encode(&mut bytes, &exchange(), &ClientMessage::Solicit);
         assert_eq!(&bytes[..4], &[1, 1, 2, 3]);
-        assert_eq!(len, 44);
+        assert_eq!(len, 50);
         assert_eq!(&bytes[22..26], &client.iaid.to_be_bytes());
-        assert_eq!(&bytes[34..len], &ORO);
+        assert_initial_options(&bytes[34..len]);
+    }
+
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    #[test]
+    fn elapsed_time_is_cumulative_in_centiseconds_and_saturates() {
+        let client = interface();
+        let start = 12_345;
+        let mut tx = Exchange::with_xid(XID, start);
+        let check = |exchange: &Exchange, expected: u16| {
+            let mut bytes = [0; 256];
+            let len = client.encode(&mut bytes, exchange, &ClientMessage::Solicit);
+            assert_eq!(&bytes[1..4], &exchange.xid);
+            assert_eq!(&bytes[34..44], &ORO);
+            let [hi, lo] = expected.to_be_bytes();
+            assert_eq!(&bytes[44..len], &[0, 8, 0, 2, hi, lo]);
+        };
+        check(&tx, 0);
+        for (ms, centiseconds) in [
+            (9, 0),
+            (10, 1),
+            (3_019, 301),
+            (655_349, 65_534),
+            (655_350, 65_535),
+            (655_360, 65_535),
+        ] {
+            tx.attempted(start + ms);
+            check(&tx, centiseconds);
+        }
+        check(&Exchange::with_xid([4, 5, 6], tx.last_attempt), 0);
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -654,8 +696,8 @@ pub(crate) mod tests {
         assert_eq!(&bytes[..4], &[3, 1, 2, 3]);
         assert_eq!(&bytes[18..28], &[0, 2, 0, 6, 0, 3, 0, 1, 2, 3]);
         assert_eq!(&bytes[48..64], ADDRESS.as_bytes());
-        assert_eq!(len, 82);
-        assert_eq!(&bytes[72..len], &ORO);
+        assert_eq!(len, 88);
+        assert_initial_options(&bytes[72..len]);
     }
 
     #[cfg(all(test, any(feature = "std", target_os = "linux")))]
@@ -671,9 +713,9 @@ pub(crate) mod tests {
             &exchange(),
             &ClientMessage::Request(&server, ADDRESS),
         );
-        assert_eq!(len, 206);
+        assert_eq!(len, 212);
         assert_eq!(&bytes[22..152], &id);
-        assert_eq!(&bytes[196..len], &ORO);
+        assert_initial_options(&bytes[196..len]);
     }
 
     #[cfg(all(test, any(feature = "std", target_os = "linux")))]
@@ -954,15 +996,16 @@ pub(crate) mod tests {
         let len = client.encode(&mut bytes, &exchange(), &renew);
         assert_eq!(bytes[0], 5);
         assert_eq!(&bytes[22..28], &SERVER_ID);
-        assert_eq!(&bytes[72..len], &ORO);
+        assert_initial_options(&bytes[72..len]);
         let len = client.encode(&mut bytes, &exchange(), &rebind);
         assert_eq!(bytes[0], 6);
         assert_eq!(&bytes[18..22], &[0, 3, 0, 40]);
-        assert_eq!(&bytes[62..len], &ORO);
+        assert_initial_options(&bytes[62..len]);
         let len = client.encode(&mut bytes, &exchange(), &ClientMessage::Release(&binding));
         assert_eq!(bytes[0], 8);
         assert_eq!(&bytes[22..28], &SERVER_ID);
         assert_eq!(&bytes[48..64], ADDRESS.as_bytes());
-        assert_eq!(len, 72);
+        assert_eq!(len, 78);
+        assert_eq!(&bytes[72..len], &INITIAL_ELAPSED);
     }
 }
