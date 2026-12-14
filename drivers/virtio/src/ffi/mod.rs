@@ -127,7 +127,7 @@ mod exports {
         type: VirtioCell,
         constructor: VirtioCell::new(),
         name: || b"virtio",
-        driver_type: DriverType::Other,
+        driver_type: kernel_api::abi::driver::AbiDriverType::Unknown,
         version: kernel_api::abi::driver::pack_version(0, 1, 0)
     }
 }

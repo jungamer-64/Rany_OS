@@ -878,7 +878,7 @@ mod exports {
         type: NvmeCell,
         constructor: NvmeCell::new(),
         name: || b"nvme",
-        driver_type: DriverType::Block,
+        driver_type: kernel_api::abi::driver::AbiDriverType::Block,
         version: kernel_api::abi::driver::pack_version(0, 1, 0)
     }
 }

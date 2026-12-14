@@ -12,7 +12,6 @@ use kernel_api::abi::driver::{
     pack_version,
 };
 use kernel_api::driver::Driver;
-use kernel_api::driver::DriverType;
 use kernel_api::{KapiError, KapiResult};
 
 use crate::driver_impl::UsbDriverWrapper;
@@ -114,7 +113,7 @@ extern "C" fn usb_name_len() -> usize {
 }
 
 extern "C" fn usb_driver_type() -> u32 {
-    DriverType::Usb as u32
+    kernel_api::abi::driver::AbiDriverType::Usb as u32
 }
 
 extern "C" fn usb_version() -> u64 {

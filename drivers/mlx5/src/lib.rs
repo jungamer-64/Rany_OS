@@ -327,6 +327,6 @@ kernel_api::export_async_driver!(
     type: crate::ffi::Mlx5AsyncDriver,
     constructor: crate::ffi::Mlx5AsyncDriver::new(),
     name: crate::ffi::mlx5_driver_name,
-    driver_type: kernel_api::driver::DriverType::Network,
+    driver_type: kernel_api::abi::driver::AbiDriverType::Network,
     version: kernel_api::abi::driver::pack_version(0, 1, 0)
 );
