@@ -3,12 +3,15 @@
 // ============================================================================
 
 use super::*;
+use crate::net::payload::alloc_packet_with_headroom_in;
+use crate::net::runtime::NetRuntimeHandle;
 
 impl Icmpv6Builder {
     /// Build an ICMPv6 Echo Reply
     ///
     /// Returns the complete ICMPv6 message with correct checksum
     pub fn build_echo_reply(
+        runtime: NetRuntimeHandle,
         src: &Ipv6Address,
         dst: &Ipv6Address,
         identifier: u16,
@@ -16,6 +19,7 @@ impl Icmpv6Builder {
         payload: EchoData,
     ) -> Option<PacketPayload> {
         Self::build_echo(
+            runtime,
             src,
             dst,
             Icmpv6Type::EchoReply,
@@ -27,6 +31,7 @@ impl Icmpv6Builder {
 
     /// Build ICMPv6 Echo message (shared by Request and Reply)
     fn build_echo(
+        runtime: NetRuntimeHandle,
         src: &Ipv6Address,
         dst: &Ipv6Address,
         msg_type: Icmpv6Type,
@@ -36,7 +41,7 @@ impl Icmpv6Builder {
     ) -> Option<PacketPayload> {
         let payload_len = payload.total_len();
         let total_len = ICMPV6_ECHO_HEADER_SIZE + payload_len;
-        let mut packet = alloc_packet_with_headroom(ICMPV6_ECHO_HEADER_SIZE, 0)?;
+        let mut packet = alloc_packet_with_headroom_in(runtime, ICMPV6_ECHO_HEADER_SIZE, 0)?;
         let message = &mut packet.data_mut()[..ICMPV6_ECHO_HEADER_SIZE];
 
         message[0] = u8::from(msg_type);
@@ -62,12 +67,14 @@ impl Icmpv6Builder {
 
     /// Build a Destination Unreachable message
     pub fn build_dest_unreachable(
+        runtime: NetRuntimeHandle,
         src: &Ipv6Address,
         dst: &Ipv6Address,
         code: u8,
         trigger_packet: PacketPayload,
     ) -> Option<PacketPayload> {
         Self::build_error(
+            runtime,
             src,
             dst,
             Icmpv6Type::DestinationUnreachable,
@@ -79,16 +86,26 @@ impl Icmpv6Builder {
 
     /// Build a Time Exceeded message
     pub fn build_time_exceeded(
+        runtime: NetRuntimeHandle,
         src: &Ipv6Address,
         dst: &Ipv6Address,
         code: u8,
         trigger_packet: PacketPayload,
     ) -> Option<PacketPayload> {
-        Self::build_error(src, dst, Icmpv6Type::TimeExceeded, code, 0, trigger_packet)
+        Self::build_error(
+            runtime,
+            src,
+            dst,
+            Icmpv6Type::TimeExceeded,
+            code,
+            0,
+            trigger_packet,
+        )
     }
 
     /// Build a Parameter Problem message
     pub fn build_parameter_problem(
+        runtime: NetRuntimeHandle,
         src: &Ipv6Address,
         dst: &Ipv6Address,
         code: u8,
@@ -96,6 +113,7 @@ impl Icmpv6Builder {
         trigger_packet: PacketPayload,
     ) -> Option<PacketPayload> {
         Self::build_error(
+            runtime,
             src,
             dst,
             Icmpv6Type::ParameterProblem,
@@ -107,6 +125,7 @@ impl Icmpv6Builder {
 
     /// Internal helper to build ICMPv6 error messages
     fn build_error(
+        runtime: NetRuntimeHandle,
         src: &Ipv6Address,
         dst: &Ipv6Address,
         msg_type: Icmpv6Type,
@@ -118,7 +137,7 @@ impl Icmpv6Builder {
         // stay under minimum MTU of 1280 (RFC 4443)
         let max_trigger = 1232.min(trigger_packet.total_len());
         let total_len = 8 + max_trigger;
-        let mut packet = alloc_packet_with_headroom(8, 0)?;
+        let mut packet = alloc_packet_with_headroom_in(runtime, 8, 0)?;
         let message = &mut packet.data_mut()[..8];
 
         message[0] = u8::from(msg_type);
@@ -150,5 +169,47 @@ impl Icmpv6Builder {
         }
 
         Some(message_payload)
+    }
+
+    #[cfg(feature = "qemu-test-export")]
+    pub(crate) fn verify_message_pool(runtime: NetRuntimeHandle) {
+        use crate::net::datapath::mempool::header_pool_alloc_count_in;
+        use crate::net::l3::ipv6::Ipv6PacketMut;
+        use crate::net::payload::GeneratedPacketWriter;
+
+        // Match the IPv6 gateway fixture's addresses and UDP quote. The
+        // expected wire bytes include independent pseudo-header checksums.
+        let src = Ipv6Address::parse_text("2001:db8:1::4").unwrap();
+        let dst = Ipv6Address::parse_text("2001:db8:2::5").unwrap();
+        let before = header_pool_alloc_count_in(runtime).expect("isolated ICMPv6 header pool");
+        let echo = Self::build_echo_reply(runtime, &src, &dst, 0x1234, 7, EchoData::Empty).unwrap();
+        assert_eq!(header_pool_alloc_count_in(runtime), Some(before + 1));
+        let [header] = echo.segments() else {
+            panic!("expected a header-only ICMPv6 Echo Reply");
+        };
+        assert_eq!(header.headroom(), 0);
+        assert_eq!(header.data(), &[129, 0, 0x11, 0x04, 0x12, 0x34, 0, 7]);
+
+        let mut original = [0; 48];
+        let mut ip = Ipv6PacketMut::new(&mut original).unwrap();
+        ip.init_header();
+        ip.set_source(&dst);
+        ip.set_destination(&src);
+        ip.set_next_header(IpProtocol::Udp);
+        ip.payload_mut()
+            .copy_from_slice(b"\x13\x8a\x13\x8b\x00\x08\x7d\x4b");
+        ip.finalize(8);
+        let mut writer = GeneratedPacketWriter::new_in(runtime, original.len(), 0).unwrap();
+        writer.write_generated_bytes(&original).unwrap();
+        let quote = writer.finish().unwrap();
+        let before = header_pool_alloc_count_in(runtime).unwrap();
+        let error = Self::build_dest_unreachable(runtime, &src, &dst, 4, quote).unwrap();
+        assert_eq!(header_pool_alloc_count_in(runtime), Some(before + 1));
+        let [header, body] = error.segments() else {
+            panic!("expected an ICMPv6 error prefix and the original datagram");
+        };
+        assert_eq!(header.headroom(), 0);
+        assert_eq!(header.data(), &[1, 4, 0x31, 0xdc, 0, 0, 0, 0]);
+        assert_eq!(body.data(), &original);
     }
 }

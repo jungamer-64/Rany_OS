@@ -528,6 +528,7 @@ impl NetworkStack {
 
         // Build ICMPv6 Destination Unreachable (Type 1)
         let Some(icmpv6_msg) = crate::net::l3::icmpv6::Icmpv6Builder::build_dest_unreachable(
+            self.runtime,
             &src_v6,
             &dst_v6,
             code,
@@ -583,6 +584,7 @@ impl NetworkStack {
         };
 
         let Some(icmpv6_msg) = crate::net::l3::icmpv6::Icmpv6Builder::build_parameter_problem(
+            self.runtime,
             &src_v6,
             &dst_v6,
             code,

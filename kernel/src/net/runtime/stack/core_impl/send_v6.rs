@@ -269,9 +269,14 @@ impl NetworkStack {
         sequence: u16,
         echo_data: crate::net::l3::delivery::EchoData,
     ) {
-        let Some(icmpv6_msg) =
-            Icmpv6Builder::build_echo_reply(&src, &dst, identifier, sequence, echo_data)
-        else {
+        let Some(icmpv6_msg) = Icmpv6Builder::build_echo_reply(
+            self.runtime,
+            &src,
+            &dst,
+            identifier,
+            sequence,
+            echo_data,
+        ) else {
             self.record_dropped_on(if_id);
             return;
         };
@@ -326,6 +331,7 @@ impl NetworkStack {
         }
 
         let Some(icmp_msg) = crate::net::l3::icmpv6::Icmpv6Builder::build_time_exceeded(
+            self.runtime,
             &our_addr,
             &dst_v6,
             code,

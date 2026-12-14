@@ -795,6 +795,7 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
     crate::net::services::ntp::tests::verify_request_pool(runtime);
     crate::net::l3::icmp::IcmpProcessor::verify_error_pool(runtime);
     crate::net::l3::ndp::tests::verify_message_pool(runtime);
+    crate::net::l3::icmpv6::Icmpv6Builder::verify_message_pool(runtime);
     let mut pending_stack = crate::net::runtime::stack::NetworkStack::new_in(runtime);
     verify_unavailable_egress_rejection(runtime, &mut pending_stack)?;
     log::info!(target: "qemu::net", "egress rejection before topology publication verified");
