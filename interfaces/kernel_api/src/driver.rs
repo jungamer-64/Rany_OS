@@ -315,7 +315,8 @@ pub enum DriverType {
 }
 
 impl DriverType {
-    /// Convert to ABI-stable u32 representation
+    /// Returns the native `DriverType` discriminant.
+    /// For driver vtables, use [`crate::abi::driver::AbiDriverType`] instead.
     pub const fn as_u32(self) -> u32 {
         self as u32
     }

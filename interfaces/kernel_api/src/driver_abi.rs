@@ -496,7 +496,7 @@ pub struct DriverVTable {
     /// Get driver name length (not including null terminator).
     pub name_len: extern "C" fn() -> usize,
 
-    /// Get driver type.
+    /// Returns the [`AbiDriverType`] tag as a `u32`.
     pub driver_type: extern "C" fn() -> u32,
 
     /// Get driver version as packed u64: (major << 32) | (minor << 16) | patch
@@ -1746,9 +1746,8 @@ pub const fn unpack_version(packed: u64) -> (u16, u16, u16) {
 /// Export a C-compatible `DriverVTable` from a driver crate.
 ///
 /// Example:
-/// ```rust
-/// use kernel_api::abi::driver::DriverContext;
-/// use kernel_api::driver::DriverType;
+/// ```rust,no_run
+/// use kernel_api::abi::driver::{AbiDriverType, DriverContext};
 /// use kernel_api::export_driver;
 /// # fn probe_fn(_ctx: &mut DriverContext) -> i32 { 0 }
 /// # fn remove_fn(_ctx: &mut DriverContext) -> i32 { 0 }
@@ -1757,7 +1756,7 @@ pub const fn unpack_version(packed: u64) -> (u16, u16, u16) {
 ///     probe: probe_fn,
 ///     remove: remove_fn,
 ///     name: driver_name,
-///     driver_type: (DriverType::Block as u32),
+///     driver_type: AbiDriverType::Block,
 ///     version: 0x00010000_00010000, // optional packed version field
 /// );
 /// ```
@@ -1768,9 +1767,8 @@ pub const fn unpack_version(packed: u64) -> (u16, u16, u16) {
 /// - `irq: my_irq_fn` — optional IRQ handler; included in the vtable when provided
 ///
 /// Example with optional handlers:
-/// ```rust
-/// use kernel_api::abi::driver::DriverContext;
-/// use kernel_api::driver::DriverType;
+/// ```rust,no_run
+/// use kernel_api::abi::driver::{AbiDriverType, DriverContext};
 /// use kernel_api::export_driver;
 /// # fn my_probe(_ctx: &mut DriverContext) -> i32 { 0 }
 /// # fn my_remove(_ctx: &mut DriverContext) -> i32 { 0 }
@@ -1781,7 +1779,7 @@ pub const fn unpack_version(packed: u64) -> (u16, u16, u16) {
 ///     probe: my_probe,
 ///     remove: my_remove,
 ///     name: my_name,
-///     driver_type: (DriverType::Pci as u32),
+///     driver_type: AbiDriverType::Pci,
 ///     version: 1,
 ///     start: my_start,
 ///     irq: my_irq_handler,
