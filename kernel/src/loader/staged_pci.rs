@@ -1,5 +1,5 @@
-use alloc::borrow::Cow;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kernel_api::abi::driver::DriverContext as AbiDriverContext;
@@ -18,7 +18,7 @@ use super::driver_pack::{self, DriverPackPciSelector};
 struct StagedPciDriverPack {
     manifest_name: String,
     artifact_name: String,
-    artifact: Cow<'static, [u8]>,
+    artifact: Arc<[u8]>,
     allow_unsafe: bool,
     selector: DriverPackPciSelector,
 }
@@ -201,7 +201,7 @@ pub fn is_device_claimed(locator: PackedPciLocation) -> bool {
 
 fn stage_driver_artifact_inner(
     artifact_name: &str,
-    artifact: Cow<'static, [u8]>,
+    artifact: Arc<[u8]>,
     allow_unsafe: bool,
 ) -> StageArtifactResult {
     if !driver_pack::is_driver_pack(artifact.as_ref()) {
@@ -259,7 +259,7 @@ pub fn stage_boot_artifact(
     artifact: &[u8],
     allow_unsafe: bool,
 ) -> StageArtifactResult {
-    stage_driver_artifact_inner(artifact_name, Cow::Owned(artifact.to_vec()), allow_unsafe)
+    stage_driver_artifact_inner(artifact_name, Arc::<[u8]>::from(artifact), allow_unsafe)
 }
 
 pub fn claim_and_start_for_device(
@@ -555,17 +555,22 @@ mod tests {
             StageArtifactResult::Staged
         );
 
-        let ahci_a = fake_device(0x8086, 0x2922, 0x01, 0x06, 0x01);
-        let ahci_b = fake_device(0x8086, 0x2829, 0x01, 0x06, 0x01);
+        let expected = pack.clone();
+        drop(pack);
 
-        assert_eq!(
-            best_match_for(&ahci_a).map(|entry| entry.manifest_name),
-            Some(String::from("shared-class"))
-        );
-        assert_eq!(
-            best_match_for(&ahci_b).map(|entry| entry.manifest_name),
-            Some(String::from("shared-class"))
-        );
+        let ahci_a = fake_device(0x8086, 0x2922, 0x01, 0x06, 0x01);
+        let mut ahci_b = fake_device(0x8086, 0x2829, 0x01, 0x06, 0x01);
+        ahci_b.bdf = BdfAddress::new(0, 2, 0);
+        assert_ne!(ahci_a.packed_locator(), ahci_b.packed_locator());
+
+        let first = best_match_for(&ahci_a).expect("first match");
+        let second = best_match_for(&ahci_b).expect("second match");
+        assert_eq!(first.manifest_name, "shared-class");
+        assert_eq!(second.manifest_name, "shared-class");
+        assert_eq!(first.artifact.as_ref(), expected.as_slice());
+        assert!(Arc::ptr_eq(&first.artifact, &second.artifact));
+        drop(first);
+        assert_eq!(second.artifact.as_ref(), expected.as_slice());
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
