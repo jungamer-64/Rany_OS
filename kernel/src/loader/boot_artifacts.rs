@@ -10,7 +10,6 @@ use crate::driver_domain;
 use crate::driver_domain::RestartPolicy;
 use crate::driver_domain::lifecycle::DriverDomainConfig;
 use crate::loader::staged_pci::StageArtifactResult;
-use alloc::string::String;
 use boot_proto::{BootArtifactKind, BootArtifactTableView};
 use log::{debug, info, warn};
 
@@ -70,7 +69,7 @@ pub fn load_cells_from_boot_artifacts(boot_artifacts: &BootArtifactTableView<'_>
 
         let driver_name = extract_driver_name(path);
 
-        match crate::loader::staged_pci::stage_boot_artifact(&driver_name, data, true) {
+        match crate::loader::staged_pci::stage_boot_artifact(driver_name, data, true) {
             StageArtifactResult::Staged => {
                 info!(
                     target: "boot_artifacts",
@@ -87,7 +86,7 @@ pub fn load_cells_from_boot_artifacts(boot_artifacts: &BootArtifactTableView<'_>
             StageArtifactResult::NotStaged => {}
         }
 
-        let config = DriverDomainConfig::new(driver_name.clone())
+        let config = DriverDomainConfig::new(driver_name)
             .with_restart_policy(RestartPolicy::on_panic(3, 100))
             .with_capabilities(crate::security::CapabilitySet::empty())
             .with_unsafe_allowed();
@@ -130,10 +129,9 @@ pub fn load_cells_from_boot_artifacts(boot_artifacts: &BootArtifactTableView<'_>
 }
 
 /// Extract driver name from path (e.g., "drivers/nvme.cell" -> "nvme")
-fn extract_driver_name(path: &str) -> String {
+fn extract_driver_name(path: &str) -> &str {
     let filename = path.rsplit('/').next().unwrap_or(path);
-    let name = filename.strip_suffix(".cell").unwrap_or(filename);
-    String::from(name)
+    filename.strip_suffix(".cell").unwrap_or(filename)
 }
 
 #[cfg(test)]
@@ -174,5 +172,16 @@ mod tests {
             "nvme_driver"
         );
         assert_eq!(extract_driver_name("plain.cell"), "plain");
+        assert_eq!(extract_driver_name(""), "");
+        assert_eq!(extract_driver_name("drivers//"), "");
+        assert_eq!(extract_driver_name("drivers/.cell"), "");
+        assert_eq!(extract_driver_name("nested.cell.cell"), "nested.cell");
+        assert_eq!(extract_driver_name("plain.CELL"), "plain.CELL");
+
+        let path = alloc::string::String::from("drivers//診断.cell");
+        let filename = path.strip_prefix("drivers//").expect("driver path");
+        let name = extract_driver_name(&path);
+        assert_eq!(name, "診断");
+        assert_eq!(name.as_ptr(), filename.as_ptr());
     }
 }
