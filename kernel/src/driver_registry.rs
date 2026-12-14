@@ -1985,6 +1985,28 @@ pub(crate) fn collect_provider_descriptors_from_vtable(
     collect_provider_descriptors_from_export(export)
 }
 
+fn copy_abi_driver_name(bytes: &[u8]) -> Result<String, DriverError> {
+    let bytes = if bytes.is_empty() {
+        b"abi_driver"
+    } else {
+        bytes
+    };
+    let mut name = String::new();
+    // Match String::from_utf8_lossy: one replacement per nonempty invalid chunk.
+    for chunk in bytes.utf8_chunks() {
+        let replacement = if chunk.invalid().is_empty() {
+            ""
+        } else {
+            "\u{fffd}"
+        };
+        name.try_reserve(chunk.valid().len() + replacement.len())
+            .map_err(|_| DriverError::OutOfMemory)?;
+        name.push_str(chunk.valid());
+        name.push_str(replacement);
+    }
+    Ok(name)
+}
+
 fn build_abi_driver(
     entry: AbiEntryFn,
     provider_descriptors: Vec<ProviderDescriptorV1>,
@@ -2019,12 +2041,12 @@ fn build_abi_driver(
     // Read name
     let name_ptr = (vtable.name)();
     let name_len = (vtable.name_len)();
-    let name = if name_ptr.is_null() || name_len == 0 {
-        alloc::string::String::from("abi_driver")
+    let name_bytes = if name_ptr.is_null() || name_len == 0 {
+        &[]
     } else {
-        let bytes = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        alloc::string::String::from_utf8_lossy(bytes).into_owned()
+        unsafe { core::slice::from_raw_parts(name_ptr, name_len) }
     };
+    let name = copy_abi_driver_name(name_bytes)?;
     crate::io::log::early_print("[DRIVER] build_abi_driver: name done\n");
 
     // Build AbiDriver wrapper
@@ -2034,13 +2056,14 @@ fn build_abi_driver(
         provider_descriptors
     };
 
-    let abi_driver = Box::new(AbiDriver {
+    let abi_driver = Box::try_new(AbiDriver {
         vtable: vtable_ptr,
         name,
         ctx,
         provider_descriptors,
         state_hooks,
-    });
+    })
+    .map_err(|_| DriverError::OutOfMemory)?;
 
     Ok(abi_driver)
 }
@@ -2125,4 +2148,13 @@ pub(crate) fn prepare_driver_exports(
             import_state: exports_ref.import_state,
         },
     })
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn abi_driver_name_preserves_text_and_default() {
+    for name in ["storage", "仮想ネットワーク"] {
+        assert_eq!(copy_abi_driver_name(name.as_bytes()).as_deref(), Ok(name));
+    }
+    assert_eq!(copy_abi_driver_name(&[]).as_deref(), Ok("abi_driver"));
 }
