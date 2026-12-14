@@ -1409,14 +1409,29 @@ impl NetdevBridgeRegistry {
         }
     }
 
-    fn cleanup_owner(&self, owner: DomainId) -> Result<usize, NetOwnerCleanupError> {
-        let handles: Vec<u64> = self
-            .entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+    // Count and copy under one read guard, then release it before any finalizer.
+    fn cleanup_handles(&self, owner: DomainId) -> Result<Vec<u64>, NetOwnerCleanupError> {
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let matching = entries
             .iter()
-            .filter_map(|(handle, entry)| (entry.owner == owner).then_some(*handle))
-            .collect();
+            .filter_map(|(handle, entry)| (entry.owner == owner).then_some(*handle));
+        let retained = matching.clone().count();
+        let mut handles = Vec::new();
+        handles
+            .try_reserve_exact(retained)
+            .map_err(|_| NetOwnerCleanupError {
+                completed: 0,
+                retained,
+                cause: kernel_api::error::KapiError::OutOfMemory,
+            })?;
+        for handle in matching {
+            handles.push(handle);
+        }
+        Ok(handles)
+    }
+
+    fn cleanup_owner(&self, owner: DomainId) -> Result<usize, NetOwnerCleanupError> {
+        let handles = self.cleanup_handles(owner)?;
         let mut completed = 0;
         let mut failure = None;
         for handle in handles {
@@ -1556,6 +1571,44 @@ mod tests {
     use super::*;
     use crate::domain::DomainId;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn net_cleanup_snapshot_preserves_handle_order_and_owner_state() {
+        let registry = NetdevBridgeRegistry::new();
+        let a = DomainId::new(21);
+        let b = DomainId::new(22);
+        {
+            let mut entries = registry.entries.write().unwrap_or_else(|e| e.into_inner());
+            for (handle, owner, if_id, phase) in [
+                (9, a, NetIfId(1), NetdevPortPhase::Registered),
+                (6, b, NetIfId(2), NetdevPortPhase::Registered),
+                (3, a, NetIfId(3), NetdevPortPhase::Finalizing),
+            ] {
+                entries.insert(
+                    handle,
+                    NetdevPortEntry {
+                        owner,
+                        if_id,
+                        phase,
+                    },
+                );
+            }
+        }
+        assert!(registry.cleanup_handles(a).is_ok_and(|ids| ids == [3, 9]));
+        assert!(registry.cleanup_handles(b).is_ok_and(|ids| ids == [6]));
+        assert!(
+            registry
+                .cleanup_handles(DomainId::new(23))
+                .is_ok_and(|ids| ids.is_empty() && ids.capacity() == 0)
+        );
+        let Some(Ok(entries)) = registry.entries.try_write() else {
+            panic!("snapshot retained the registry read lock");
+        };
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(entries[&3].phase, NetdevPortPhase::Finalizing));
+        assert!(matches!(entries[&9].phase, NetdevPortPhase::Registered));
+    }
 
     #[cfg(any(feature = "std", target_os = "linux"))]
     #[test]
