@@ -1347,7 +1347,7 @@ impl Mlx5Device {
             start_index,
             end_index,
             criteria,
-        );
+        )?;
         self.execute_command(
             CmdOpcode::CreateFlowGroup,
             in_mbox,
@@ -1392,7 +1392,7 @@ impl Mlx5Device {
             action,
             destination_tirn,
             match_value,
-        );
+        )?;
         self.execute_command(
             CmdOpcode::SetFlowTableEntry,
             in_mbox,

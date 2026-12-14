@@ -505,44 +505,43 @@ impl<'a> QueryVportCounterInputLayout<'a> {
     }
 }
 
-/// FTE Match Set Layer 2-4 Layout
+/// mlx5 IFC outer_headers: Linux v6.12 include/linux/mlx5/mlx5_ifc.h
+/// (mlx5_ifc_fte_match_set_lyr_2_4_bits, lines 506–571 and 2096–2101).
+/// The following misc_parameters block is not part of this view.
 pub struct FteMatchSetLyr24Layout<'a> {
-    pub(crate) data: &'a mut [u8],
+    data: &'a mut [u8; 64],
 }
 
 impl<'a> FteMatchSetLyr24Layout<'a> {
-    pub fn new(data: &'a mut [u8]) -> Self {
-        Self { data }
+    pub fn new(data: &'a mut [u8]) -> Option<Self> {
+        Some(Self {
+            data: data.first_chunk_mut()?,
+        })
     }
 
     pub fn dmac_mut(&mut self) -> &mut [u8] {
-        &mut self.data[0x00..0x06]
-    }
-    pub fn smac_mut(&mut self) -> &mut [u8] {
         &mut self.data[0x08..0x0e]
     }
+    pub fn smac_mut(&mut self) -> &mut [u8] {
+        &mut self.data[0x00..0x06]
+    }
     pub fn set_ethertype(&mut self, val: u16) {
-        set_bits_u32(self.data, 64, 16, val as u32);
+        self.data[0x06..0x08].copy_from_slice(&val.to_be_bytes());
     }
     pub fn set_ip_protocol(&mut self, val: u8) {
-        set_bits_u32(self.data, 80, 8, val as u32);
+        self.data[0x10] = val;
     }
+    // IPv4 occupies the last four bytes of each 128-bit address union.
     pub fn src_ipv4_mut(&mut self) -> &mut [u8] {
-        &mut self.data[0x10..0x14]
+        &mut self.src_ipv6_mut()[12..]
     }
     pub fn dst_ipv4_mut(&mut self) -> &mut [u8] {
-        &mut self.data[0x14..0x18]
+        &mut self.dst_ipv6_mut()[12..]
     }
     pub fn src_ipv6_mut(&mut self) -> &mut [u8] {
         &mut self.data[0x20..0x30]
     }
     pub fn dst_ipv6_mut(&mut self) -> &mut [u8] {
         &mut self.data[0x30..0x40]
-    }
-    pub fn set_src_port(&mut self, val: u16) {
-        set_bits_u32(self.data, 512, 16, val as u32);
-    }
-    pub fn set_dst_port(&mut self, val: u16) {
-        set_bits_u32(self.data, 528, 16, val as u32);
     }
 }
