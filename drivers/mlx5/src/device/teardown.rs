@@ -44,6 +44,50 @@ impl TransportObject {
     }
 }
 
+enum FlowRelease {
+    Entry { table: u32, index: u32 },
+    Group { table: u32, group: u32 },
+    Table(u32),
+}
+
+impl FlowRelease {
+    // Linux v6.12 (adc218676eef) mlx5_ifc.h: mlx5_ifc_delete_fte_in_bits,
+    // mlx5_ifc_destroy_flow_group_in_bits and mlx5_ifc_destroy_flow_table_in_bits
+    // place the identifiers beyond the 16-byte inline header.
+    fn submit(
+        self,
+        execute: impl FnOnce(CmdOpcode, &CmdMailbox, u32, u32) -> Result<(), CommandFailure>,
+    ) -> Result<(), CommandFailure> {
+        let mut input = CmdMailbox::zeroed();
+        let opcode = match self {
+            Self::Entry { table, index } => {
+                build_delete_flow_table_entry_input(&mut input, table, index);
+                CmdOpcode::DeleteFlowTableEntry
+            }
+            Self::Group { table, group } => {
+                build_destroy_flow_group_input(&mut input, table, group);
+                CmdOpcode::DestroyFlowGroup
+            }
+            Self::Table(table) => {
+                build_destroy_flow_table_input(&mut input, table);
+                CmdOpcode::DestroyFlowTable
+            }
+        };
+        execute(opcode, &input, 0x40, 0x10)
+    }
+}
+
+// A failed or uncertain command keeps this record and stops teardown
+// before any of its parent resources can be released.
+fn finish_flow_release<T>(
+    inventory: &mut alloc::vec::Vec<T>,
+    completion: Mlx5Result<()>,
+) -> Mlx5Result<()> {
+    completion?;
+    inventory.pop();
+    Ok(())
+}
+
 impl Mlx5Device {
     /// # Errors
     ///
@@ -101,22 +145,22 @@ impl Mlx5Device {
         while let Some(entry) = self.flow_entries.last() {
             let (table, index) = (entry.table_id, entry.index);
             // SAFETY: this device still owns the entry and its parent table.
-            unsafe { self.delete_flow_table_entry_hw(table, index) }?;
-            self.flow_entries.pop();
+            let result = unsafe { self.delete_flow_table_entry_hw(table, index) };
+            finish_flow_release(&mut self.flow_entries, result)?;
         }
         // LOOP_PROOF: mode=condition; reason=Success removes one group, failure retains the unreleased suffix.;
         while let Some(group) = self.flow_groups.last() {
             let (table, group) = (group.table_id, group.group_id);
             // SAFETY: all owned entries were removed before their parent group.
-            unsafe { self.destroy_flow_group_hw(table, group) }?;
-            self.flow_groups.pop();
+            let result = unsafe { self.destroy_flow_group_hw(table, group) };
+            finish_flow_release(&mut self.flow_groups, result)?;
         }
         // LOOP_PROOF: mode=condition; reason=Success removes one table, failure retains the unreleased suffix.;
         while let Some(table) = self.flow_tables.last() {
             let table = table.table_id;
             // SAFETY: the table's owned groups and entries were released first.
-            unsafe { self.destroy_flow_table_hw(table) }?;
-            self.flow_tables.pop();
+            let result = unsafe { self.destroy_flow_table_hw(table) };
+            finish_flow_release(&mut self.flow_tables, result)?;
         }
         // LOOP_PROOF: mode=condition; reason=Success removes one TIR, failure retains its ownership entry.;
         while let Some(tir) = self.tir_list.last() {
@@ -367,46 +411,32 @@ impl Mlx5Device {
         self.destroy_transport_object(TransportObject::Rqt(rqtn))
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if the resource is invalid, still in use, or cannot be released.
-    pub unsafe fn destroy_flow_table_hw(&mut self, table_id: u32) -> Mlx5Result<()> {
+    fn release_flow_object(&mut self, object: FlowRelease) -> Mlx5Result<()> {
         let cmd = self
             .cmd
             .as_mut()
             .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        build_destroy_flow_table_input(in_mbox, table_id);
-        cmd.execute(
-            CmdOpcode::DestroyFlowTable,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            &mut self.cmd_output,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
+        object.submit(|opcode, input, in_len, out_len| {
+            cmd.execute(opcode, input, in_len, &mut self.cmd_output, out_len)
+        })?;
         Ok(())
     }
 
     /// # Errors
     ///
     /// Returns an error if the resource is invalid, still in use, or cannot be released.
+    pub unsafe fn destroy_flow_table_hw(&mut self, table_id: u32) -> Mlx5Result<()> {
+        self.release_flow_object(FlowRelease::Table(table_id))
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if the resource is invalid, still in use, or cannot be released.
     pub unsafe fn destroy_flow_group_hw(&mut self, table_id: u32, group_id: u32) -> Mlx5Result<()> {
-        let cmd = self
-            .cmd
-            .as_mut()
-            .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        build_destroy_flow_group_input(in_mbox, table_id, group_id);
-        cmd.execute(
-            CmdOpcode::DestroyFlowGroup,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            &mut self.cmd_output,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
-        Ok(())
+        self.release_flow_object(FlowRelease::Group {
+            table: table_id,
+            group: group_id,
+        })
     }
 
     /// # Errors
@@ -417,21 +447,10 @@ impl Mlx5Device {
         table_id: u32,
         flow_index: u32,
     ) -> Mlx5Result<()> {
-        let cmd = self
-            .cmd
-            .as_mut()
-            .ok_or(crate::error::Mlx5Error::DeviceNotReady)?;
-        let mut command_input = CmdMailbox::zeroed();
-        let in_mbox = &mut command_input;
-        build_delete_flow_table_entry_input(in_mbox, table_id, flow_index);
-        cmd.execute(
-            CmdOpcode::DeleteFlowTableEntry,
-            in_mbox,
-            MLX5_CMD_MBOX_SIZE as u32,
-            &mut self.cmd_output,
-            MLX5_CMD_MBOX_SIZE as u32,
-        )?;
-        Ok(())
+        self.release_flow_object(FlowRelease::Entry {
+            table: table_id,
+            index: flow_index,
+        })
     }
 
     /// # Errors
@@ -622,6 +641,95 @@ impl Mlx5Device {
 mod tests {
     use super::*;
     use crate::error::Mlx5Error;
+
+    #[test]
+    fn flow_release_submits_exact_nic_rx_mailboxes_and_preserves_outcomes() {
+        // Linux adc218676eef, mlx5_ifc.h: table_id at bit 168 in all three;
+        // destroy_flow_group_in.group_id at 192, delete_fte_in.flow_index at 256.
+        let mut table = [0u8; 64];
+        table[21..24].copy_from_slice(&[0xab, 0xcd, 0xef]);
+        let mut group = table;
+        group[24..28].copy_from_slice(&[0, 0x12, 0x34, 0x56]);
+        let mut entry = table;
+        entry[32..36].copy_from_slice(&[0, 0, 0, 64]);
+        for (release, opcode, expected, completion) in [
+            (
+                FlowRelease::Entry {
+                    table: 0xabcdef,
+                    index: 64,
+                },
+                0x938,
+                entry,
+                Ok(()),
+            ),
+            (
+                FlowRelease::Group {
+                    table: 0xabcdef,
+                    group: 0x123456,
+                },
+                0x934,
+                group,
+                Err(CommandFailure::Rejected(3)),
+            ),
+            (
+                FlowRelease::Table(0xabcdef),
+                0x931,
+                table,
+                Err(CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout)),
+            ),
+            (
+                FlowRelease::Table(0xabcdef),
+                0x931,
+                table,
+                Err(CommandFailure::NotPublished(Mlx5Error::DeviceNotReady)),
+            ),
+        ] {
+            let mut submitted = false;
+            let result = release.submit(|op, input, in_len, out_len| {
+                submitted = true;
+                assert_eq!(op as u16, opcode);
+                assert_eq!((in_len, out_len), (64, 16));
+                // The transport inserts the opcode after this boundary.
+                assert_eq!(&input.data[..64], &expected);
+                completion
+            });
+            assert!(submitted);
+            assert_eq!(result, completion);
+        }
+    }
+
+    #[test]
+    fn flow_release_consumes_only_the_acknowledged_record() {
+        use crate::flow::{FlowTable, FlowTableType};
+        let table = |table_id| FlowTable {
+            table_id,
+            table_type: FlowTableType::NicRx,
+            size: 128,
+            level: 0,
+        };
+        for completion in [
+            Err(CommandFailure::NotPublished(Mlx5Error::DeviceNotReady)),
+            Err(CommandFailure::Rejected(3)),
+            Err(CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout)),
+            Ok(()),
+        ] {
+            let mut inventory = alloc::vec![table(7), table(0xabcdef)];
+            let last = inventory.last().unwrap().table_id;
+            let result = FlowRelease::Table(last).submit(|_, input, _, _| {
+                assert_eq!(&input.data[21..24], &[0xab, 0xcd, 0xef]);
+                completion
+            });
+            let status = finish_flow_release(&mut inventory, result.map_err(Into::into));
+            assert_eq!(status, completion.map_err(CommandFailure::cause));
+            assert_eq!(inventory[0].table_id, 7);
+            if completion.is_ok() {
+                assert_eq!(inventory.len(), 1);
+            } else {
+                assert_eq!(inventory.len(), 2);
+                assert_eq!(inventory[1].table_id, 0xabcdef);
+            }
+        }
+    }
 
     #[test]
     fn transport_destroy_submits_only_the_inline_ifc_command_and_preserves_outcomes() {
