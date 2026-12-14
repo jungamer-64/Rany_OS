@@ -385,10 +385,17 @@ impl DnsClient {
             .read_array::<2>(*offset + 2)
             .map(u16::from_be_bytes)
             .ok_or(DnsResponseCode::FormatError)?;
-        let ttl = view
+        let wire_ttl = view
             .read_array::<4>(*offset + 4)
             .map(u32::from_be_bytes)
             .ok_or(DnsResponseCode::FormatError)?;
+        // RFC 2181 §8: a set high bit means zero, not a masked TTL.
+        // OPT uses all four octets for EDNS metadata (RFC 6891 §6.1.3).
+        let ttl = if rtype != DnsQueryType::OPT as u16 && wire_ttl > i32::MAX as u32 {
+            0
+        } else {
+            wire_ttl
+        };
         let rdlength = view
             .read_array::<2>(*offset + 8)
             .map(u16::from_be_bytes)
@@ -537,6 +544,8 @@ mod tests {
         let key = DnsNormalizedName::from_name(&name).unwrap();
         for (kind, code, ttl, minimum, lifetime) in [
             (A, NameError, 5, 9, 5u64),
+            // MINIMUM is a separate unsigned SOA RDATA field, not the RR TTL.
+            (A, NameError, 7, 0x8000_0001, 7),
             (A, NoError, 12, 2, 2),
             (AAAA, NoError, 60, 90, 30),
         ] {
@@ -606,6 +615,7 @@ mod tests {
         for (owner, ttl, minimum) in [
             (&b"\x03est\0"[..], 60, 30),
             (b"\xc0\x11", 0, 30),
+            (b"\xc0\x11", 0x8000_0001, 30),
             (b"\xc0\x11", 60, 0),
         ] {
             let mut reply = base.clone();
@@ -624,6 +634,29 @@ mod tests {
         extra.swap(9, 11);
         append_soa(&mut extra, b"\xc0\x11", 60, 30);
         check(&extra);
+    }
+
+    #[test]
+    fn opt_retains_the_extended_response_code_instead_of_ttl_normalization() {
+        let client = DnsClient::new(crate::net::runtime::context::tests::runtime_fixture(), 1000);
+        let policy = client.resolver_policy().unwrap();
+        let name = host_test();
+        let question = DnsQuestion {
+            id: 0x0123,
+            name: &name,
+            kind: DnsQueryType::A,
+            policy: &policy,
+        };
+        let mut reply = empty_reply(question.kind, DnsResponseCode::NoError);
+        append_soa(&mut reply, b"\xc0\x11", 60, 30);
+        reply[11] = 1;
+        // OPT: root owner, payload size 4096, extended RCODE 128, no options.
+        reply.extend_from_slice(&[0, 0, 41, 16, 0, 128, 0, 0, 0, 0, 0]);
+        assert!(matches!(
+            client.parse_reply(payload(&reply), &question),
+            DnsReply::Answer(Ok(_))
+        ));
+        assert_eq!(client.cache_len(), (0, 0));
     }
 
     #[test]

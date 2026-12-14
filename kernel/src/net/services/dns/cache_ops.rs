@@ -550,3 +550,56 @@ impl DnsClient {
         (v4, v6)
     }
 }
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn positive_rr_ttl_controls_caching_without_losing_the_address() {
+    use super::parser::{DnsQuestion, DnsReply};
+    use crate::net::l4::test_support::packet_fixture_with_data;
+
+    let payload = |data: &[u8]| PacketPayload::try_single(packet_fixture_with_data(data)).unwrap();
+    let data = payload(b"host");
+    let name = DnsNameOwned {
+        labels: alloc::vec![PayloadRange::checked(&data, 0, 4).unwrap()],
+        payload: data,
+    };
+    let client = DnsClient::new(crate::net::runtime::context::tests::runtime_fixture(), 1000);
+    let policy = client.resolver_policy().unwrap();
+    let question = DnsQuestion {
+        id: 0x0123,
+        name: &name,
+        kind: DnsQueryType::A,
+        policy: &policy,
+    };
+    for (wire_ttl, expected) in [
+        (0x7fff_ffffu32, 0x7fff_ffff),
+        (0x8000_0001, 0),
+        (60, 60),
+        (0, 0),
+    ] {
+        let mut reply =
+            b"\x01\x23\x81\x80\0\x01\0\x01\0\0\0\0\x04host\0\0\x01\0\x01\xc0\x0c\0\x01\0\x01"
+                .to_vec();
+        reply.extend_from_slice(&wire_ttl.to_be_bytes());
+        reply.extend_from_slice(&[0, 4, 192, 0, 2, 1]);
+        let DnsReply::Answer(Ok(response)) = client.parse_reply(payload(&reply), &question) else {
+            panic!("matching A response");
+        };
+        assert_eq!(response.records[0].ttl, expected);
+        let address = admit_answer(
+            &client.ipv4_cache,
+            &policy,
+            DnsNormalizedName::from_name(&name).unwrap(),
+            &name,
+            question.kind,
+            &response,
+            |data| match data {
+                DnsRecordData::A(ip) => Some(*ip),
+                _ => None,
+            },
+            &client,
+        );
+        assert_eq!(address, Some(Ipv4Address::new([192, 0, 2, 1])));
+        assert_eq!(client.cache_len(), (usize::from(expected != 0), 0));
+    }
+}
