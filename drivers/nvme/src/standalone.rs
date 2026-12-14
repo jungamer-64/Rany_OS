@@ -122,6 +122,13 @@ fn registration_target(phase: &Phase) -> KapiResult<(&NvmeController, &Namespace
     }
 }
 
+fn stop_progress(phase: &Phase) -> KapiResult<()> {
+    match phase {
+        Phase::Closed => Ok(()),
+        _ => Err(KapiError::Busy),
+    }
+}
+
 impl NvmeCell {
     fn new() -> Self {
         Self {
@@ -617,10 +624,7 @@ impl Runtime {
                 Ok(()) => Phase::Closed,
                 Err(cause) => return Err(state.fail(Failure::IdleClose(cause))),
             },
-            Phase::Closed => {
-                state.phase = Phase::Closed;
-                return Ok(());
-            }
+            Phase::Closed => Phase::Closed,
             Phase::CompletionFault {
                 controller,
                 namespace,
@@ -644,7 +648,8 @@ impl Runtime {
                 return Err(KapiError::Busy);
             }
         };
-        Err(KapiError::Busy)
+        // A successful idle close needs no further observation on a later poll.
+        stop_progress(&state.phase)
     }
 }
 
@@ -889,6 +894,18 @@ fn closed_controller_cannot_be_registered_again() {
     for phase in [Phase::Acquiring, Phase::Transitioning] {
         assert_eq!(registration_target(&phase).err(), Some(KapiError::Busy));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stop_progress_acknowledges_only_closed() {
+    assert_eq!(stop_progress(&Phase::Closed), Ok(()));
+    assert_eq!(stop_progress(&Phase::Acquiring), Err(KapiError::Busy));
+    assert_eq!(stop_progress(&Phase::Transitioning), Err(KapiError::Busy));
+    assert_eq!(
+        stop_progress(&Phase::Failed(Failure::Service(KapiError::NotFound))),
+        Err(KapiError::Busy)
+    );
 }
 
 #[cfg(test)]
