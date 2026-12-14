@@ -63,6 +63,14 @@ pub(crate) fn firewall_stats_text_in(runtime: NetRuntimeHandle) -> String {
 
 // An unsubmitted command has no worker to complete its ticket. Returning
 // here drops the reply owner; successful admission still needs the real reply.
+async fn admitted_payload<T: CommandReplyPayload>(
+    admission: Result<(), EndpointError>,
+    reply: CommandFuture<T>,
+) -> Result<T, &'static str> {
+    admission.map_err(|_| "network event dispatch failed")?;
+    Ok(reply.await)
+}
+
 async fn admitted_reply<T, E: From<&'static str>>(
     admission: Result<(), EndpointError>,
     reply: CommandFuture<Result<T, E>>,
@@ -70,8 +78,7 @@ async fn admitted_reply<T, E: From<&'static str>>(
 where
     Result<T, E>: CommandReplyPayload,
 {
-    admission.map_err(|_| "network event dispatch failed")?;
-    reply.await
+    admitted_payload(admission, reply).await?
 }
 
 pub async fn firewall_enable_in(runtime: NetRuntimeHandle) -> Result<(), &'static str> {
@@ -94,14 +101,23 @@ pub async fn firewall_disable_in(runtime: NetRuntimeHandle) -> Result<(), &'stat
     admitted_reply(admission, command_future).await
 }
 
+/// Display a status report or an explicit error, never a guessed firewall state.
 pub async fn firewall_status_in(runtime: NetRuntimeHandle) -> String {
+    try_firewall_status_in(runtime)
+        .await
+        .unwrap_or_else(|error| format!("Error: {error}"))
+}
+
+pub(crate) async fn try_firewall_status_in(
+    runtime: NetRuntimeHandle,
+) -> Result<String, &'static str> {
     let (reply, command_future) =
         crate::net::runtime::command::new_command_channel_in::<String>(runtime);
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::FirewallStatus { reply },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    let admission = crate::net::runtime::command::send_command_in(runtime, event).await;
+    admitted_payload(admission, command_future).await
 }
 
 pub async fn firewall_list_rules_in(runtime: NetRuntimeHandle) -> String {
@@ -394,6 +410,42 @@ fn parse_port_match(s: &str) -> Result<PortMatch, String> {
         .parse::<u16>()
         .map_err(|_| format!("invalid port: '{}'", s))?;
     Ok(PortMatch::Exact(port))
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn firewall_status_reports_missing_cpu_and_waits_for_admitted_text() {
+    use crate::net::runtime::command::{complete_command, new_command_channel_in};
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let mut cx = Context::from_waker(Waker::noop());
+    // The host fixture owns a queue but does not install a global CPU runtime.
+    assert!(crate::cpu::try_runtime().is_none());
+    let mut checked = pin!(try_firewall_status_in(runtime));
+    assert_eq!(
+        checked.as_mut().poll(&mut cx),
+        Poll::Ready(Err("network event dispatch failed"))
+    );
+    let mut display = pin!(firewall_status_in(runtime));
+    assert_eq!(
+        display.as_mut().poll(&mut cx),
+        Poll::Ready(String::from("Error: network event dispatch failed"))
+    );
+    let cpu = runtime
+        .context()
+        .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
+        .unwrap();
+    assert!(cpu.command_queue.is_quiescent());
+
+    let (ticket, reply) = new_command_channel_in::<String>(runtime);
+    let mut admitted = pin!(admitted_payload(Ok(()), reply));
+    assert!(admitted.as_mut().poll(&mut cx).is_pending());
+    let status = String::from("Firewall: ENABLED\nRules: 0\nStats: sample");
+    complete_command(ticket, status.clone());
+    assert_eq!(admitted.as_mut().poll(&mut cx), Poll::Ready(Ok(status)));
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]

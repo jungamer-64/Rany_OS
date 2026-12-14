@@ -307,10 +307,15 @@ impl NetNamespace {
             Ok(if_id) => if_id,
             Err(err) => return err,
         };
-        let state =
-            crate::net::api::dhcp::get_dhcp_state_in(crate::net::runtime::default_runtime(), if_id)
-                .await;
-        Self::format_dhcp_state(state)
+        match crate::net::api::dhcp::try_get_dhcp_state_in(
+            crate::net::runtime::default_runtime(),
+            if_id,
+        )
+        .await
+        {
+            Ok(state) => Self::format_dhcp_state(state),
+            Err(error) => ExoValue::Error(String::from(error)),
+        }
     }
 
     /// DhcpRuntimeState を ExoValue に変換（共通ヘルパー）
@@ -1051,10 +1056,14 @@ impl NetNamespace {
 
     /// ファイアウォール状態表示
     pub async fn firewall_status() -> ExoValue<'static> {
-        let status =
-            crate::net::api::firewall::firewall_status_in(crate::net::runtime::default_runtime())
-                .await;
-        ExoValue::String(Cow::Owned(status))
+        match crate::net::api::firewall::try_firewall_status_in(
+            crate::net::runtime::default_runtime(),
+        )
+        .await
+        {
+            Ok(status) => ExoValue::String(Cow::Owned(status)),
+            Err(error) => ExoValue::Error(String::from(error)),
+        }
     }
 
     /// ファイアウォール有効化 (管理権限必要)

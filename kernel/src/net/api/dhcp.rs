@@ -158,7 +158,19 @@ fn unconfigured_snapshot() -> DhcpRuntimeState {
     }
 }
 
+/// Best-effort interface status. If submission fails, read the same runtime
+/// snapshot as the worker. An admitted query always waits for its own reply.
 pub async fn get_dhcp_state_in(runtime: NetRuntimeHandle, if_id: NetIfId) -> DhcpRuntimeState {
+    try_get_dhcp_state_in(runtime, if_id)
+        .await
+        .unwrap_or_else(|_| get_dhcp_state_snapshot_in(runtime, if_id))
+}
+
+/// Distinguish dispatch failure from a successfully queried, unconfigured interface.
+pub(crate) async fn try_get_dhcp_state_in(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+) -> Result<DhcpRuntimeState, &'static str> {
     let (reply, command_future) = new_command_channel_in::<DhcpRuntimeState>(runtime);
     let event = crate::net::runtime::command::RuntimeCommand::Control(
         crate::net::runtime::command::ControlCommand::GetDhcpState {
@@ -166,8 +178,10 @@ pub async fn get_dhcp_state_in(runtime: NetRuntimeHandle, if_id: NetIfId) -> Dhc
             reply,
         },
     );
-    let _ = crate::net::runtime::command::send_command_in(runtime, event).await;
-    command_future.await
+    crate::net::runtime::command::send_command_in(runtime, event)
+        .await
+        .map_err(|_| "network event dispatch failed")?;
+    Ok(command_future.await)
 }
 
 pub async fn list_dhcp_states_in(runtime: NetRuntimeHandle) -> alloc::vec::Vec<InterfaceDhcpState> {

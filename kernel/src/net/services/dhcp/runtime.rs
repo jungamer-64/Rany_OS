@@ -684,6 +684,54 @@ fn discover_command_coalesces_on_the_periodic_owner_and_only_reports_current_off
     assert!(request().is_none());
 }
 
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn interface_status_distinguishes_dispatch_failure_from_the_live_dhcp_snapshot() {
+    use crate::net::api::dhcp::{get_dhcp_state_in, try_get_dhcp_state_in};
+    use crate::net::runtime::command::{ControlCommand, RuntimeCommand, new_command_channel_in};
+    use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
+    use core::pin::{Pin, pin};
+    use core::task::{Context, Waker};
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let if_id = NetIfId(7);
+    let interface = Arc::new(DhcpInterfaceRuntime::new(runtime, if_id, MacAddress::ZERO));
+    *interface.v4.state.lock().unwrap() = super::v4::DhcpState::Selecting;
+    runtime_state_for(runtime)
+        .interface_runtimes
+        .lock()
+        .ok()
+        .expect("DHCP registry")
+        .insert(if_id, interface);
+
+    // A host process has no CurrentCpu to take the command. Neither API may
+    // wait on an unsubmitted ticket, and the legacy read must not invent Init.
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut checked = pin!(try_get_dhcp_state_in(runtime, if_id));
+    assert_eq!(
+        checked.as_mut().poll(&mut cx),
+        Poll::Ready(Err("network event dispatch failed"))
+    );
+    let mut legacy = pin!(get_dhcp_state_in(runtime, if_id));
+    let Poll::Ready(snapshot) = legacy.as_mut().poll(&mut cx) else {
+        panic!("unsubmitted query must read the local snapshot");
+    };
+    assert_eq!(snapshot.v4_state, "Selecting");
+
+    let (reply, mut result) = new_command_channel_in(runtime);
+    let command = RuntimeCommand::Control(ControlCommand::GetDhcpState {
+        if_id: Some(if_id.0),
+        reply,
+    });
+    assert!(Pin::new(&mut result).poll(&mut cx).is_pending());
+    assert!(matches!(
+        RuntimeCommandHandler::new().dispatch(runtime, command, None),
+        EventHandleResult::Success
+    ));
+    assert_eq!(Pin::new(&mut result).poll(&mut cx), Poll::Ready(snapshot));
+    unregister_interface_runtime_in(runtime, if_id);
+}
+
 #[cfg(test)]
 #[test]
 fn unregister_revokes_the_interface_and_releases_its_owner() {
