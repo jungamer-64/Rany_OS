@@ -898,6 +898,25 @@ impl LiveUpdateManager {
         true
     }
 
+    // Once the caller publishes its own commit, the next update can use the
+    // committed cell as its source. Leave all other observer receipts intact.
+    pub(crate) fn acknowledge_committed_transition(&self, transition: UpdateTransition) {
+        let mut outcomes = self
+            .recent_outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = outcomes.iter().position(|outcome| {
+            matches!(
+                outcome,
+                CompletedUpdateOutcome::Committed { old_cell_id, new_cell_id, .. }
+                    if *old_cell_id == transition.old_cell_id
+                        && *new_cell_id == transition.new_cell_id
+            )
+        }) {
+            outcomes.remove(index);
+        }
+    }
+
     pub fn take_recent_outcome_for_cell(&self, cell_id: u64) -> Option<CompletedUpdateOutcome> {
         let mut outcomes = self
             .recent_outcomes
@@ -1166,6 +1185,51 @@ impl Default for LiveUpdateManager {
 #[cfg(test)]
 mod notification_tests {
     use super::*;
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn commit_acknowledges_only_its_exact_receipt() {
+        use CompletedUpdateOutcome::{Committed, RolledBack};
+
+        let manager = LiveUpdateManager::new();
+        let pair = |old_cell_id, new_cell_id| UpdateTransition {
+            old_cell_id,
+            new_cell_id,
+        };
+        manager.push_outcome(Committed {
+            old_cell_id: 1,
+            new_cell_id: 2,
+            at_tick: 10,
+        });
+        manager.push_outcome(RolledBack {
+            old_cell_id: 2,
+            new_cell_id: 3,
+            at_tick: 11,
+            reason: None,
+        });
+        for other in [pair(1, 3), pair(4, 2), pair(2, 3)] {
+            manager.acknowledge_committed_transition(other);
+        }
+        assert_eq!(
+            manager
+                .recent_outcomes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            2
+        );
+        manager.acknowledge_committed_transition(pair(1, 2));
+        manager.acknowledge_committed_transition(pair(1, 2));
+        assert!(matches!(
+            manager.take_recent_outcome_for_cell(2),
+            Some(RolledBack {
+                old_cell_id: 2,
+                new_cell_id: 3,
+                ..
+            })
+        ));
+        assert!(manager.take_recent_outcome_for_cell(2).is_none());
+    }
 
     fn context(phase: UpdatePhase) -> PendingUpdateContext {
         PendingUpdateContext {

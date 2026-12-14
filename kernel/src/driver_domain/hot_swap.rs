@@ -316,9 +316,9 @@ fn commit_owned(invocation: &super::LifecycleCall<'_>) -> Result<(), DriverDomai
     ))?;
 
     let live_update = crate::loader::live_update_manager();
-    if let Err(e) = live_update.commit_for_cell(current_cell_id.as_u64()) {
-        return Err(DriverDomainError::LiveUpdate(e));
-    }
+    let transition = live_update
+        .commit_for_cell(current_cell_id.as_u64())
+        .map_err(DriverDomainError::LiveUpdate)?;
 
     manager.with_cell_mut(id, |cell| {
         cell.hot_swap_state = HotSwapState::Complete;
@@ -326,6 +326,7 @@ fn commit_owned(invocation: &super::LifecycleCall<'_>) -> Result<(), DriverDomai
         cell.hot_swap_state = HotSwapState::Idle;
         cell.last_health_failure = None;
     })?;
+    live_update.acknowledge_committed_transition(transition);
 
     let name = manager.with_cell(id, |cell| cell.name.clone())?;
     log::info!("[DriverDomain] Hot-swap committed for '{}'\n", name);
