@@ -51,7 +51,8 @@ pub fn parse_alloc_uar_output(out_mbox: &CmdMailbox) -> u32 {
 /// DEALLOC_UAR コマンド入力の構築
 pub fn build_dealloc_uar_input(in_mbox: &mut CmdMailbox, uar_number: u32) {
     *in_mbox = CmdMailbox::zeroed();
-    in_mbox.write_be32(0x04, uar_number & 0x00FF_FFFF);
+    // Linux adc218676eef mlx5_ifc_dealloc_uar_in_bits: uar follows op_mod.
+    in_mbox.write_be32(0x08, uar_number & 0x00ff_ffff);
 }
 
 /// ALLOC_PD コマンド入力の構築

@@ -12,6 +12,24 @@ use crate::defs::{CmdOpcode, MLX5_CMD_MBOX_SIZE};
 use crate::device::{DeviceState, Mlx5Device};
 use crate::error::{CommandFailure, Mlx5Result};
 
+// Keep the doorbell and the exact grant (also for unusable BAR geometry)
+// until DEALLOC_UAR completes under its allocating UID.
+fn release_uar_grant(
+    inventory: &mut alloc::vec::Vec<super::UarAllocation>,
+    execute: impl FnOnce(u16, CmdOpcode, &CmdMailbox, u32, u32) -> Result<(), CommandFailure>,
+    detach_doorbell: impl FnOnce(u32),
+) -> Mlx5Result<()> {
+    let Some(allocation) = inventory.last() else {
+        return Ok(());
+    };
+    let mut input = CmdMailbox::zeroed();
+    build_dealloc_uar_input(&mut input, allocation.number);
+    execute(allocation.uid, CmdOpcode::DeallocUar, &input, 0x10, 0x10)?;
+    detach_doorbell(allocation.number);
+    inventory.pop();
+    Ok(())
+}
+
 enum TransportObject {
     Tir(u32),
     Tis(u32),
@@ -520,34 +538,28 @@ impl Mlx5Device {
         {
             return Err(Mlx5Error::DeviceNotReady);
         }
-        let Some(allocation) = self.allocated_uars.last() else {
+        if self.allocated_uars.is_empty() {
             return Ok(());
-        };
-        let (number, uid) = (allocation.number, allocation.uid);
+        }
         let command = self.cmd.as_mut().ok_or(Mlx5Error::DeviceNotReady)?;
         if !command.is_idle() {
             return Err(Mlx5Error::DeviceNotReady);
         }
-        let previous_uid = command.uid();
-        command.set_uid(uid);
-        // SAFETY: this finalizer retains writable command DMA and admitted an idle slot.
-        let mut command_input = CmdMailbox::zeroed();
-        let input = &mut command_input;
-        build_dealloc_uar_input(input, number);
-        let result = command.execute(
-            CmdOpcode::DeallocUar,
-            input,
-            MLX5_CMD_MBOX_SIZE as u32,
-            &mut self.cmd_output,
-            MLX5_CMD_MBOX_SIZE as u32,
-        );
-        command.set_uid(previous_uid);
-        result?;
-        if self.uar.as_ref().is_some_and(|uar| uar.number() == number) {
-            self.uar = None;
-        }
-        self.allocated_uars.pop();
-        Ok(())
+        release_uar_grant(
+            &mut self.allocated_uars,
+            |uid, opcode, input, in_len, out_len| {
+                let previous_uid = command.uid();
+                command.set_uid(uid);
+                let result = command.execute(opcode, input, in_len, &mut self.cmd_output, out_len);
+                command.set_uid(previous_uid);
+                result
+            },
+            |number| {
+                if self.uar.as_ref().is_some_and(|uar| uar.number() == number) {
+                    self.uar = None;
+                }
+            },
+        )
     }
 
     /// # Errors
@@ -635,6 +647,65 @@ impl Mlx5Device {
 mod tests {
     use super::*;
     use crate::error::Mlx5Error;
+
+    #[test]
+    fn uar_release_submits_only_the_recorded_page_and_allocating_uid() {
+        // Linux adc218676eef mlx5_ifc_alloc_uar_out_bits and
+        // mlx5_ifc_dealloc_uar_in_bits both place uar at bit 72.
+        for (id, completion) in [
+            ([0x12, 0x34, 0x56], Ok(())),
+            ([0, 0, 0], Err(CommandFailure::Rejected(3))),
+            (
+                [0xff, 0xff, 0xff],
+                Err(CommandFailure::OutcomeUnknown(Mlx5Error::CommandTimeout)),
+            ),
+            (
+                [0x80, 0, 1],
+                Err(CommandFailure::NotPublished(Mlx5Error::DeviceNotReady)),
+            ),
+        ] {
+            let mut reply = CmdMailbox::zeroed();
+            reply.data[8] = 0xab;
+            reply.data[9..12].copy_from_slice(&id);
+            let allocation = crate::device::UarAllocation {
+                number: parse_alloc_uar_output(&reply),
+                uid: 0x2345,
+            };
+            reply.data.fill(0);
+            let mut expected = [0u8; 16];
+            expected[9..12].copy_from_slice(&id);
+            let mut submitted = false;
+            let number = u32::from_be_bytes([0, id[0], id[1], id[2]]);
+            assert_eq!(allocation.number, number);
+            let mut inventory = alloc::vec![
+                crate::device::UarAllocation { number: 7, uid: 0 },
+                allocation,
+            ];
+            let mut detached = None;
+            let result = release_uar_grant(
+                &mut inventory,
+                |uid, opcode, input, in_len, out_len| {
+                    submitted = true;
+                    assert!(crate::cmd::CmdQueue::opcode_uses_uid(opcode));
+                    assert_eq!(
+                        (uid, opcode as u16, in_len, out_len),
+                        (0x2345, 0x803, 16, 16)
+                    );
+                    assert_eq!(&input.data[..16], &expected);
+                    completion
+                },
+                |n| detached = Some(n),
+            );
+            assert!(submitted);
+            assert_eq!(result, completion.map_err(CommandFailure::cause));
+            assert_eq!(detached, completion.is_ok().then_some(number));
+            assert_eq!(inventory.len(), if completion.is_ok() { 1 } else { 2 });
+            assert_eq!((inventory[0].number, inventory[0].uid), (7, 0));
+            if completion.is_err() {
+                assert_eq!((inventory[1].number, inventory[1].uid), (number, 0x2345));
+            }
+        }
+    }
 
     #[test]
     fn flow_release_submits_exact_nic_rx_mailboxes_and_preserves_outcomes() {
