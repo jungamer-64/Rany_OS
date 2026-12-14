@@ -746,8 +746,9 @@ impl NetworkStack {
         if !self.ingress_topology_ready() {
             return;
         }
+        let now = self.current_time();
         let pending = if let Some(state) = self.interfaces.get_mut(&if_id) {
-            state.ndp_pending_queue.drain_for(resolved_ip)
+            state.ndp_pending_queue.drain_for(resolved_ip, now)
         } else {
             Vec::new()
         };

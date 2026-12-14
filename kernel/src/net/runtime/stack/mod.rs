@@ -439,6 +439,12 @@ pub(crate) struct PendingIpv6Packet {
     queued_at: u64,
 }
 
+impl PendingIpv6Packet {
+    fn is_live(&self, current_time: u64) -> bool {
+        current_time.saturating_sub(self.queued_at) < NDP_PENDING_TIMEOUT_MS
+    }
+}
+
 /// NDP解決待ちキュー
 pub struct NdpPendingQueue {
     packets: VecDeque<PendingIpv6Packet>,
@@ -472,14 +478,16 @@ impl NdpPendingQueue {
         Ok(())
     }
 
-    /// 指定アドレス宛のパケットを取り出す
-    fn drain_for(&mut self, next_hop: &Ipv6Address) -> Vec<PendingIpv6Packet> {
+    /// 指定アドレス宛のパケットを取り出し、定期処理の合間に期限切れになったものは破棄する。
+    fn drain_for(&mut self, next_hop: &Ipv6Address, current_time: u64) -> Vec<PendingIpv6Packet> {
         let mut matched = Vec::new();
         let mut i = 0;
         // LOOP_PROOF: mode=bounded; reason=Each iteration removes one matching pending IPv6 packet or advances the index, exhausting the exclusively borrowed finite deque.;
         while i < self.packets.len() {
             if self.packets[i].next_hop == *next_hop {
-                if let Some(pkt) = self.packets.remove(i) {
+                if let Some(pkt) = self.packets.remove(i)
+                    && pkt.is_live(current_time)
+                {
                     matched.push(pkt);
                 }
             } else {
@@ -491,9 +499,39 @@ impl NdpPendingQueue {
 
     /// タイムアウトしたパケットを削除
     fn expire(&mut self, current_time: u64) {
-        self.packets
-            .retain(|pkt| current_time.saturating_sub(pkt.queued_at) < NDP_PENDING_TIMEOUT_MS);
+        self.packets.retain(|pkt| pkt.is_live(current_time));
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn ndp_drain_preserves_live_fifo_and_only_removes_the_resolved_next_hop() {
+    let src = Ipv6Address::parse_text("fe80::1").unwrap();
+    let peer = Ipv6Address::parse_text("fe80::2").unwrap();
+    let other = Ipv6Address::parse_text("fe80::3").unwrap();
+    let mut queue = NdpPendingQueue::new();
+    for (hop, queued_at) in [(peer, 0), (other, 0), (peer, 1), (other, 1), (peer, 2)] {
+        let payload = PendingIpv6Payload::Udp {
+            src_port: 5000,
+            dst_port: 5001,
+            hop_limit: 64,
+            data: crate::net::l4::udp::UdpPayload::Empty,
+        };
+        queue
+            .try_enqueue(hop, src, hop, payload, queued_at)
+            .unwrap();
+    }
+
+    // No periodic expiration has run. Age 2999 is live; age 3000 is not.
+    let ready = queue.drain_for(&peer, 3000);
+    assert_eq!(ready.len(), 2);
+    assert_eq!((ready[0].queued_at, ready[1].queued_at), (1, 2));
+    assert!(ready.iter().all(|pkt| pkt.next_hop == peer));
+    assert_eq!(queue.packets.len(), 2);
+    assert!(queue.packets.iter().all(|pkt| pkt.next_hop == other));
+    queue.expire(3000);
+    assert_eq!(queue.packets.len(), 1);
+    assert_eq!(queue.packets.front().unwrap().queued_at, 1);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
