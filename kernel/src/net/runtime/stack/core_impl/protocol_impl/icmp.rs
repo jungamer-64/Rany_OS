@@ -383,13 +383,9 @@ impl NetworkStack {
             }
         }
 
-        let orig_dst = ip.destination();
-        // RFC 1122: MUST NOT send ICMP errors for broadcast or multicast destinations.
-        if orig_dst.is_broadcast()
-            || orig_dst.is_multicast()
-            || (config.ipv4.subnet_mask.as_bytes()[0] != 0
-                && orig_dst == config.ipv4.broadcast_address())
-        {
+        // Only locally received datagrams reach this path. A reassembly
+        // timeout may outlive the address, and groups never get errors (RFC 1122).
+        if !config.ipv4.is_assigned_unicast(ip.destination()) {
             return false;
         }
 
@@ -994,5 +990,104 @@ impl NetworkStack {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn icmp_v4_distinguishes_host_routes_from_directed_broadcast() {
+    use crate::net::l3::ipv4::{PmtuEntry, data_checksum};
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::l4::udp::UdpEndpoint;
+    use crate::net::payload::PacketPayloadView;
+    use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+    use crate::net::types::InterfaceScope;
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    manager::init_network_manager_in(runtime);
+    let if_id = manager::register_interface_in(runtime, "icmp4", PrimaryPreference::Auto).unwrap();
+    let port = 50_000u16;
+    let _socket = UdpEndpoint::bind_in(runtime, InterfaceScope::Pinned(if_id), port, None).unwrap();
+    let peer = Ipv4Address::new([10, 20, 0, 1]);
+    let remote = Ipv4Address::new([10, 30, 0, 1]);
+    let low = Ipv4Address::new([10, 12, 0, 2]);
+    let high = Ipv4Address::new([10, 12, 0, 3]);
+    let group = Ipv4Address::new([224, 0, 0, 1]);
+    for (mask, local, dst, unicast) in [
+        (252, low, low, true),
+        (252, low, high, false),
+        (254, low, low, true),
+        (254, high, high, true),
+        (254, low, high, false),
+        (254, Ipv4Address::ANY, high, false),
+        (255, high, high, true),
+        (254, high, Ipv4Address::BROADCAST, false),
+        (255, high, group, false),
+    ] {
+        let mut stack = NetworkStack::new_in(runtime);
+        let mut config = NetworkConfig::default();
+        config.ipv4.address = local;
+        config.ipv4.subnet_mask = Ipv4Address::new([255, 255, 255, mask]);
+        if mask == 254 && local == low && dst == high {
+            // The datagram was addressed to us before reassembly. Refresh
+            // exactly as the stack does when delivery resumes on the new /31.
+            config.ipv4.address = high;
+            manager::set_interface_config_in(runtime, if_id, config).unwrap();
+            manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+            stack.refresh_interface_topology();
+            assert_eq!(stack.interface_config(if_id).unwrap().ipv4.address, dst);
+            config.ipv4.address = low;
+        }
+        manager::set_interface_config_in(runtime, if_id, config).unwrap();
+        manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
+        stack.refresh_interface_topology();
+        assert_eq!(stack.interface_config(if_id).unwrap().ipv4.address, local);
+
+        // A normal UDP datagram is eligible for a Port Unreachable only on unicast.
+        let mut original = [0; 28];
+        let mut ip = Ipv4PacketMut::new(&mut original).unwrap();
+        ip.init_header()
+            .set_source(peer)
+            .set_destination(dst)
+            .set_protocol(IpProtocol::Udp);
+        ip.payload_mut()
+            .copy_from_slice(&[0x75, 0x30, 0x75, 0x31, 0, 8, 0, 0]);
+        ip.finalize(8);
+        let original = PacketPayload::try_single(packet_fixture_with_data(&original)).unwrap();
+        assert_eq!(
+            stack.should_send_icmp_v4_error(if_id, &PacketPayloadView::new(&original), peer),
+            unicast
+        );
+
+        // A Fragmentation Needed message quotes the first 28 bytes of a
+        // 1500-byte datagram from the bound UDP port. Observe actual PMTU delivery.
+        let mut message = [0; 36];
+        message[0] = 3;
+        message[1] = DestUnreachCode::FragmentationNeeded as u8;
+        message[6..8].copy_from_slice(&1200u16.to_be_bytes());
+        let mut quote = Ipv4PacketMut::new(&mut message[8..]).unwrap();
+        quote
+            .init_header()
+            .set_source(local)
+            .set_destination(remote)
+            .set_protocol(IpProtocol::Udp)
+            .set_total_length(1500)
+            .update_checksum();
+        message[28..30].copy_from_slice(&port.to_be_bytes());
+        message[30..32].copy_from_slice(&30_001u16.to_be_bytes());
+        message[32..34].copy_from_slice(&1480u16.to_be_bytes());
+        let checksum = data_checksum(&message, 0);
+        message[2..4].copy_from_slice(&checksum.to_be_bytes());
+        let payload = PacketPayload::try_single(packet_fixture_with_data(&message)).unwrap();
+        stack.process_icmp_payload(runtime, if_id, payload, peer, dst, 64, 1);
+        let mtu = stack.effective_ipv4_pmtu(if_id, remote, 1);
+        assert_eq!(
+            mtu,
+            if unicast {
+                1200
+            } else {
+                usize::from(PmtuEntry::DEFAULT_MTU)
+            }
+        );
     }
 }

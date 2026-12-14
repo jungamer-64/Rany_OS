@@ -120,7 +120,35 @@ impl Ipv4Processor {
         }
         *addr == self.config.address
             || addr.is_broadcast()
-            || *addr == self.config.broadcast_address()
+            || self.config.is_directed_broadcast(*addr)
             || addr.is_multicast() // Allow multicast for group processing
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ipv4_local_delivery_distinguishes_point_to_point_peers_from_broadcast() {
+    use crate::net::payload::RxSlotBudget;
+
+    static SLOTS: RxSlotBudget = RxSlotBudget::new(1);
+    let mut config = Ipv4Config::default();
+    let mut ip = Ipv4Processor::new(config, &SLOTS);
+    let low = Ipv4Address::new([10, 1, 2, 8]);
+    let high = Ipv4Address::new([10, 1, 2, 9]);
+    assert!(ip.is_for_us(&high), "allow a DHCP offer before assignment");
+    for (local, peer) in [(low, high), (high, low)] {
+        config.address = local;
+        for mask in [254, 255] {
+            config.subnet_mask = Ipv4Address::new([255, 255, 255, mask]);
+            ip.set_config(config);
+            assert!(ip.is_for_us(&local));
+            assert!(!ip.is_for_us(&peer));
+            assert!(ip.is_for_us(&Ipv4Address::BROADCAST));
+            assert!(ip.is_for_us(&Ipv4Address::new([224, 0, 0, 1])));
+        }
+    }
+    config.subnet_mask = Ipv4Address::new([255, 255, 255, 252]);
+    ip.set_config(config);
+    assert!(ip.is_for_us(&Ipv4Address::new([10, 1, 2, 11])));
+    assert!(!ip.is_for_us(&Ipv4Address::new([10, 1, 2, 10])));
 }

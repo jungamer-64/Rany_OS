@@ -21,7 +21,26 @@ impl Ipv4Config {
         self.address.same_subnet(addr, self.subnet_mask)
     }
 
-    /// Get broadcast address for the subnet
+    /// Is this the subnet's directed broadcast, not the limited broadcast?
+    /// Both /31 endpoints are hosts (RFC 3021 §2), and /32 is a host route.
+    pub(crate) fn is_directed_broadcast(&self, destination: Ipv4Address) -> bool {
+        !destination.is_broadcast()
+            && self.subnet_mask.to_u32().count_zeros() > 1
+            && destination == self.broadcast_address()
+    }
+
+    /// TCP and ICMP require the current ingress address, even after reassembly.
+    /// The unconfigured IPv4 receive exception is for DHCP, not local unicast.
+    pub(crate) fn is_assigned_unicast(&self, destination: Ipv4Address) -> bool {
+        destination == self.address
+            && !destination.is_any()
+            && !destination.is_multicast()
+            && !destination.is_broadcast()
+            && !self.is_directed_broadcast(destination)
+    }
+
+    /// Compute the all-host-bits-set address, even for /31 and /32.
+    /// Use `is_directed_broadcast` to classify an incoming destination.
     pub fn broadcast_address(&self) -> Ipv4Address {
         let net = self.address.apply_mask(self.subnet_mask);
         let inv_mask = Ipv4Address::new([

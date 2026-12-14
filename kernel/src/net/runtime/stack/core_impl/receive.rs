@@ -14,22 +14,6 @@ use crate::net::l4::tcp::tcp_rx::{TcpAddresses, process_tcp_window_on};
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::transport::tcp_table_in;
 
-// RFC 9293 §3.9.2.3: silently discard group traffic before TCP can
-// consult a listener or generate a reply, including after reassembly.
-fn tcp_ipv4_destination(config: &Ipv4Config, destination: Ipv4Address) -> bool {
-    // IPv4 accepts unicast DHCP offers before assignment. A TCP listener
-    // must only see the address assigned to its ingress interface.
-    if destination != config.address
-        || destination.is_any()
-        || destination.is_multicast()
-        || destination.is_broadcast()
-    {
-        return false;
-    }
-    // Neither a point-to-point /31 (RFC 3021) nor a /32 has a directed broadcast.
-    config.subnet_mask.to_u32().count_zeros() <= 1 || destination != config.broadcast_address()
-}
-
 fn tcp_ipv6_destination(destination: Ipv6Address) -> bool {
     !destination.is_unspecified() && !destination.is_multicast()
 }
@@ -48,10 +32,7 @@ impl NetworkStack {
         let Some(ingress_config) = self.interface_config(ingress_if_id) else {
             return;
         };
-        if dst_ip.is_broadcast()
-            || dst_ip.is_multicast()
-            || dst_ip == ingress_config.ipv4.broadcast_address()
-        {
+        if !ingress_config.ipv4.is_assigned_unicast(dst_ip) {
             return;
         }
 
@@ -176,11 +157,13 @@ impl NetworkStack {
             IpProtocol::Udp => {
                 self.process_udp_payload(if_id, transport, source, destination, hop_limit, now);
             }
+            // RFC 9293 §3.9.2.3: silently discard group traffic before TCP
+            // can consult a listener or generate a reply, even after reassembly.
             IpProtocol::Tcp
                 if !self
                     .interfaces
                     .get(&if_id)
-                    .is_some_and(|state| tcp_ipv4_destination(&state.config.ipv4, destination)) =>
+                    .is_some_and(|state| state.config.ipv4.is_assigned_unicast(destination)) =>
             {
                 self.record_dropped_on(if_id);
             }
@@ -849,13 +832,13 @@ mod tcp_destination_tests {
     fn tcp_ipv4_requires_assignment_on_ingress() {
         let destination = Ipv4Address::new([10, 1, 2, 9]);
         let mut config = Ipv4Config::default();
-        assert!(!tcp_ipv4_destination(&config, destination));
+        assert!(!config.is_assigned_unicast(destination));
         config.address = Ipv4Address::new([10, 1, 2, 10]);
-        assert!(!tcp_ipv4_destination(&config, destination));
+        assert!(!config.is_assigned_unicast(destination));
         config.address = destination;
-        assert!(tcp_ipv4_destination(&config, destination));
+        assert!(config.is_assigned_unicast(destination));
         config.address = Ipv4Address::LOOPBACK;
-        assert!(tcp_ipv4_destination(&config, Ipv4Address::LOOPBACK));
+        assert!(config.is_assigned_unicast(Ipv4Address::LOOPBACK));
     }
 
     #[test]
@@ -865,7 +848,7 @@ mod tcp_destination_tests {
             subnet_mask: Ipv4Address::new([255, 255, 255, 248]),
             ..Ipv4Config::default()
         };
-        assert!(tcp_ipv4_destination(&config, config.address));
+        assert!(config.is_assigned_unicast(config.address));
         for destination in [
             Ipv4Address::ANY,
             Ipv4Address::BROADCAST,
@@ -877,13 +860,13 @@ mod tcp_destination_tests {
                 address: destination,
                 ..config
             };
-            assert!(!tcp_ipv4_destination(&invalid, destination));
+            assert!(!invalid.is_assigned_unicast(destination));
         }
         // The upper endpoint remains unicast even with all host bits set.
         config.subnet_mask = Ipv4Address::new([255, 255, 255, 254]);
-        assert!(tcp_ipv4_destination(&config, config.address));
+        assert!(config.is_assigned_unicast(config.address));
         config.subnet_mask = Ipv4Address::new([255, 255, 255, 255]);
-        assert!(tcp_ipv4_destination(&config, config.address));
+        assert!(config.is_assigned_unicast(config.address));
     }
 
     #[test]
