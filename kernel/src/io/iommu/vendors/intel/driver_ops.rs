@@ -254,10 +254,16 @@ impl IntelIommuDriver {
             return controller.destroy_domain(domain_id);
         }
         let registry = self.registry()?;
-        // Try all controllers as the domain could be on any of them
         let mut found = false;
         for controller in &registry.controllers {
-            if controller.domain(domain_id).is_some() {
+            // Only confirmed absence can be skipped on retry. Release the
+            // registry lock before destroy_domain takes it for retirement.
+            let present = controller
+                .domains
+                .lock()
+                .map_err(|_| IommuError::Poisoned)?
+                .contains_key(&domain_id);
+            if present {
                 controller.destroy_domain(domain_id)?;
                 found = true;
             }
