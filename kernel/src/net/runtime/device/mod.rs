@@ -37,8 +37,8 @@ use kernel_api::service::netdev::{
     NETDEV_FLAG_INTERRUPT_MODERATION, NETDEV_FLAG_LINK_UP, NETDEV_FLAG_PRIMARY, NetDeviceInfo,
     NetDevicePort, NetDriverEvent, NetLogLevel, NetPortId, NetPortRegistration,
     NetPortRuntimeCookie, NetPortRuntimeHandle, NetPortRuntimeOps, NetPortStats, NetTxMeta,
-    PrimaryPortPolicy, ReceivedPacket, RxBuffer, RxSubmitError, TxDeviceOutcome, TxLeaseId,
-    TxPacketSubmission,
+    PrimaryPortPolicy, ReceivedPacket, RxBuffer, RxLeaseError, RxSubmitError, TxDeviceOutcome,
+    TxLeaseId, TxPacketSubmission,
 };
 
 const NET_DEVICE_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -47,15 +47,10 @@ const NET_DEVICE_EVENT_QUEUE_CAPACITY: usize = 256;
 /// its own limits (IPv4 and IPv6 reassembly, TCP out-of-order segments and
 /// socket receive queues); the pool covers all of them together with the
 /// buffers a device keeps posted, so retention cannot starve reception.
-pub(crate) const RX_POOL_SLOTS: usize =
-    crate::net::l3::ipv4::FragmentReassembler::MAX_HELD_FRAGMENTS
-        + crate::net::l3::ipv6::fragment::Ipv6FragmentReassembler::MAX_HELD_FRAGMENTS
-        + crate::net::l4::tcp::ooo_queue::MAX_OOO_SLOTS
-        + crate::net::l4::socket::RX_SOCKET_RETENTION_LIMIT
-        + RX_POSTED_RESERVE;
-
-/// Buffers kept for posting to the device while every retention limit is full.
-const RX_POSTED_RESERVE: usize = 256;
+const RX_RETENTION_SLOTS: usize = crate::net::l3::ipv4::FragmentReassembler::MAX_HELD_FRAGMENTS
+    + crate::net::l3::ipv6::fragment::Ipv6FragmentReassembler::MAX_HELD_FRAGMENTS
+    + crate::net::l4::tcp::ooo_queue::MAX_OOO_SLOTS
+    + crate::net::l4::socket::RX_SOCKET_RETENTION_LIMIT;
 
 fn runtime_context_for(runtime: NetRuntimeHandle) -> &'static NetRuntimeContext {
     runtime.context()
@@ -186,17 +181,24 @@ fn port_handle_for_callback(
         .cloned()
 }
 
-fn runtime_lease_rx_buffer(cookie: NetPortRuntimeCookie, port_id: NetPortId) -> Option<RxBuffer> {
-    let context = runtime_context_from_cookie(cookie).ok()?;
-    let handle = port_handle_for_callback(context, port_id)?;
+fn runtime_lease_rx_buffer(
+    cookie: NetPortRuntimeCookie,
+    port_id: NetPortId,
+) -> Result<RxBuffer, RxLeaseError> {
+    use crate::net::datapath::mempool::MempoolError;
+    let context = runtime_context_from_cookie(cookie).map_err(|_| RxLeaseError::PortUnavailable)?;
+    let handle = port_handle_for_callback(context, port_id).ok_or(RxLeaseError::PortUnavailable)?;
     if !handle.lifecycle().accepts_events() {
-        return None;
+        return Err(RxLeaseError::PortUnavailable);
     }
     let packet = handle
         .rx_pool
         .alloc(kernel_api::resource::net::DEFAULT_PACKET_HEADROOM)
-        .ok()?;
-    RxBuffer::try_from_empty_packet(packet).ok()
+        .map_err(|cause| match cause {
+            MempoolError::OutOfBuffers => RxLeaseError::PoolExhausted,
+            _ => RxLeaseError::BufferUnavailable,
+        })?;
+    RxBuffer::try_from_empty_packet(packet).map_err(|_| RxLeaseError::BufferUnavailable)
 }
 
 fn runtime_submit_rx(
@@ -406,8 +408,9 @@ impl NetDeviceHandle {
             Ok(tx) => tx,
             Err(_) => return Err((driver, "TX lease storage allocation failed")),
         };
+        let rx_slots = RX_RETENTION_SLOTS + usize::from(driver.posted_rx_slots());
         let Some(rx_geometry) =
-            crate::net::datapath::mempool::PacketPoolGeometry::rx(info.mtu, RX_POOL_SLOTS)
+            crate::net::datapath::mempool::PacketPoolGeometry::rx(info.mtu, rx_slots)
         else {
             return Err((driver, "device MTU has no RX buffer geometry"));
         };
@@ -500,9 +503,8 @@ impl NetDeviceHandle {
         info.port_id = binding.port_id;
         info.if_id = Some(binding.if_id.0);
         info.flags |= NETDEV_FLAG_BOUND_PORT;
-        if self.lifecycle() == PortLifecycle::Running && stats.initialized {
-            info.flags |= NETDEV_FLAG_LINK_UP;
-        }
+        // Registration flags are a boot-time snapshot, not current carrier state.
+        info.flags &= !(NETDEV_FLAG_LINK_UP | NETDEV_FLAG_ADMIN_UP | NETDEV_FLAG_PRIMARY);
         if stats.initialized || stats.rx_packets > 0 || stats.tx_packets > 0 {
             info.flags |= NETDEV_FLAG_HEALTHY;
         }
@@ -510,13 +512,16 @@ impl NetDeviceHandle {
             info.flags |= NETDEV_FLAG_PRIMARY;
         }
         if let Ok(Some(interface)) = manager::get_interface_in(runtime, binding.if_id) {
+            if self.lifecycle() == PortLifecycle::Running
+                && interface.link_state == manager::LinkState::Up
+            {
+                info.flags |= NETDEV_FLAG_LINK_UP;
+            }
             if matches!(
                 interface.administrative_state,
                 manager::AdministrativeState::Enabled
             ) {
                 info.flags |= NETDEV_FLAG_ADMIN_UP;
-            } else {
-                info.flags &= !NETDEV_FLAG_ADMIN_UP;
             }
         }
         info

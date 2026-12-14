@@ -1298,7 +1298,8 @@ pub struct AbiNetPortInfo {
     pub mtu: u32,
     pub flags: u32,
     pub mac: [u8; 6],
-    pub reserved0: [u8; 2],
+    /// Maximum simultaneous RX leases across all negotiated receive queues.
+    pub posted_rx_slots: u16,
     pub name_ptr: *const u8,
     pub name_len: usize,
 }

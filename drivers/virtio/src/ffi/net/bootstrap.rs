@@ -76,6 +76,7 @@ pub(super) struct Network {
     pub control: Option<Mutex<ControlSlot>>,
     pub pairs: PairEnablement,
     pub next_tx: AtomicU32,
+    pub next_rx: AtomicU32,
     pub reported_link: Mutex<Option<bool>>,
 }
 
@@ -219,6 +220,7 @@ impl Runtime {
             control,
             pairs: enablement,
             next_tx: AtomicU32::new(0),
+            next_rx: AtomicU32::new(0),
             reported_link: Mutex::new(None),
         })
     }

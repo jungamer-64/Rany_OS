@@ -1239,8 +1239,17 @@ extern "C" fn mlx5_netdev_set_interrupts_enabled(_opaque: u64, enabled: bool) ->
     })
 }
 
-fn netdev_registration(state: &Mlx5StandaloneState) -> AbiNetPortRegistration {
-    AbiNetPortRegistration::new(
+fn netdev_registration(
+    state: &Mlx5StandaloneState,
+) -> kernel_api::error::KapiResult<AbiNetPortRegistration> {
+    let posted_rx_slots = state
+        .rx_slots
+        .iter()
+        .try_fold(0u16, |total, ring| {
+            total.checked_add(u16::try_from(ring.len()).ok()?)
+        })
+        .ok_or(kernel_api::error::KapiError::InvalidSize)?;
+    Ok(AbiNetPortRegistration::new(
         AbiNetPortInfo {
             port_id: 0x0002_0000,
             queue_pairs: cmp::max(state.device.num_rqs(), state.device.num_sqs()) as u16,
@@ -1248,7 +1257,7 @@ fn netdev_registration(state: &Mlx5StandaloneState) -> AbiNetPortRegistration {
             mtu: state.device.port(0).map(|port| port.mtu()).unwrap_or(1500),
             flags: port_flags(&state.device),
             mac: reported_mac(&state.device),
-            reserved0: [0; 2],
+            posted_rx_slots,
             name_ptr: mlx5_driver_name().as_ptr(),
             name_len: mlx5_driver_name().len(),
         },
@@ -1263,7 +1272,7 @@ fn netdev_registration(state: &Mlx5StandaloneState) -> AbiNetPortRegistration {
             stop: mlx5_netdev_stop,
             set_interrupts_enabled: mlx5_netdev_set_interrupts_enabled,
         },
-    )
+    ))
 }
 
 // ============================================================================
@@ -1444,7 +1453,7 @@ impl AsyncDriver for Mlx5AsyncDriver {
             if !matches!(state.lifecycle, Mlx5Lifecycle::Running) {
                 return Err(kernel_api::error::KapiError::IoError);
             }
-            netdev_registration(state)
+            netdev_registration(state)?
         };
 
         let outcome = kernel_api::service::kernel::instance().register_netdev_port(&registration);

@@ -494,8 +494,15 @@ impl RxSubmitError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RxLeaseError {
+    PortUnavailable,
+    PoolExhausted,
+    BufferUnavailable,
+}
+
 pub struct NetPortRuntimeOps {
-    pub lease_rx_buffer: fn(NetPortRuntimeCookie, NetPortId) -> Option<RxBuffer>,
+    pub lease_rx_buffer: fn(NetPortRuntimeCookie, NetPortId) -> Result<RxBuffer, RxLeaseError>,
     pub submit_rx: fn(NetPortRuntimeCookie, NetPortId, ReceivedPacket) -> Result<(), RxSubmitError>,
     pub complete_tx_lease:
         fn(NetPortRuntimeCookie, NetPortId, TxLeaseId, TxDeviceOutcome) -> Result<(), &'static str>,
@@ -507,7 +514,7 @@ pub struct NetPortRuntimeOps {
 
 impl NetPortRuntimeOps {
     pub const fn new(
-        lease_rx_buffer: fn(NetPortRuntimeCookie, NetPortId) -> Option<RxBuffer>,
+        lease_rx_buffer: fn(NetPortRuntimeCookie, NetPortId) -> Result<RxBuffer, RxLeaseError>,
         submit_rx: fn(NetPortRuntimeCookie, NetPortId, ReceivedPacket) -> Result<(), RxSubmitError>,
         complete_tx_lease: fn(
             NetPortRuntimeCookie,
@@ -559,6 +566,12 @@ impl NetPortRuntimeHandle {
     }
 
     pub fn lease_rx_buffer(self) -> Option<RxBuffer> {
+        self.try_lease_rx_buffer().ok()
+    }
+
+    /// # Errors
+    /// Distinguishes transient pool pressure from stopped ports and backing failures.
+    pub fn try_lease_rx_buffer(self) -> Result<RxBuffer, RxLeaseError> {
         (self.ops.lease_rx_buffer)(self.context, self.port_id)
     }
 
@@ -615,6 +628,12 @@ impl core::fmt::Debug for NetPortRuntimeHandle {
 /// Successful stop ends every access and callback; failure retains their owners.
 pub unsafe trait NetDevicePort: Send + Sync {
     fn info(&self) -> NetDeviceInfo;
+
+    /// Maximum concurrent posted leases. Synchronous software ports acquire
+    /// one frame at a time; hardware ports must report all receive rings.
+    fn posted_rx_slots(&self) -> u16 {
+        1
+    }
 
     /// # Errors
     ///

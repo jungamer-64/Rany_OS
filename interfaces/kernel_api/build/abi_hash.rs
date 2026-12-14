@@ -216,6 +216,7 @@ mod tests {
                 "pub struct KernelApiV4 {",
                 "pub struct KernelApiV4 { pub added: u64,",
             ),
+            ("pub posted_rx_slots: u16,", "pub reserved0: [u8; 2],"),
             (
                 "pub struct IpcMessage {",
                 "pub struct IpcMessage { pub added: u64,",

@@ -622,6 +622,7 @@ fn register_port_prefer_primary_updates_primary_selection_smoke(runtime: NetRunt
 
 fn primary_link_callback_promotes_secondary(runtime: NetRuntimeHandle) {
     let (state_a, driver_a) = fake_driver();
+    state_a.set_stats(0, 0, true);
     let (_, driver_b) = fake_driver();
 
     let if_a = register_test_port(runtime, 93, driver_a, PrimaryPortPolicy::Auto)
@@ -630,7 +631,18 @@ fn primary_link_callback_promotes_secondary(runtime: NetRuntimeHandle) {
         .expect("register second port");
     assert_eq!(manager::primary_interface_in(runtime), Some(if_a));
 
+    let link_up = || {
+        let info = port_info_for_test(runtime, test_port_id(93)).expect("first port");
+        info.flags & NETDEV_FLAG_LINK_UP != 0
+    };
+    assert!(link_up());
     state_a.update_link(false).expect("publish link down");
+    assert!(
+        port_stats_in(runtime, test_port_id(93))
+            .unwrap()
+            .initialized
+    );
+    assert!(!link_up());
 
     assert_eq!(manager::primary_interface_in(runtime), Some(if_b));
     assert!(!manager::is_interface_operational_in(runtime, if_a));

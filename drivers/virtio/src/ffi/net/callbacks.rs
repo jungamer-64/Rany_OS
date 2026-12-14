@@ -17,11 +17,49 @@ use kernel_api::service::netdev::{
 
 const POLL_BATCH: usize = 32;
 
+enum PollMode {
+    Startup,
+    Running,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Refill {
+    Complete,
+    Deferred,
+}
+
+fn visit_rx<T>(
+    queues: &[T],
+    cursor: &AtomicU32,
+    mut visit: impl FnMut(&T) -> Result<Refill, AbiError>,
+) -> Result<Refill, AbiError> {
+    if queues.is_empty() {
+        return Err(AbiError::NotInitialized);
+    }
+    // Rotate first access to newly freed leases without holding multiple queue locks.
+    let start = cursor.fetch_add(1, Ordering::Relaxed) as usize % queues.len();
+    let (prefix, suffix) = queues.split_at(start);
+    let mut result = Refill::Complete;
+    for slot in suffix.iter().chain(prefix) {
+        if visit(slot)? == Refill::Deferred {
+            result = Refill::Deferred;
+        }
+    }
+    Ok(result)
+}
+
 pub(super) fn registration(runtime: &Arc<Runtime>) -> KapiResult<AbiNetPortRegistration> {
     let phase = runtime.phase.read();
     let Phase::Configured(network) = &*phase else {
         return Err(KapiError::Busy);
     };
+    let posted_rx_slots = network
+        .rx
+        .iter()
+        .try_fold(0u16, |total, slot| {
+            total.checked_add(slot.lock().layout.size())
+        })
+        .ok_or(KapiError::InvalidSize)?;
     let max_tx_segments = network
         .tx
         .iter()
@@ -38,13 +76,13 @@ pub(super) fn registration(runtime: &Arc<Runtime>) -> KapiResult<AbiNetPortRegis
         AbiNetPortInfo {
             port_id: runtime.device.raw(),
             queue_pairs: network.enabled_pairs()?,
+            posted_rx_slots,
             max_tx_segments,
             mtu: u32::from(network.configuration.mtu()),
             mac: network.configuration.mac(),
             name_ptr: b"virtio-net".as_ptr(),
             name_len: b"virtio-net".len(),
             flags: port_flags,
-            ..AbiNetPortInfo::default()
         },
         opaque,
         AbiNetPortOps {
@@ -118,7 +156,7 @@ unsafe extern "C" fn start(opaque: u64, table: *const AbiNetPortRuntime) -> i32 
         }
         // Publication precedes RX acquisition. Failed startup therefore preserves
         // the binding and every posted packet for the host's unregister retry.
-        poll_runtime(runtime) as i32
+        poll_runtime(runtime, PollMode::Startup) as i32
     })
 }
 
@@ -218,7 +256,7 @@ unsafe extern "C" fn poll(opaque: u64, _if_id: u16) -> i32 {
         let Some(runtime) = (unsafe { runtime(opaque) }) else {
             return AbiError::InvalidParam as i32;
         };
-        poll_runtime(runtime) as i32
+        poll_runtime(runtime, PollMode::Running) as i32
     })
 }
 
@@ -235,7 +273,7 @@ unsafe extern "C" fn handle_event(opaque: u64, _if_id: u16, event: AbiNetDriverE
         let Some(runtime) = (unsafe { runtime(opaque) }) else {
             return AbiError::InvalidParam as i32;
         };
-        poll_runtime(runtime) as i32
+        poll_runtime(runtime, PollMode::Running) as i32
     })
 }
 
@@ -243,7 +281,7 @@ unsafe extern "C" fn handle_event(opaque: u64, _if_id: u16, event: AbiNetDriverE
     unsafe_code,
     reason = "Live retains every packet runtime callback through this bounded normal-task queue batch"
 )]
-fn poll_runtime(runtime: &Runtime) -> AbiError {
+fn poll_runtime(runtime: &Runtime, mode: PollMode) -> AbiError {
     let phase = runtime.phase.read();
     let Phase::Live { network, binding } = &*phase else {
         return AbiError::DeviceBusy;
@@ -280,10 +318,10 @@ fn poll_runtime(runtime: &Runtime) -> AbiError {
             }
         }
     }
-    for slot in &network.rx {
+    let refill = visit_rx(&network.rx, &network.next_rx, |slot| {
         let mut slot = slot.lock();
         let RxStage::Ready(queue) = &mut slot.stage else {
-            return AbiError::DeviceBusy;
+            return Err(AbiError::DeviceBusy);
         };
         for index in 0..POLL_BATCH {
             match queue.poll() {
@@ -305,7 +343,7 @@ fn poll_runtime(runtime: &Runtime) -> AbiError {
                     log::error!("VirtIO RX owner retained after fault: {cause:?}");
                     runtime.transport.add_status(status::VIRTIO_STATUS_FAILED);
                     runtime.counters.rx_errors.fetch_add(1, Ordering::Relaxed);
-                    return AbiError::IoError;
+                    return Err(AbiError::IoError);
                 }
             }
         }
@@ -317,10 +355,13 @@ fn poll_runtime(runtime: &Runtime) -> AbiError {
             // backing until hardware completion or this cell's observed stop.
             let packet = match unsafe { CpuRxLease::acquire(*binding) } {
                 Ok(packet) => packet,
+                Err(AbiError::ResourceExhausted) => {
+                    queue.notify_pending();
+                    return Ok(Refill::Deferred);
+                }
                 Err(cause) => {
                     queue.notify_pending();
-                    request_poll(runtime, *binding);
-                    return cause;
+                    return Err(cause);
                 }
             };
             // SAFETY: this packet belongs to the retained port, DRIVER_OK and
@@ -330,7 +371,7 @@ fn poll_runtime(runtime: &Runtime) -> AbiError {
                 Ok(QueueSubmitOutcome::PublicationUncertain { .. }) => {
                     queue.notify_pending();
                     runtime.transport.add_status(status::VIRTIO_STATUS_FAILED);
-                    return AbiError::IoError;
+                    return Err(AbiError::IoError);
                 }
                 Err(failure) => {
                     queue.notify_pending();
@@ -338,11 +379,22 @@ fn poll_runtime(runtime: &Runtime) -> AbiError {
                     // Pre-publication CPU ownership returns this unused lease;
                     // the framework retains any failed automatic return.
                     drop(failure.lease);
-                    return cause;
+                    return Err(cause);
                 }
             }
         }
         queue.notify_pending();
+        Ok(Refill::Complete)
+    });
+    match refill {
+        Ok(Refill::Complete) => {}
+        // Initial publication still requires a fully posted device. Only a
+        // running port has a worker that can service the deferred refill.
+        Ok(Refill::Deferred) if matches!(mode, PollMode::Startup) => {
+            return AbiError::ResourceExhausted;
+        }
+        Ok(Refill::Deferred) => more = true,
+        Err(cause) => return cause,
     }
     if let Ok(link) = network.configuration.link_up(&runtime.transport) {
         let mut reported = network.reported_link.lock();
@@ -480,9 +532,45 @@ unsafe extern "C" fn set_interrupts_enabled(opaque: u64, enabled: bool) -> i32 {
         // A used entry could precede the flag update without raising an interrupt.
         // Rechecking after enable consumes that work before the host goes idle.
         if enabled {
-            poll_runtime(runtime) as i32
+            poll_runtime(runtime, PollMode::Running) as i32
         } else {
             AbiError::Success as i32
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_refill_visits_every_queue_and_rotates_priority() {
+        let cursor = AtomicU32::new(0);
+        for first in 0..3 {
+            let mut seen = [0; 3];
+            let mut count = 0;
+            let result = visit_rx(&[0, 1, 2], &cursor, |&id| {
+                seen[count] = id;
+                count += 1;
+                Ok(if id == first {
+                    Refill::Deferred
+                } else {
+                    Refill::Complete
+                })
+            });
+            assert_eq!(result, Ok(Refill::Deferred));
+            assert_eq!(seen, [first, (first + 1) % 3, (first + 2) % 3]);
+        }
+    }
+
+    #[test]
+    fn hard_failure_stops_the_round_even_after_a_deferred_refill() {
+        let cursor = AtomicU32::new(0);
+        let result = visit_rx(&[0, 1, 2], &cursor, |&id| match id {
+            0 => Ok(Refill::Deferred),
+            1 => Err(AbiError::DeviceNotFound),
+            _ => panic!("stopped port must not issue another lease"),
+        });
+        assert_eq!(result, Err(AbiError::DeviceNotFound));
+    }
 }

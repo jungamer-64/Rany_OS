@@ -30,7 +30,7 @@ use kernel_api::resource::net::PacketByteCount;
 use kernel_api::service::netdev::{
     MacAddress, NetDeviceInfo, NetDevicePort, NetDriverEvent, NetPortId, NetPortRegistration,
     NetPortRuntimeHandle, NetPortStats, NetRxFrameLayout, NetRxMeta, NetTxMeta, PrimaryPortPolicy,
-    RxBuffer, RxSubmitError, TxLeaseId, TxPacketSubmission,
+    RxBuffer, RxLeaseError, RxSubmitError, TxLeaseId, TxPacketSubmission,
 };
 use kernel_api::service::storage::{StorageDeviceInfo, StorageTransport};
 use x86_64::PhysAddr;
@@ -784,8 +784,11 @@ extern "C" fn runtime_lease_rx_buffer(runtime_cookie: u64, out_lease: *mut AbiRx
         return AbiErrorCode::InvalidParam as i32;
     };
     cookie.with_state(|state| {
-        let Some(buffer) = state.runtime.lease_rx_buffer() else {
-            return AbiErrorCode::OutOfMemory as i32;
+        let buffer = match state.runtime.try_lease_rx_buffer() {
+            Ok(buffer) => buffer,
+            Err(RxLeaseError::PoolExhausted) => return AbiErrorCode::ResourceExhausted as i32,
+            Err(RxLeaseError::PortUnavailable) => return AbiErrorCode::DeviceNotFound as i32,
+            Err(RxLeaseError::BufferUnavailable) => return AbiErrorCode::IoError as i32,
         };
         let writable = buffer.writable_region();
         let device_addr = match state
@@ -1001,6 +1004,9 @@ impl NetdevPortAdapter {
         driver_name: &'static str,
         dma_device: IommuDeviceId,
     ) -> Result<Self, AbiErrorCode> {
+        if registration.info.posted_rx_slots == 0 {
+            return Err(AbiErrorCode::InvalidParam);
+        }
         let Some(max_tx_segments) = NonZeroU16::new(registration.info.max_tx_segments) else {
             return Err(AbiErrorCode::InvalidParam);
         };
@@ -1018,6 +1024,10 @@ impl NetdevPortAdapter {
 
 // SAFETY: the retained runtime and callback code owners outlive DMA; accepted routes complete only after device release and stop preserves failures.
 unsafe impl NetDevicePort for NetdevPortAdapter {
+    fn posted_rx_slots(&self) -> u16 {
+        self.registration.info.posted_rx_slots
+    }
+
     fn info(&self) -> NetDeviceInfo {
         let info = self.registration.info;
         NetDeviceInfo {
@@ -1682,7 +1692,7 @@ mod tests {
             mtu: 1500,
             flags: 0,
             mac: [0x02, 0, 0, 0, 0, port_index as u8],
-            reserved0: [0; 2],
+            posted_rx_slots: 1,
             name_ptr: core::ptr::null(),
             name_len: 0,
         }
