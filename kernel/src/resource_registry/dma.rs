@@ -1082,7 +1082,10 @@ pub(crate) fn cleanup_owner(owner: DomainId) -> DmaCleanupStats {
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
-pub(crate) use retirement_tests::{assert_single_retirement_turn, assert_unmap_retry_ownership};
+pub(crate) use retirement_tests::{
+    assert_abandoned_transfer_retirement, assert_single_retirement_turn,
+    assert_unmap_retry_ownership,
+};
 
 #[cfg(test)]
 mod retirement_tests {
@@ -1231,6 +1234,24 @@ mod retirement_tests {
         assert_eq!(slot.as_ref().unwrap().cause(), DmaLeaseError::StaleLease);
         assert_eq!(stale.attempts.load(Ordering::Relaxed), 1);
         assert_eq!(stale.abandoned.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    pub(crate) fn assert_abandoned_transfer_retirement(
+        scheduler: &crate::io::io_scheduler::IoScheduler,
+        handoff: impl FnOnce(CpuDmaLease),
+    ) {
+        let owner = retirement_lease();
+        handoff(CpuDmaLease::from_authority(owner.clone()));
+        scheduler.reap_abandoned();
+        assert_eq!(owner.attempts.load(Ordering::Relaxed), 0);
+        assert!(!owner.released.load(Ordering::Acquire));
+        owner.failed.store(false, Ordering::Release);
+        scheduler.reap_abandoned();
+        scheduler.reap_abandoned();
+        assert_eq!(owner.attempts.load(Ordering::Relaxed), 1);
+        assert!(owner.released.load(Ordering::Acquire));
+        assert_eq!(owner.abandoned.load(Ordering::Relaxed), 0);
     }
 
     fn retained_lease(scheduler: &crate::io::io_scheduler::IoScheduler) -> Arc<RetirementLease> {

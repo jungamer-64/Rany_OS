@@ -148,6 +148,58 @@ fn abandoned_in_flight_request_remains_owned_until_completion() {
     scheduler.reap_abandoned();
 }
 
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn cancelled_and_dispatched_transfers_retire_the_returned_cpu_lease_once() {
+    use crate::resource_registry::dma::assert_abandoned_transfer_retirement;
+
+    for dispatched in [false, true] {
+        let scheduler = registered_scheduler();
+        assert_abandoned_transfer_retirement(&scheduler, |buffer| {
+            let lease = buffer.lease_id();
+            let command = IoCommand::BlockRead {
+                lba: 0,
+                blocks: 1,
+                buffer,
+            };
+            let future = scheduler.submit_command(DeviceId::Custom(1), command, IoPriority::Normal);
+            let id = future.request_id();
+            assert_eq!(scheduler.next_request(), Some(id));
+            let expected = if dispatched {
+                // Take the route locally; no driver sees or arms this CPU lease.
+                let (route, command) = scheduler.take_submission(id).unwrap().0.into_parts();
+                assert!(!future.cancel());
+                drop(future);
+                scheduler.reap_abandoned();
+                assert_eq!(scheduler.get_state(id), Some(IoState::InProgress));
+                let completion = IoCompletion::rejected(command, IoError::NotSupported);
+                scheduler.complete_request(route.finish(completion));
+                IoError::NotSupported
+            } else {
+                assert!(future.cancel());
+                drop(future);
+                assert!(scheduler.take_submission(id).is_none());
+                IoError::Cancelled
+            };
+            assert_eq!(scheduler.get_state(id), None);
+            assert_eq!(scheduler.stats.total_completed.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                scheduler.stats.current_queue_depth.load(Ordering::Relaxed),
+                0
+            );
+            let retained = scheduler
+                .abandoned_completions
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let [IoCompletion::TransferReturned { result, buffer }] = retained.as_slice() else {
+                panic!("expected one returned CPU lease");
+            };
+            assert_eq!(*result, Err(expected));
+            assert_eq!(buffer.lease_id(), lease);
+        });
+    }
+}
+
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 fn shutdown_cancels_only_queued_commands() {
