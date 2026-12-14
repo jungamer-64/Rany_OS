@@ -9,8 +9,9 @@ use crate::net::runtime::stack::NetworkConfig;
 mod ipv6_discovery;
 use ipv6_discovery::Ipv6Discovery;
 pub(crate) use ipv6_discovery::{
-    DadEvent, assigned_ipv6_link_local_in, learn_ipv6_ra_in, maintain_ipv6_in,
+    DadEvent, DhcpV6LeaseOwner, assigned_ipv6_link_local_in, learn_ipv6_ra_in, maintain_ipv6_in,
     rdnss_server_live_in, rdnss_servers_in, stage_dhcp_ipv6_in, update_ipv6_dad_in,
+    withdraw_dhcp_ipv6_in,
 };
 
 use crate::net::services::dns::{DNS_MAX_SEARCH_DOMAINS, DNS_MAX_SERVERS, DnsNormalizedName};

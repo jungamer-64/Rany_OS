@@ -526,6 +526,14 @@ pub(crate) fn learn_ipv6_ra_in(
     })
 }
 
+/// Each successful stage installs one DHCP address and a fresh shared DNS
+/// allocation, even for an empty or unchanged list. Retain that allocation
+/// to distinguish successive leases of the very same address.
+pub(crate) struct DhcpV6LeaseOwner {
+    dns: Arc<LeaseDns<Ipv6Address>>,
+    link_epoch: u64,
+}
+
 pub(crate) fn stage_dhcp_ipv6_in(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
@@ -534,7 +542,7 @@ pub(crate) fn stage_dhcp_ipv6_in(
     now: u64,
     dns_servers: &[Ipv6Address],
     domain_search: &[crate::net::services::dns::DnsNormalizedName],
-) -> Result<(), NetworkError> {
+) -> Result<DhcpV6LeaseOwner, NetworkError> {
     if address.is_unspecified()
         || address.is_link_local()
         || address.is_multicast()
@@ -552,8 +560,53 @@ pub(crate) fn stage_dhcp_ipv6_in(
         state
             .stage_address(address, Ipv6AddressOrigin::Dhcp, lifetimes)
             .map_err(|NoFreeSlot| NetworkError::ResourceExhausted)?;
+        let owner = DhcpV6LeaseOwner {
+            dns: Arc::clone(&dns),
+            link_epoch: manager
+                .get_interface(if_id)
+                .ok_or(NetworkError::NetworkUnreachable)?
+                .link_epoch,
+        };
         state.dhcp_dns = Some(dns);
-        Ok(((), manager.publish_discovery(if_id, config, state)?))
+        Ok((owner, manager.publish_discovery(if_id, config, state)?))
+    })
+}
+
+/// Withdraw only the binding installed by this client. Return true only
+/// when a RELEASE can still be submitted on the original operational link.
+pub(crate) fn withdraw_dhcp_ipv6_in(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+    address: Ipv6Address,
+    owner: &DhcpV6LeaseOwner,
+) -> Result<bool, NetworkError> {
+    mutate_topology_in(runtime, |manager| {
+        let Some(iface) = manager.get_interface(if_id) else {
+            return Ok((false, TopologyChange::Unchanged));
+        };
+        let Some(config) = iface.config.filter(|config| config.ipv6.is_some()) else {
+            return Ok((false, TopologyChange::Unchanged));
+        };
+        if !iface
+            .ipv6_discovery
+            .dhcp_dns
+            .as_ref()
+            .is_some_and(|dns| Arc::ptr_eq(dns, &owner.dns))
+        {
+            return Ok((false, TopologyChange::Unchanged));
+        }
+        let send = iface.is_operational() && iface.link_epoch == owner.link_epoch;
+        let mut state = iface.ipv6_discovery.clone();
+        let Some(slot) = state.addresses.iter_mut().find(|slot| {
+            slot.as_ref().is_some_and(|entry| {
+                entry.origin == Ipv6AddressOrigin::Dhcp && entry.address == address
+            })
+        }) else {
+            return Ok((false, TopologyChange::Unchanged));
+        };
+        *slot = None;
+        state.dhcp_dns = None;
+        Ok((send, manager.publish_discovery(if_id, config, state)?))
     })
 }
 

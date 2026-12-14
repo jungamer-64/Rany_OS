@@ -30,6 +30,7 @@ struct Server {
 struct Binding {
     server: Server,
     lease: DhcpV6Lease,
+    owner: manager::DhcpV6LeaseOwner,
 }
 
 struct Exchange {
@@ -330,7 +331,7 @@ impl DhcpV6Client {
                 ..
             } => {
                 // The topology owner stages the address synchronously; DAD gates its later use.
-                manager::stage_dhcp_ipv6_in(
+                let owner = manager::stage_dhcp_ipv6_in(
                     self.runtime,
                     self.if_id,
                     lease.addr,
@@ -346,6 +347,7 @@ impl DhcpV6Client {
                         address: src,
                     },
                     lease,
+                    owner,
                 });
             }
         }
@@ -420,15 +422,36 @@ impl DhcpV6Client {
     }
 
     pub(crate) fn release(&self) {
-        if let Ok(mut phase) = self.phase.lock() {
-            if let Some(binding) = phase.binding()
-                && let Err(error) = Exchange::begin(crate::task::current_tick())
-                    .and_then(|exchange| self.send(&exchange, ClientMessage::Release(binding)))
-            {
+        self.release_with(|binding| {
+            let exchange = Exchange::begin(crate::task::current_tick())?;
+            self.send(&exchange, ClientMessage::Release(binding))
+        });
+    }
+
+    fn release_with(&self, submit: impl FnOnce(&Binding) -> Result<(), &'static str>) {
+        let Ok(mut phase) = self.phase.lock() else {
+            return;
+        };
+        if let Some(binding) = phase.binding() {
+            // RFC 9915 §18.2.7: remove the IA before attempting RELEASE.
+            // Serialize against receive() and do not restore it on TX failure.
+            let send = match manager::withdraw_dhcp_ipv6_in(
+                self.runtime,
+                self.if_id,
+                binding.lease.addr,
+                &binding.owner,
+            ) {
+                Ok(send) => send,
+                Err(error) => {
+                    log::warn!("[NET] DHCPv6 lease withdrawal failed: {error:?}");
+                    return;
+                }
+            };
+            if send && let Err(error) = submit(binding) {
                 log::warn!("[NET] DHCPv6 RELEASE admission failed: {error}");
             }
-            *phase = Phase::Init;
         }
+        *phase = Phase::Init;
     }
 
     pub(crate) fn force_renew_or_restart(&self, now: u64) -> Result<(), &'static str> {
@@ -718,15 +741,12 @@ pub(crate) mod tests {
         assert_initial_options(&bytes[196..len]);
     }
 
-    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
-    #[test]
-    fn reply_publishes_requested_dns_on_the_client_interface() {
-        let client = interface();
-        set_up(&client);
-        *phase(&client) = requesting();
+    fn bind_with_dns(client: &DhcpV6Client) -> Ipv6Address {
+        set_up(client);
+        *phase(client) = requesting();
         let dns = Ipv6Address::new([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53]);
         let mut reply = response(
-            &client,
+            client,
             DhcpV6MessageType::Reply,
             XID,
             &SERVER_ID,
@@ -737,12 +757,159 @@ pub(crate) mod tests {
         option(&mut reply, 23, dns.as_bytes());
         option(&mut reply, 24, b"\x03lab\x04test\0");
         client.receive(payload(&reply), SERVER, 1000).unwrap();
+        dns
+    }
+
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    #[test]
+    fn reply_publishes_requested_dns_on_the_client_interface() {
+        let client = interface();
+        let dns = bind_with_dns(&client);
         let services = manager::primary_services_in(client.runtime, 1000).unwrap();
         assert_eq!(services.if_id, client.if_id);
         assert_eq!(services.servers_v6(), &[dns]);
         let lease = services.v6.unwrap();
         assert_eq!(lease.domains.len(), 1);
         assert_eq!(lease.domains[0].as_str(), "lab.test");
+    }
+
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    #[test]
+    fn release_withdraws_only_dhcp_before_submission_even_when_tx_is_unavailable() {
+        use crate::net::l3::ndp::NdpOption;
+
+        let client = interface();
+        let dns = bind_with_dns(&client);
+        let (runtime, id) = (client.runtime, client.if_id);
+        manager::learn_ipv6_ra_in(
+            runtime,
+            id,
+            SERVER,
+            120,
+            &[
+                NdpOption::PrefixInfo {
+                    prefix: ADDRESS,
+                    prefix_len: 64,
+                    on_link: true,
+                    autonomous: true,
+                    valid_lifetime: 120,
+                    preferred_lifetime: 60,
+                },
+                NdpOption::RecursiveDnsServer {
+                    lifetime: 60,
+                    servers: alloc::vec![dns],
+                },
+            ],
+            1001,
+        )
+        .unwrap();
+        let contains = |address| {
+            addresses(&client)
+                .entries
+                .iter()
+                .flatten()
+                .any(|entry| entry.address == address)
+        };
+        let revision = manager::dns_revision_in(runtime).unwrap();
+        assert!(contains(ADDRESS));
+        assert_eq!(
+            manager::primary_services_in(runtime, 1001)
+                .unwrap()
+                .servers_v6(),
+            &[dns]
+        );
+        let mut attempted = false;
+        client.release_with(|binding| {
+            attempted = true;
+            assert_eq!(binding.lease.addr, ADDRESS);
+            assert!(!contains(ADDRESS));
+            assert!(
+                manager::primary_services_in(runtime, 1001)
+                    .unwrap()
+                    .v6
+                    .is_none()
+            );
+            assert_ne!(manager::dns_revision_in(runtime).unwrap(), revision);
+            Err("TX unavailable")
+        });
+        assert!(attempted);
+        assert_eq!(client.snapshot().0, DhcpV6State::Init);
+        assert!(!contains(ADDRESS));
+        assert!(contains(Ipv6Address::from_eui64(MAC.as_bytes())));
+        assert!(contains(Ipv6Address::from_prefix_eui64(
+            &ADDRESS,
+            MAC.as_bytes()
+        )));
+        assert!(manager::rdnss_server_live_in(runtime, id, dns, 1001));
+        client.release_with(|_| panic!("already withdrawn"));
+    }
+
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    #[test]
+    fn release_cannot_withdraw_a_replacement_with_the_same_address_and_dns() {
+        let old = interface();
+        let dns = bind_with_dns(&old);
+        let current = DhcpV6Client::new(old.runtime, old.if_id, MAC);
+        bind_with_dns(&current);
+        let revision = manager::dns_revision_in(old.runtime);
+        old.release_with(|_| panic!("retired binding"));
+        assert_eq!(old.snapshot().0, DhcpV6State::Init);
+        assert_eq!(manager::dns_revision_in(old.runtime), revision);
+        assert_eq!(
+            manager::primary_services_in(old.runtime, 1000)
+                .unwrap()
+                .servers_v6(),
+            &[dns]
+        );
+        assert!(
+            addresses(&current)
+                .entries
+                .iter()
+                .flatten()
+                .any(|entry| entry.address == ADDRESS)
+        );
+        let mut attempted = false;
+        current.release_with(|_| {
+            attempted = true;
+            Ok(())
+        });
+        assert!(attempted);
+        assert!(
+            manager::primary_services_in(old.runtime, 1000)
+                .unwrap()
+                .v6
+                .is_none()
+        );
+    }
+
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    #[test]
+    fn release_removes_owned_leases_without_transmitting_across_a_link_change() {
+        for reconnect in [false, true] {
+            let client = interface();
+            bind_with_dns(&client);
+            let (runtime, id) = (client.runtime, client.if_id);
+            manager::set_interface_down_in(runtime, id).unwrap();
+            if reconnect {
+                manager::set_interface_up_in(runtime, id).unwrap();
+            }
+            client.release_with(|_| panic!("not the original operational link"));
+            manager::set_interface_up_in(runtime, id).unwrap();
+            assert_eq!(client.snapshot().0, DhcpV6State::Init);
+            assert!(
+                manager::primary_services_in(runtime, 1000)
+                    .unwrap()
+                    .v6
+                    .is_none()
+            );
+            assert!(
+                !addresses(&client)
+                    .entries
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.address == ADDRESS)
+            );
+        }
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -976,20 +1143,11 @@ pub(crate) mod tests {
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     pub fn test_renew_uses_known_server_address_for_dst() {
         let client = interface();
-        let server = server(&SERVER_ID);
-        let binding = Binding {
-            server,
-            lease: DhcpV6Lease {
-                addr: ADDRESS,
-                preferred_lifetime: 60,
-                valid_lifetime: 120,
-                t1: 30,
-                t2: 48,
-                obtained_at: 1000,
-            },
-        };
-        let renew = ClientMessage::Renew(&binding);
-        let rebind = ClientMessage::Rebind(&binding);
+        bind_with_dns(&client);
+        let phase = phase(&client);
+        let binding = phase.binding().unwrap();
+        let renew = ClientMessage::Renew(binding);
+        let rebind = ClientMessage::Rebind(binding);
         assert_eq!(renew.server().unwrap().address, SERVER);
         assert!(rebind.server().is_none());
         let mut bytes = [0; 256];
@@ -1001,7 +1159,7 @@ pub(crate) mod tests {
         assert_eq!(bytes[0], 6);
         assert_eq!(&bytes[18..22], &[0, 3, 0, 40]);
         assert_initial_options(&bytes[62..len]);
-        let len = client.encode(&mut bytes, &exchange(), &ClientMessage::Release(&binding));
+        let len = client.encode(&mut bytes, &exchange(), &ClientMessage::Release(binding));
         assert_eq!(bytes[0], 8);
         assert_eq!(&bytes[22..28], &SERVER_ID);
         assert_eq!(&bytes[48..64], ADDRESS.as_bytes());
