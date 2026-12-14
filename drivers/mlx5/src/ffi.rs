@@ -11,7 +11,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cmp;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use exorust_sync::Mutex;
 #[cfg(test)]
 use kernel_api::abi::driver::{
@@ -320,6 +320,18 @@ extern "C" fn test_kernel_timer_statistics() -> kernel_api::abi::driver::AbiTime
 
 const MLX5_POLL_BATCH: u32 = 64;
 const MLX5_POLL_INTERVAL_MS: u64 = 1;
+
+// Sleeping workers can outlive a slot and its replacement. Never recycle a
+// generation, including across a failed start or a fresh probe in this cell.
+static NEXT_POLL_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn claim_poll_generation(next: &AtomicU64) -> Result<u64, AbiError> {
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .map_err(|_| AbiError::ResourceExhausted)
+}
+
 enum BootstrapDmaRetention {
     Unpublished(BootstrapDmaInventory),
     UnmapFailed(BootstrapRetirementFailure),
@@ -871,19 +883,46 @@ fn poll_device_locked(state: &mut Mlx5StandaloneState) {
 
     let link_up =
         state.device.is_active() && state.device.port(0).is_some_and(|port| port.is_link_up());
-    if link_up != state.last_link_up {
-        if let Some(runtime) = state.runtime {
-            // SAFETY: the owned runtime remains live through this callback.
-            let status = unsafe { (runtime.update_link)(runtime.runtime_cookie, link_up) };
-            let cause = AbiError::from_raw(status);
-            if !cause.is_success() {
-                // Keep the old observation so the owned worker retries it.
-                log::warn!(target: "mlx5", "Link notification remains pending: {cause:?}");
-                return;
-            }
+    publish_link_locked(state, link_up);
+}
+
+fn report_link_change(
+    last: &mut bool,
+    up: bool,
+    notify: impl FnOnce(bool) -> AbiError,
+) -> Result<(), AbiError> {
+    if *last != up {
+        let status = notify(up);
+        if !status.is_success() {
+            return Err(status);
         }
-        state.last_link_up = link_up;
+        *last = up;
     }
+    Ok(())
+}
+
+fn publish_link_locked(state: &mut Mlx5StandaloneState, up: bool) {
+    let Some(runtime) = state.runtime else { return };
+    if let Err(cause) = report_link_change(&mut state.last_link_up, up, |link| {
+        // SAFETY: the slot lock excludes finalization and retains the binding
+        // through the synchronous callback, including the timer's last turn.
+        AbiError::from_raw(unsafe { (runtime.update_link)(runtime.runtime_cookie, link) })
+    }) {
+        log::warn!(target: "mlx5", "Link notification remains pending: {cause:?}");
+    }
+}
+
+// A terminal timer failure closes admission but does not revoke DMA. Only
+// already-arriving host callbacks can retry a failed notification; never
+// schedule another timer, poll hardware, or claim a new packet here.
+fn admit_packet_work_locked(state: &mut Mlx5StandaloneState) -> bool {
+    if matches!(state.lifecycle, Mlx5Lifecycle::Running) {
+        return true;
+    }
+    if matches!(state.lifecycle, Mlx5Lifecycle::StopRequested) && state.poll_failure.is_some() {
+        publish_link_locked(state, false);
+    }
+    false
 }
 
 /// Failure retains the device, page capabilities, DMA resources and mapping.
@@ -917,17 +956,19 @@ fn destroy_state(
     Ok(())
 }
 
+fn owns_poll_turn(state: &Mlx5StandaloneState, generation: u64) -> bool {
+    state.poll_generation == generation
+        && state.runtime.is_some()
+        && matches!(state.lifecycle, Mlx5Lifecycle::Running)
+}
+
 async fn mlx5_poll_kicker(generation: u64) {
     // LOOP_PROOF: mode=event; reason=Each generation-owned device poll awaits a timer outside the slot lock and exits on generation retirement, shutdown, or timer failure.;
     loop {
         let should_continue = {
             let guard = MLX5_STANDALONE_STATE.lock();
             match &*guard {
-                Mlx5Slot::Live(state)
-                    if state.poll_generation == generation
-                        && state.runtime.is_some()
-                        && matches!(state.lifecycle, Mlx5Lifecycle::Running) =>
-                {
+                Mlx5Slot::Live(state) if owns_poll_turn(state, generation) => {
                     schedule_runtime_poll_locked(state);
                     true
                 }
@@ -942,13 +983,14 @@ async fn mlx5_poll_kicker(generation: u64) {
         if let Err(cause) = kernel_api::service::time::sleep_ms(MLX5_POLL_INTERVAL_MS).await {
             let mut guard = MLX5_STANDALONE_STATE.lock();
             if let Mlx5Slot::Live(state) = &mut *guard
-                && state.poll_generation == generation
+                && owns_poll_turn(state, generation)
             {
                 state.poll_failure = Some(cause);
                 state.poll_task = None;
                 state.lifecycle = Mlx5Lifecycle::StopRequested;
+                publish_link_locked(state, false);
+                log::error!("MLX5 poll timer failed; owned device requires shutdown: {cause}");
             }
-            log::error!("MLX5 poll timer failed; owned device requires shutdown: {cause}");
             return;
         }
     }
@@ -966,8 +1008,9 @@ extern "C" fn mlx5_netdev_start(_opaque: u64, runtime: *const AbiNetPortRuntime)
         if !matches!(state.lifecycle, Mlx5Lifecycle::Running) || state.runtime.is_some() {
             return AbiError::DeviceBusy as i32;
         }
-        let Some(generation) = state.poll_generation.checked_add(1) else {
-            return AbiError::DeviceBusy as i32;
+        let generation = match claim_poll_generation(&NEXT_POLL_GENERATION) {
+            Ok(generation) => generation,
+            Err(cause) => return cause as i32,
         };
         let worker = match Box::try_new(mlx5_poll_kicker(generation)) {
             Ok(worker) => Box::into_pin(worker),
@@ -1046,7 +1089,7 @@ extern "C" fn mlx5_netdev_submit_tx_chain(
         let Mlx5Slot::Live(state) = &mut *guard else {
             return AbiError::NotInitialized as i32;
         };
-        if !matches!(state.lifecycle, Mlx5Lifecycle::Running) {
+        if !admit_packet_work_locked(state) {
             return AbiError::IoError as i32;
         }
         if !state.device.is_active() {
@@ -1168,7 +1211,7 @@ extern "C" fn mlx5_netdev_poll(_opaque: u64, _if_id: u16) -> i32 {
         let Mlx5Slot::Live(state) = &mut *guard else {
             return AbiError::NotInitialized as i32;
         };
-        if !matches!(state.lifecycle, Mlx5Lifecycle::Running) {
+        if !admit_packet_work_locked(state) {
             return AbiError::IoError as i32;
         }
         poll_device_locked(state);
@@ -1203,7 +1246,8 @@ extern "C" fn mlx5_netdev_stats(_opaque: u64, out: *mut AbiNetPortStats) -> i32 
                 rx_packets: state.rx_packets,
                 tx_errors: state.tx_errors,
                 rx_errors: state.rx_errors,
-                initialized: state.device.is_active(),
+                initialized: matches!(state.lifecycle, Mlx5Lifecycle::Running)
+                    && state.device.is_active(),
                 reserved: [0; 7],
             };
         }
@@ -1282,6 +1326,18 @@ extern "C" fn mlx5_netdev_set_interrupts_enabled(_opaque: u64, enabled: bool) ->
         state.interrupts_enabled = enabled;
         AbiError::Success as i32
     })
+}
+
+fn registered_port_result(
+    lifecycle: &Mlx5Lifecycle,
+    bound: bool,
+    handle: u64,
+) -> kernel_api::error::KapiResult<()> {
+    if matches!(lifecycle, Mlx5Lifecycle::Running) && bound {
+        Ok(())
+    } else {
+        Err(kernel_api::error::KapiError::NetRegistrationRetained { handle })
+    }
 }
 
 fn netdev_registration(
@@ -1490,13 +1546,7 @@ impl AsyncDriver for Mlx5AsyncDriver {
                 return Err(kernel_api::error::KapiError::NotFound);
             };
             if let Some(handle) = state.registration_handle {
-                return if matches!(state.lifecycle, Mlx5Lifecycle::Running)
-                    && state.runtime.is_some()
-                {
-                    Ok(())
-                } else {
-                    Err(kernel_api::error::KapiError::NetRegistrationRetained { handle })
-                };
+                return registered_port_result(&state.lifecycle, state.runtime.is_some(), handle);
             }
             if let Mlx5Lifecycle::StartupFailed(cause) = state.lifecycle {
                 return Err(map_driver_error(cause));
@@ -1523,10 +1573,12 @@ impl AsyncDriver for Mlx5AsyncDriver {
                 Err(_) => Err(kernel_api::error::KapiError::NetRegistrationRetained { handle }),
             };
         };
+        // The worker can fail after the host starts the port but before
+        // registration returns. Retain its receipt even when no longer ready.
         state.registration_handle = Some(handle);
         match failure {
             Some(cause) => Err(cause),
-            None => Ok(()),
+            None => registered_port_result(&state.lifecycle, state.runtime.is_some(), handle),
         }
     }
 
@@ -1606,6 +1658,49 @@ mod tests {
     use super::*;
     use kernel_api::abi::driver::{AbiNetTxSegment, AbiNetTxSegments};
     use kernel_api::resource::net::PacketByteCount;
+
+    #[test]
+    fn registration_receipt_reports_a_stopped_worker_as_retained() {
+        assert!(registered_port_result(&Mlx5Lifecycle::Running, true, 17).is_ok());
+        for (lifecycle, bound) in [
+            (Mlx5Lifecycle::StopRequested, true),
+            (Mlx5Lifecycle::Running, false),
+        ] {
+            assert!(matches!(
+                registered_port_result(&lifecycle, bound, 17),
+                Err(kernel_api::error::KapiError::NetRegistrationRetained { handle: 17 })
+            ));
+        }
+    }
+
+    #[test]
+    fn poll_generations_do_not_reuse_a_retired_worker_or_wrap() {
+        let counter = AtomicU64::new(u64::MAX - 2);
+        assert_eq!(claim_poll_generation(&counter), Ok(u64::MAX - 2));
+        assert_eq!(claim_poll_generation(&counter), Ok(u64::MAX - 1));
+        assert_eq!(
+            claim_poll_generation(&counter),
+            Err(AbiError::ResourceExhausted)
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn terminal_link_down_retries_until_acknowledged_once() {
+        let mut last = true;
+        assert_eq!(
+            report_link_change(&mut last, false, |_| AbiError::DeviceBusy),
+            Err(AbiError::DeviceBusy)
+        );
+        assert!(last);
+        report_link_change(&mut last, false, |up| {
+            assert!(!up);
+            AbiError::Success
+        })
+        .unwrap();
+        assert!(!last);
+        report_link_change(&mut last, false, |_| panic!("duplicate link down")).unwrap();
+    }
 
     #[test]
     fn deferred_refill_recovers_on_idle_polls_and_shares_scarce_leases() {
