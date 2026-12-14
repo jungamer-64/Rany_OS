@@ -116,6 +116,10 @@ impl RtoCalculator {
 pub struct RetransmitQueue {
     /// 未確認セグメントのリスト（シーケンス番号順）
     unacked: VecDeque<UnackedSegment>,
+    /// Cumulative progress can end inside the retained front segment.
+    /// Both fields are seeded on the empty-to-nonempty transition.
+    ack_frontier: u32,
+    timer_start: u64,
     /// RTO計算器
     rto_calc: RtoCalculator,
     /// 最大再送回数
@@ -127,6 +131,8 @@ impl RetransmitQueue {
     pub fn new() -> Self {
         Self {
             unacked: VecDeque::new(),
+            ack_frontier: 0,
+            timer_start: 0,
             rto_calc: RtoCalculator::new(),
             max_retries: 5,
         }
@@ -134,6 +140,10 @@ impl RetransmitQueue {
 
     /// セグメントを追加
     pub fn push(&mut self, seq: u32, seq_len: u32, data: PacketPayload, current_tick: u64) {
+        if self.is_empty() {
+            self.ack_frontier = seq;
+            self.timer_start = current_tick;
+        }
         self.unacked.push_back(UnackedSegment {
             seq,
             seq_len,
@@ -149,7 +159,13 @@ impl RetransmitQueue {
     /// 確認されたセグメントを削除し、RTTサンプルを収集。
     /// 戻り値: 新規データがACKされたかどうか
     pub fn ack_received(&mut self, ack_num: u32, current_tick: u64) -> bool {
-        let mut acked_new_data = false;
+        if self.is_empty() || Self::seq_leq(ack_num, self.ack_frontier) {
+            return false;
+        }
+        // RFC 6298 §5.3: restart even for a partial ACK. Keep the original
+        // wire image and send time intact for retransmission and RTT sampling.
+        self.ack_frontier = ack_num;
+        self.timer_start = current_tick;
         // 累積ACKによって完全に確認されたセグメントを全て削除
         // LOOP_PROOF: mode=condition; reason=Loop termination is governed by the while condition and exits when it becomes false.;
         while let Some(seg) = self.unacked.front_mut() {
@@ -157,7 +173,6 @@ impl RetransmitQueue {
 
             // セグメントの末尾まで確認されているか？
             if Self::seq_leq(seg_end, ack_num) {
-                acked_new_data = true;
                 let Some(seg) = self.unacked.pop_front() else {
                     break;
                 };
@@ -172,20 +187,43 @@ impl RetransmitQueue {
                 break;
             }
         }
-        acked_new_data
+        true
     }
 
-    /// タイムアウトチェック
-    /// 再送が必要なセグメントがあるかチェック
+    // A stale wheel event and the fallback scan must honor the same deadline.
+    // Do not retransmit earlier than one RTO after a fast retransmission.
+    fn deadline(&self) -> u64 {
+        let sent = self.unacked.front().map_or(0, |seg| seg.send_tick);
+        self.timer_start.max(sent).saturating_add(self.get_rto())
+    }
+
     pub fn check_timeout(&self, current_tick: u64) -> Option<&UnackedSegment> {
-        // SACK済みのセグメントは再送不要
         self.unacked
-            .iter()
-            .find(|seg| !seg.is_sacked)
-            .filter(|seg| {
-                let elapsed = current_tick.saturating_sub(seg.send_tick);
-                elapsed >= self.rto_calc.get_rto()
-            })
+            .front()
+            .filter(|_| current_tick >= self.deadline())
+    }
+
+    pub(crate) fn process_sack(&mut self, blocks: &[(u32, u32)]) {
+        for seg in &mut self.unacked {
+            let seg_end = seg.seq.wrapping_add(seg.seq_len);
+            for &(l, r) in blocks {
+                let in_left = (seg.seq.wrapping_sub(l) as i32) >= 0;
+                let in_right = (r.wrapping_sub(seg_end) as i32) >= 0;
+                if in_left && in_right {
+                    seg.is_sacked = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn timeout_segment(&mut self) -> Option<&mut UnackedSegment> {
+        // RFC 6675 §5.1: the receiver may have discarded previously SACKed
+        // data. Expire the advisory scoreboard, not the retained owners.
+        for seg in &mut self.unacked {
+            seg.is_sacked = false;
+        }
+        self.unacked.front_mut()
     }
 
     pub fn transmit_ready(
@@ -238,8 +276,8 @@ impl RetransmitQueue {
         remote: EndpointAddr,
         current_tick: u64,
     ) -> RetransmitAttempt {
-        // SACKされていない最古のセグメントを探す
-        if let Some(seg) = self.unacked.iter_mut().find(|s| !s.is_sacked) {
+        let max_retries = self.max_retries;
+        if let Some(seg) = self.timeout_segment() {
             // Persist is flow control, not a failed connection. A peer is
             // allowed to keep its advertised receive window closed.
             let persist = tcp_table_in(runtime)
@@ -256,7 +294,7 @@ impl RetransmitQueue {
                         )
                 })
                 .unwrap_or(false);
-            if !persist && seg.retransmit_count >= self.max_retries {
+            if !persist && seg.retransmit_count >= max_retries {
                 // 最大再送回数超過
                 return RetransmitAttempt::MaxRetriesExceeded;
             }
@@ -265,6 +303,7 @@ impl RetransmitQueue {
                 seg.retransmit_count += 1;
             }
             let seq = seg.seq;
+            self.timer_start = current_tick;
             self.rto_calc.backoff();
 
             // RFC 6582: RTOタイムアウト発生時に輻輳制御状態を更新 (recover = snd_nxt, cwnd = 1 MSS)
@@ -450,8 +489,7 @@ pub(crate) fn retransmit_queue_admit(
     let was_empty = queue.is_empty();
     queue.push(seq, seq_len, data, current_tick);
     if was_empty {
-        let deadline = current_tick + queue.get_rto();
-        schedule_retransmit_timer(runtime, key, deadline);
+        schedule_retransmit_timer(runtime, key, queue.deadline());
     }
     Ok(Some(seq_len))
 }
@@ -491,8 +529,7 @@ pub fn retransmit_queue_ack(
             cancel_retransmit_timer(runtime, key);
         } else if acked_new_data {
             // RFC 6298: 新規データがACKされた場合のみRTOタイマーを再起動（重複ACKでは延長しない）
-            let deadline = current_tick + queue.get_rto();
-            schedule_retransmit_timer(runtime, key, deadline);
+            schedule_retransmit_timer(runtime, key, queue.deadline());
         }
     }
 }
@@ -510,17 +547,7 @@ pub fn retransmit_queue_process_sack(
     let state = tcp_runtime_in(runtime).retransmit();
     let mut queues = state.queues[idx].lock().unwrap_or_else(|e| e.into_inner());
     if let Some(queue) = queues.get_mut(&key) {
-        for seg in queue.unacked.iter_mut() {
-            let seg_end = seg.seq.wrapping_add(seg.seq_len);
-            for &(l, r) in blocks {
-                let in_left = (seg.seq.wrapping_sub(l) as i32) >= 0;
-                let in_right = (r.wrapping_sub(seg_end) as i32) >= 0;
-                if in_left && in_right {
-                    seg.is_sacked = true;
-                    break;
-                }
-            }
-        }
+        queue.process_sack(blocks);
     }
 }
 
@@ -596,8 +623,7 @@ pub fn check_retransmit_timeouts(runtime: NetRuntimeHandle, current_tick: u64) {
                     RetransmitAttempt::Sent | RetransmitAttempt::NoReadySegment => {
                         // A rejected command still leaves the segment owned
                         // by the queue. Do not lose its only retry timer.
-                        let deadline = current_tick + queue.get_rto();
-                        schedule_retransmit_timer(runtime, key, deadline);
+                        schedule_retransmit_timer(runtime, key, queue.deadline());
                     }
                     RetransmitAttempt::MaxRetriesExceeded => {
                         log::info!(
@@ -610,8 +636,7 @@ pub fn check_retransmit_timeouts(runtime: NetRuntimeHandle, current_tick: u64) {
                     }
                 }
             } else if !queue.is_empty() {
-                let deadline = current_tick + queue.get_rto();
-                schedule_retransmit_timer(runtime, key, deadline);
+                schedule_retransmit_timer(runtime, key, queue.deadline());
             }
         }
     }

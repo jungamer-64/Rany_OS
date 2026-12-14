@@ -128,5 +128,74 @@ pub fn tcp_retransmit_ack_before_completion_smoke() -> bool {
     assert_eq!(copy.total_len(), 20);
     drop(copy);
     retransmit_queue_remove(runtime, if_id, local, remote);
+    check_cumulative_progress(runtime, if_id, local, remote, &resources.command_queue);
     true
+}
+
+// Synthetic ticks exercise queue deadlines without sleeping or advancing the
+// shared runtime clock. Only the retransmission enters this isolated TX queue.
+fn check_cumulative_progress(
+    runtime: crate::net::runtime::NetRuntimeHandle,
+    if_id: NetIfId,
+    local: EndpointAddr,
+    remote: EndpointAddr,
+    commands: &RuntimeCommandQueue,
+) {
+    use crate::net::l4::tcp::retransmit::{RetransmitAttempt, RetransmitQueue};
+    use crate::net::payload::GeneratedPacketWriter;
+    use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
+
+    let packet = |seq| {
+        let mut writer = GeneratedPacketWriter::new(4, DEFAULT_PACKET_HEADROOM).unwrap();
+        writer.write_generated_bytes(b"data").unwrap();
+        TcpSegmentBuilder::new(local.port(), remote.port())
+            .seq(seq)
+            .ack(1)
+            .ack_flag()
+            .payload_packet(writer.finish().unwrap())
+            .build_checked_packet(runtime, local, remote)
+            .unwrap()
+    };
+    let mut queue = RetransmitQueue::new();
+    let start = u32::MAX - 1;
+    let second = packet(2);
+    let backing = second.segments()[0].data().as_ptr();
+    queue.push(start, 4, packet(start), 10);
+    queue.push(2, 4, second, 11);
+    queue.process_sack(&[(2, 6)]);
+
+    // A partial cumulative ACK crosses wrap; duplicate and old ACKs must
+    // neither postpone the new deadline nor release the front segment.
+    let rto = queue.get_rto();
+    assert!(queue.ack_received(0, 50));
+    assert!(!queue.ack_received(0, 60));
+    assert!(!queue.ack_received(start, 70));
+    assert!(queue.check_timeout(10 + rto).is_none());
+    let front = queue.check_timeout(50 + rto).unwrap();
+    assert_eq!((front.seq, front.send_tick), (start, 10));
+
+    // Only previously SACKed bytes remain. RTO overrides the advisory mark
+    // but does not release the retained owner or change its wire image.
+    let ack_tick = 50 + rto;
+    assert!(queue.ack_received(2, ack_tick));
+    let due = ack_tick + queue.get_rto();
+    assert!(queue.check_timeout(due - 1).is_none());
+    assert!(queue.check_timeout(due).unwrap().is_sacked);
+    assert!(matches!(
+        queue.fast_retransmit(runtime, if_id, local, remote, due - 1),
+        RetransmitAttempt::NoReadySegment
+    ));
+    assert!(matches!(
+        queue.retransmit(runtime, if_id, local, remote, due),
+        RetransmitAttempt::Sent
+    ));
+    let sent = take_sent_segment(commands);
+    assert_eq!(sent.payload().segments()[0].data().as_ptr(), backing);
+    let retry = due + queue.get_rto();
+    assert!(queue.check_timeout(retry - 1).is_none());
+    let remaining = queue.check_timeout(retry).unwrap();
+    assert!(!remaining.is_sacked);
+    assert_eq!(remaining.retransmit_count, 1);
+    assert!(queue.ack_received(6, retry));
+    assert!(queue.is_empty());
 }
