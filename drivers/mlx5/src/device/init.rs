@@ -1049,7 +1049,7 @@ impl Mlx5Device {
         if profile.tx_queue_count > caps.max_sq as usize
             || profile.rx_queue_count > caps.max_rq as usize
         {
-            return Err(Mlx5Error::NoResources);
+            return Err(Mlx5Error::NotSupported);
         }
         let mut bindings = Vec::new();
         bindings
