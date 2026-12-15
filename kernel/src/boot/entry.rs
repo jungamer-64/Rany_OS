@@ -224,7 +224,7 @@ pub(super) fn init_acpi_and_iommu(boot_info: &boot_proto::ExoBootInfoView<'_>) {
     }
 
     drivers::pci::init();
-    info!(target: "init", "PCI driver initialized");
+    info!(target: "init", "Early PCI inventory scan completed");
     let mut devices = drivers::pci::scan_all_devices();
     if let Err(e) = io::iommu::runtime::pci::setup_iommu_for_all_pci_devices(&mut devices) {
         warn!(target: "init", "PCI IOMMU setup failed for some devices: {:?}", e);
