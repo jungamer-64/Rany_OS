@@ -1,3 +1,5 @@
+use core::num::NonZeroU16;
+
 use crate::protocol::{IoTransfer, PAGE_BYTES, TransferDirection};
 use kernel_api::abi::driver::{AbiBlockCommandKind, AbiBlockSubmission, AbiError};
 use kernel_api::dma::DmaDeviceAddress;
@@ -48,6 +50,13 @@ pub(crate) enum BlockCommand {
         prp2: Option<DmaDeviceAddress>,
     },
     Flush,
+}
+
+fn page_aligned_inline_max_transfer_blocks(block_size: u32) -> Option<NonZeroU16> {
+    let block_size = usize::try_from(block_size).ok()?;
+    // An inline transfer describes the first page and at most one more page.
+    let blocks = (2 * PAGE_BYTES).checked_div(block_size)?;
+    NonZeroU16::new(u16::try_from(blocks).ok()?)
 }
 
 impl NamespaceInfo {
@@ -122,6 +131,13 @@ impl NamespaceInfo {
     /// User-data bytes in one logical block.
     pub const fn block_size(self) -> u32 {
         self.block_size
+    }
+
+    /// Block limit of the current native inline path using a page-aligned DMA
+    /// lease from its base. This is a host-path limit, not a controller capability.
+    /// Returns `None` when even one block cannot fit.
+    pub fn page_aligned_inline_max_transfer_blocks(self) -> Option<NonZeroU16> {
+        page_aligned_inline_max_transfer_blocks(self.block_size)
     }
 
     /// Checked namespace capacity in bytes.
@@ -470,6 +486,23 @@ mod tests {
         let format = u32::from(metadata) | (u32::from(exponent) << 16);
         bytes[offset..offset + 4].copy_from_slice(&format.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn native_inline_limit_counts_only_whole_blocks() {
+        for (block_size, expected) in [
+            (0, None),
+            (512, Some(16)),
+            (4096, Some(2)),
+            (8192, Some(1)),
+            (16_384, None),
+            (u32::MAX, None),
+        ] {
+            assert_eq!(
+                page_aligned_inline_max_transfer_blocks(block_size).map(NonZeroU16::get),
+                expected
+            );
+        }
     }
 
     #[test]

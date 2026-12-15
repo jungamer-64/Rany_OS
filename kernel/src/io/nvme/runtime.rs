@@ -777,10 +777,12 @@ impl DeviceOps for NvmeDeviceOps {
         if !self.0.accepting.load(Ordering::Acquire) {
             return None;
         }
+        let namespace = self.0.namespace;
+        let max_transfer_blocks = namespace.page_aligned_inline_max_transfer_blocks()?;
         BlockGeometry::new(
-            self.0.namespace.block_size(),
-            self.0.namespace.block_count(),
-            u16::MAX,
+            namespace.block_size(),
+            namespace.block_count(),
+            max_transfer_blocks.get(),
         )
     }
 }

@@ -11,7 +11,7 @@ use kernel_api::dma::{
 use crate::protocol::{AdminCommand, IoTransfer, NvmeCommand, NvmeCompletion, TransferDirection};
 use crate::registers::{NvmeRegisterError, NvmeRegisters};
 
-const PAGE_SIZE: usize = 4096;
+const PAGE_SIZE: usize = crate::protocol::PAGE_BYTES;
 const SUBMISSION_BYTES: usize = 64;
 const COMPLETION_BYTES: usize = 16;
 
