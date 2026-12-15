@@ -26,6 +26,18 @@ fn with_usb_driver<R>(f: impl FnOnce(&mut UsbDriverWrapper) -> R) -> Option<R> {
 // Driver Lifecycle Functions
 // ============================================================================
 
+fn probe_status(result: Option<KapiResult<()>>) -> i32 {
+    use kernel_api::abi::driver::AbiError;
+
+    match result {
+        Some(Ok(())) => AbiError::Success as i32,
+        Some(Err(KapiError::OutOfMemory)) => AbiError::OutOfMemory as i32,
+        Some(Err(KapiError::ResourceExhausted)) => AbiError::ResourceExhausted as i32,
+        // Failed probes retain the slot, so don't surface a retryable Busy here.
+        _ => AbiError::Error as i32,
+    }
+}
+
 /// Probe function for USB xHCI controller.
 extern "C" fn usb_probe(ctx: *mut DriverContext) -> i32 {
     kernel_api::abi::driver::invoke_cell(kernel_api::abi::driver::AbiError::IoError as i32, || {
@@ -39,10 +51,7 @@ extern "C" fn usb_probe(ctx: *mut DriverContext) -> i32 {
             return -1;
         }
         *slot = Some(UsbDriverWrapper::new(ctx.pci_location()));
-        match slot.as_mut().map(Driver::probe) {
-            Some(Ok(())) => 0,
-            _ => -1,
-        }
+        probe_status(slot.as_mut().map(Driver::probe))
     })
 }
 
@@ -163,6 +172,34 @@ pub fn standalone_driver_vtable() -> *const DriverVTable {
 #[unsafe(export_name = "_exorust_driver_entry")]
 pub extern "C" fn _exorust_driver_entry() -> *const DriverVTable {
     kernel_api::abi::driver::invoke_cell(core::ptr::null(), || standalone_driver_vtable())
+}
+
+#[cfg(test)]
+#[test]
+fn probe_status_preserves_direct_allocation_failure_codes() {
+    use kernel_api::abi::driver::AbiError;
+    use kernel_api::mmio::MmioAcquireError;
+
+    assert_eq!(probe_status(Some(Ok(()))), 0);
+    for (cause, expected) in [
+        (KapiError::OutOfMemory, -5),
+        (KapiError::ResourceExhausted, -12),
+    ] {
+        let status = probe_status(Some(Err(cause)));
+        assert_eq!(status, expected);
+        assert_eq!(AbiError::from_raw(status).into_result(), Err(cause));
+    }
+
+    for cause in [
+        KapiError::Busy,
+        KapiError::IoError,
+        KapiError::MappingFailed,
+        KapiError::Mmio(MmioAcquireError::OutOfMemory),
+        KapiError::Mmio(MmioAcquireError::ResourceExhausted),
+    ] {
+        assert_eq!(probe_status(Some(Err(cause))), -1);
+    }
+    assert_eq!(probe_status(None), -1);
 }
 
 #[cfg(test)]
