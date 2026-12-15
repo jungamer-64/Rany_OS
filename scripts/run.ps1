@@ -252,7 +252,7 @@ function Check-Dependencies {
 function Run-Clean {
     Write-Step "ｧｹ" "Cleaning target directory..."
     if (Test-Path $TARGET_DIR) {
-        Remove-Item -Recurse -Force $TARGET_DIR -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $TARGET_DIR -ErrorAction Stop
         Write-Done "Cleaned."
     }
 }
