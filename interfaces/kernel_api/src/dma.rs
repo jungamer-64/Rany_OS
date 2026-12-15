@@ -79,7 +79,8 @@ impl DmaDeviceAddress {
         self.0
     }
 
-    /// Checked byte offset within the same mapped allocation.
+    /// Add a byte offset, returning `None` if the offset or sum overflows.
+    /// The caller must check that the requested range fits the mapping.
     pub fn checked_add(self, offset: usize) -> Option<Self> {
         let offset = u64::try_from(offset).ok()?;
         self.0.checked_add(offset).map(Self)
@@ -250,7 +251,8 @@ pub enum DmaLeaseState {
     SharedPrepared,
     /// A descriptor/ring region is shared with a device using volatile access.
     SharedActive,
-    /// The descriptor has crossed the device-acceptance boundary.
+    /// Armed for publication; CPU access and abort are disabled.
+    /// This does not establish that the device accepted the transfer.
     InFlight,
     /// A validated completion was observed.
     Completed,
@@ -408,7 +410,7 @@ pub unsafe trait DmaLeaseAuthority: Send + Sync {
     /// Returns a cache or transition error without granting CPU access.
     fn return_to_cpu(&self) -> Result<(), DmaLeaseError>;
 
-    /// Quarantine an accepted transfer whose outcome is unknown.
+    /// Quarantine an armed transfer when its device outcome is unknown.
     ///
     /// # Errors
     /// Returns a transition error while retaining the current device-inaccessible-to-CPU state.
@@ -813,7 +815,7 @@ impl InFlightDmaLease {
         Ok(CompletedDmaLease::from_core(self.take_core()))
     }
 
-    /// Quarantine an accepted transfer when hardware outcome cannot be proven.
+    /// Quarantine an armed transfer when its device outcome is unknown.
     ///
     /// # Errors
     /// Returns the in-flight capability if the registry cannot record quarantine.
