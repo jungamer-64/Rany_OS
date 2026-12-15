@@ -420,7 +420,7 @@ impl SystemIntegration {
             let locator = device.packed_locator();
             if crate::loader::staged_pci::is_device_claimed(locator) {
                 self.log(&alloc::format!(
-                    "    NVMe {} remains owned by its staged PCI driver",
+                    "    NVMe {} has a staged PCI claim; skipping built-in startup",
                     device.bdf
                 ));
                 continue;
