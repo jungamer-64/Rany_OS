@@ -73,7 +73,7 @@
 | --- | --- | --- |
 | `sys.watchdog()` | Canonical requirement | health / timeout summary |
 | `sys.monitor()` | Canonical requirement | domain / task / memory / network snapshot |
-| `driver.status()` / `driver.stats()` | Canonical requirement | driver-domain fault / restart 状態の観測面 |
+| `driver.status(id)` / `driver.stats()` | Canonical requirement | driver-domain fault / restart 状態の観測面 |
 | `cell.epoch_status()` | Canonical requirement | live update と drain 状態の観測面 |
 
 ## 非目標

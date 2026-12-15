@@ -498,7 +498,7 @@ ExoShell の公開 namespace は、呼び出し元ドメインの `CapabilitySet
 | --- | --- | --- |
 | `cell.list()` / `cell.info()` / `cell.stats()` / `cell.health()` | `CAP_FOWNER` | `Permission denied` |
 | `cell.graph()` / `cell.inspect_artifact()` / `cell.epoch_status()` | `CAP_FOWNER` | `Permission denied` |
-| `driver.list()` / `driver.stats()` / `driver.status()` | `CAP_FOWNER` | `Permission denied` |
+| `driver.list()` / `driver.stats()` / `driver.status(id)` | `CAP_FOWNER` | `Permission denied` |
 
 ### `net.*`
 
