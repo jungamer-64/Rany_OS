@@ -451,7 +451,11 @@ pub trait KernelServices: Send + Sync {
     /// Receive the next owned zero-copy payload.
     ///
     /// # Errors
-    /// Returns a channel error if no message can be received.
+    /// Returns a channel error if no message can be received. In the kernel
+    /// channel service, an empty queue on a valid receive endpoint returns
+    /// `KapiError::ResourceExhausted` while the sender is open, or
+    /// `KapiError::NotFound` after the sender closes. Queued messages remain
+    /// receivable after sender close.
     fn ipc_recv(&self, channel: ChannelHandle) -> KapiResult<IpcMessage>;
 
     /// Access time management services
