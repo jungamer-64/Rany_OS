@@ -508,7 +508,7 @@ function Get-QemuAccelerator {
 }
 
 function Start-Qemu {
-    param([string]$FatDir)
+    param([string]$FatDir, [ref]$ResultCode)
     
     Write-Step "[qemu]" "Launching QEMU..."
     
@@ -699,15 +699,15 @@ function Start-Qemu {
         # 0x10 (Success) -> 33, 0x11 (Fail) -> 35
         if ($exitCode -eq 33) {
             Write-Done "TEST RESULT: PASSED"
-            return 0
+            $exitCode = 0
         }
         else {
             Write-Fail "TEST RESULT: FAILED (Code: $exitCode)"
-            return 1
+            $exitCode = 1
         }
     }
 
-    return $exitCode
+    $ResultCode.Value = $exitCode
 }
 
 # --- Main Pipeline ---
@@ -740,7 +740,8 @@ try {
     # 4. Execution
     if (-not $NoRun) {
         $bootSource = Create-Disk-Image
-        $qemuExit = Start-Qemu -FatDir $bootSource
+        [int]$qemuExit = 1
+        Start-Qemu -FatDir $bootSource -ResultCode ([ref]$qemuExit)
         exit $qemuExit
     }
 }
