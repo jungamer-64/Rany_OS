@@ -90,6 +90,17 @@ impl DriverNamespace {
         ExoValue::Map(map)
     }
 
+    fn status_argument(
+        args: &[ExoValue<'static>],
+        caps: &CapabilitySet,
+    ) -> Result<i64, ExoValue<'static>> {
+        Self::require_fowner(caps, "driver.status")?;
+        match args.first() {
+            Some(ExoValue::Int(id)) => Ok(*id),
+            _ => Err(ExoValue::Error(String::from("Usage: driver.status(id)"))),
+        }
+    }
+
     /// ドライバの状態を取得
     pub fn status(id: i64, caps: &CapabilitySet) -> ExoValue<'static> {
         if let Err(e) = Self::require_fowner(caps, "driver.status") {
@@ -139,21 +150,42 @@ impl ShellNamespace for DriverNamespace {
             match method {
                 "list" => Self::list(caps),
                 "stats" => Self::stats(caps),
-                "status" => {
-                    let id = args
-                        .first()
-                        .and_then(|v| match v {
-                            ExoValue::Int(n) => Some(*n),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    Self::status(id, caps)
-                }
+                "status" => match Self::status_argument(args, caps) {
+                    Ok(id) => Self::status(id, caps),
+                    Err(error) => error,
+                },
                 _ => ExoValue::Error(format!(
                     "Unknown method 'driver.{}'\nValid methods: list, stats, status\nUse cell.load/cell.unload/cell.swap for DriverDomain lifecycle operations",
                     method
                 )),
             }
         })
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn status_argument_checks_permission_then_requires_an_integer() {
+    let allowed = CapabilitySet::full();
+    let denied = CapabilitySet::empty();
+    let invalid: &[&[ExoValue<'static>]] = &[
+        &[],
+        &[ExoValue::Nil],
+        &[ExoValue::String(Cow::Borrowed("0"))],
+    ];
+    for args in invalid {
+        assert!(matches!(
+            DriverNamespace::status_argument(args, &denied),
+            Err(ExoValue::Error(message)) if message.contains("CAP_FOWNER")
+        ));
+        assert_eq!(
+            DriverNamespace::status_argument(args, &allowed),
+            Err(ExoValue::Error(String::from("Usage: driver.status(id)")))
+        );
+    }
+
+    for id in [0, -1, i64::MAX] {
+        let args = [ExoValue::Int(id), ExoValue::Nil];
+        assert_eq!(DriverNamespace::status_argument(&args, &allowed), Ok(id));
     }
 }
