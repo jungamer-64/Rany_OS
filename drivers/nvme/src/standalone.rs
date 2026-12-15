@@ -139,11 +139,26 @@ impl NvmeCell {
     }
 }
 
+fn identify_parse_status(cause: NamespaceIdentifyError) -> KapiError {
+    match cause {
+        NamespaceIdentifyError::Data(NamespaceParseError::MetadataUnsupported) => {
+            KapiError::NotSupported
+        }
+        _ => KapiError::IoError,
+    }
+}
+
 impl OwnedState {
     fn fail(&mut self, cause: Failure) -> KapiError {
+        let status = match &cause {
+            Failure::Identify(IdentifyNamespaceError::Parse { cause, .. }) => {
+                identify_parse_status(*cause)
+            }
+            _ => KapiError::IoError,
+        };
         log::error!("NVMe controller retained after failure: {cause:?}");
         self.phase = Phase::Failed(cause);
-        KapiError::IoError
+        status
     }
 
     fn close_cpu(&mut self, lease: CpuDmaLease) -> KapiResult<()> {
@@ -883,6 +898,26 @@ mod exports {
     }
 }
 pub use exports::standalone_driver_vtable;
+
+#[cfg(test)]
+#[test]
+fn identify_parse_status_distinguishes_only_unsupported_metadata() {
+    use kernel_api::dma::DmaLeaseError;
+
+    assert_eq!(
+        identify_parse_status(NamespaceIdentifyError::Data(
+            NamespaceParseError::MetadataUnsupported
+        )),
+        KapiError::NotSupported
+    );
+    for cause in [
+        NamespaceIdentifyError::Data(NamespaceParseError::InvalidFormatIndex),
+        NamespaceIdentifyError::Data(NamespaceParseError::InvalidBlockSize),
+        NamespaceIdentifyError::Dma(DmaLeaseError::NotSupported),
+    ] {
+        assert_eq!(identify_parse_status(cause), KapiError::IoError);
+    }
+}
 
 #[cfg(test)]
 #[test]
