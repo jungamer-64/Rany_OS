@@ -197,8 +197,8 @@ impl ExoShell {
     sys.reboot()          - Request reboot
 
   driver.* - Driver Management
-    driver.list()         - List registered drivers
-    driver.stats()        - Driver statistics
+    driver.list()         - List driver handles, including Removed entries
+    driver.stats()        - total includes Removed; running counts only Running
     driver.status(id)     - Get driver status by ID
 
   cell.* - DriverDomain / Live Update

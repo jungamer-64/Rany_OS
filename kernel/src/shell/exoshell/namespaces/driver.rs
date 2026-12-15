@@ -5,8 +5,8 @@
 //! # Driver Namespace
 //!
 //! Provides shell commands for driver inspection:
-//! - `driver.list()` - List registered drivers
-//! - `driver.stats()` - Driver statistics
+//! - `driver.list()` - List driver handles and states, including `Removed` entries
+//! - `driver.stats()` - `total` includes `Removed`; `running` counts only `Running`
 //! - `driver.status(id)` - Get driver status
 //!
 use alloc::borrow::Cow;
@@ -38,7 +38,7 @@ impl DriverNamespace {
         }
     }
 
-    /// 登録済みドライバの一覧
+    /// `Removed` の記録を含む、ドライバハンドルと状態の一覧。
     pub fn list(caps: &CapabilitySet) -> ExoValue<'static> {
         if let Err(e) = Self::require_fowner(caps, "driver.list") {
             return e;
@@ -72,7 +72,7 @@ impl DriverNamespace {
         ExoValue::Array(list)
     }
 
-    /// ドライバの統計情報
+    /// `total` は `Removed` を含む全ハンドル数、`running` は `Running` 状態の数。
     pub fn stats(caps: &CapabilitySet) -> ExoValue<'static> {
         if let Err(e) = Self::require_fowner(caps, "driver.stats") {
             return e;
