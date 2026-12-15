@@ -69,7 +69,6 @@ pub(super) fn exchange(
     let state = http_runtime_in(runtime);
     let method = request.method;
     let response = router::respond(runtime, request, authority)?;
-    state.bytes_rx.fetch_add(len as u64, Ordering::Relaxed);
     state
         .bytes_tx
         .fetch_add(response.total_len() as u64, Ordering::Relaxed);

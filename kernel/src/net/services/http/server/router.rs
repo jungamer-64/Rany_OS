@@ -73,9 +73,11 @@ pub(super) fn respond(
     authority: LocalAuthority,
 ) -> Result<PacketPayload, HttpClientError> {
     let route = Route::authorized(&request, authority)?;
-    super::http_runtime_in(runtime)
-        .total_requests
-        .fetch_add(1, Ordering::Relaxed);
+    let state = super::http_runtime_in(runtime);
+    state.total_requests.fetch_add(1, Ordering::Relaxed);
+    state
+        .bytes_rx
+        .fetch_add(request.payload.total_len() as u64, Ordering::Relaxed);
 
     let response = match route {
         Route::Index => build_index_response(),
