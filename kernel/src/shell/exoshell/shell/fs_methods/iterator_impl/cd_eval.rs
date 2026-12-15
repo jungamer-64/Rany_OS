@@ -119,7 +119,7 @@ impl ExoShell {
     net.dhcp_discover()   - Request discovery if waiting; return current offer or nil (not send status)
     net.dhcp_renew()      - Renew DHCP lease
     net.dhcp_release()    - Request release; true means a primary DHCP client was found, not that release succeeded
-    net.dhcp_inform()     - Send DHCPINFORM and refresh option set
+    net.dhcp_inform()     - Request a DHCPv4 option refresh; true confirms local acceptance, not refresh completion
 
   net.* - Connection Tracking
     net.connections()     - Show all TCP/UDP connections (netstat)
