@@ -4,7 +4,7 @@
     Build and run RanyOS with ExoLoader bootloader.
 .DESCRIPTION
     Automates the build process for Kernel, Bootloader, and Signing.
-    Supports QEMU execution with WHPX/KVM acceleration.
+    When this launcher detects WHPX, it falls back to TCG because Intel IOMMU is required.
 .PARAMETER Release
     Build in release mode (optimizations enabled).
 .PARAMETER GdbDebug
@@ -18,7 +18,8 @@
 .PARAMETER NoRun
     Build only, do not launch QEMU.
 .PARAMETER Test
-    Run in test mode (exit on test completion, commonly used for CI).
+    Run QEMU headlessly and interpret isa-debug-exit status from a guest configured to run tests.
+    This switch does not enable guest tests. Use -Serial to choose where serial output goes.
 .PARAMETER Serial
     Serial output mode: "stdio" (default), "file", "null".
 .PARAMETER NvmeDevice
@@ -40,7 +41,7 @@
 .PARAMETER Monitor
     Enable QEMU Monitor on telnet port 4444 for runtime inspection.
 .PARAMETER Tcg
-    Force TCG (software emulation) instead of WHPX/KVM. Slower but more compatible.
+    Force TCG (software emulation) without probing for hardware acceleration.
 .PARAMETER VerboseOutput
     Show detailed build output.
 .PARAMETER ResetVars
@@ -48,16 +49,13 @@
     Useful when UEFI settings become corrupted or cause boot issues.
 .PARAMETER Cpu
     QEMU CPU model to use (e.g., "max", "host", "qemu64").
-    Default: "host" for KVM/HVF, "max" for WHPX/TCG.
+    Default: "host" for KVM/HVF, "max" otherwise.
 .EXAMPLE
     # Development: Quick iteration with debug build
     .\run.ps1
 .EXAMPLE
-    # Full ExoRust testing: IOMMU + Network + Monitor
-    .\run.ps1 -Release -Numa -Network -Monitor
-.EXAMPLE
-    # CI/Headless testing: TCG for compatibility, exit on test result
-    .\run.ps1 -Test -Tcg -Serial null
+    # Release launch with IOMMU, networking, and the QEMU monitor
+    .\run.ps1 -Release -Network -Monitor
 .EXAMPLE
     # GDB debugging: Freeze at startup, connect with gdb-multiarch
     .\run.ps1 -GdbDebug -Monitor
