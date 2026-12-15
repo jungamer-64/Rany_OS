@@ -175,7 +175,7 @@ pub fn hot_swap<'a>(
             super::stats::global_stats().on_hot_swap();
 
             log::info!(
-                "[DriverDomain] Hot-swap completed for '{}': cell {:?} -> {:?} ({}ms)\n",
+                "[DriverDomain] Hot-swap activated for '{}': cell {:?} -> {:?} ({}ms); entered validation\n",
                 name,
                 old_cell_id.as_u64(),
                 new_cell_id_u64,
