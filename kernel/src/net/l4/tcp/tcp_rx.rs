@@ -1170,7 +1170,7 @@ fn handle_data_received_with_delayed_ack(
                 if drained_bytes != 0 {
                     let _ = tcp_table_in(runtime)
                         .record_data_received_by_socket_id(socket.socket_id(), drained_bytes);
-                    inner.recv_waker.wake();
+                    inner.recv_waker.request_wake();
                 }
                 (next, drained_fin)
             })
@@ -1495,7 +1495,7 @@ pub fn handle_icmp_error(
         if let Some(socket) = get_socket_by_socket_id(runtime, id) {
             let _ = socket.with_inner_mut(|inner| {
                 inner.last_error = Some(error);
-                inner.connect_waker.wake();
+                inner.connect_waker.request_wake();
             });
         }
     }
@@ -1534,7 +1534,7 @@ pub fn handle_icmpv6_error(
         if let Some(socket) = get_socket_by_socket_id(runtime, id) {
             let _ = socket.with_inner_mut(|inner| {
                 inner.last_error = Some(error);
-                inner.connect_waker.wake();
+                inner.connect_waker.request_wake();
             });
         }
     }
@@ -1624,7 +1624,7 @@ fn complete_active_open(runtime: NetRuntimeHandle, tcb: &TcpControlBlockSnapshot
                 if inner.set_tcp_state(TcpSocketState::Connected).is_err() {
                     return false;
                 }
-                inner.connect_waker.wake();
+                inner.connect_waker.request_wake();
                 true
             })
             .unwrap_or(false)
@@ -1913,7 +1913,7 @@ fn notify_socket_urgent(runtime: NetRuntimeHandle, socket_id: SocketId) {
             // urgent flagを設定
             inner.set_urgent_pending(true);
             // recv wakerを起こす（OOBデータ待ちの可能性）
-            inner.recv_waker.wake();
+            inner.recv_waker.request_wake();
         });
     }
 }

@@ -1,5 +1,14 @@
+use crate::net::runtime::device::tx::{TxObservation, TxReceipt};
+use crate::net::runtime::device::{
+    TxAdmissionCause, TxBody, TxFrame, list_port_infos_in, port_max_tx_segments_in,
+    transmit_frame_in,
+};
+use crate::net::runtime::manager::{NetIfId, is_interface_operational_in};
+use crate::net::runtime::{NetRuntimeHandle, default_runtime};
+use crate::task::{TimeoutResult, with_timeout};
+use alloc::vec::Vec;
 use kernel_api::resource::net::PacketPayload;
-use kernel_api::service::netdev::NetTxMeta;
+use kernel_api::service::netdev::{NetDeviceInfo, NetTxMeta};
 use log::info;
 
 #[path = "generated/network_case_table.rs"]
@@ -33,6 +42,39 @@ impl NetworkRuntimeSuiteSummary {
     pub const fn is_success(&self) -> bool {
         self.failed == 0 && self.blocked == 0
     }
+
+    // Never issue a hardware probe without isolation. This records the
+    // unexecuted case separately from the mandatory net.iommu_active check.
+    fn admit_virtio(&mut self, iommu_active: bool) -> bool {
+        if !iommu_active {
+            self.blocked += 1;
+        }
+        iommu_active
+    }
+
+    fn outcome(&self) -> &'static str {
+        if self.is_success() {
+            "pass"
+        } else if self.failed != 0 {
+            "fail"
+        } else {
+            "blocked"
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn virtio_prerequisite_blocks_only_the_unexecuted_probe() {
+    let mut summary = NetworkRuntimeSuiteSummary::new();
+    assert!(summary.admit_virtio(true));
+    assert_eq!(summary.outcome(), "pass");
+    assert!(!summary.admit_virtio(false));
+    assert_eq!((summary.passed, summary.failed, summary.blocked), (0, 0, 1));
+    assert!(!summary.is_success());
+    assert_eq!(summary.outcome(), "blocked");
+    summary.failed += 1;
+    assert_eq!(summary.outcome(), "fail");
 }
 
 #[inline]
@@ -56,12 +98,13 @@ fn str_eq(a: &str, b: &str) -> bool {
 }
 
 const VIRTIO_DMA_ROUNDTRIP_CASE: &str = "net.runtime.virtio_dma_roundtrip";
+const VIRTIO_TX_RECOVERY_CASE: &str = "net.runtime.virtio_tx_admission_recovery";
 
-fn build_virtio_arp_probe(mac: [u8; 6]) -> Option<PacketPayload> {
-    let mut packet = crate::net::datapath::mempool::alloc_packet()?;
-    packet.try_resize(60).ok()?;
-    let frame = packet.data_mut();
-    frame.fill(0);
+const ARP_FRAME_LEN: usize = 60;
+const ARP_DATA_LEN: usize = 42;
+
+fn virtio_arp_frame(mac: [u8; 6]) -> [u8; ARP_FRAME_LEN] {
+    let mut frame = [0; ARP_FRAME_LEN];
     frame[0..6].fill(0xff);
     frame[6..12].copy_from_slice(&mac);
     frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
@@ -74,40 +117,56 @@ fn build_virtio_arp_probe(mac: [u8; 6]) -> Option<PacketPayload> {
     frame[28..32].copy_from_slice(&[10, 0, 2, 15]);
     frame[32..38].fill(0);
     frame[38..42].copy_from_slice(&[10, 0, 2, 2]);
-    PacketPayload::try_single(packet).ok()
+    frame
 }
 
-async fn run_virtio_dma_roundtrip() -> bool {
-    use crate::task::{TimeoutResult, with_timeout};
-    let runtime = crate::net::runtime::default_runtime();
+fn build_virtio_arp_probe(frame: &[u8; ARP_FRAME_LEN], count: usize) -> Option<PacketPayload> {
+    let pads = count.checked_sub(1)?;
+    let first_len = frame.len().checked_sub(pads)?;
+    if first_len < ARP_DATA_LEN {
+        return None;
+    }
+
+    // Exactly the same valid Ethernet frame for every count. Only the
+    // descriptor layout changes: split off one byte of existing padding
+    // per additional segment.
+    let mut segments = Vec::new();
+    segments.try_reserve_exact(count).ok()?;
+    for data in core::iter::once(&frame[..first_len]).chain(frame[first_len..].chunks(1)) {
+        let mut packet = crate::net::datapath::mempool::alloc_packet()?;
+        packet.try_resize(data.len()).ok()?;
+        packet.data_mut().copy_from_slice(data);
+        segments.push(packet);
+    }
+    PacketPayload::try_from_segments(segments).ok()
+}
+
+async fn discover_virtio_port(runtime: NetRuntimeHandle) -> Option<(NetDeviceInfo, NetIfId)> {
     let discovery = async {
         // LOOP_PROOF: mode=event; reason=Port discovery waits on a real timer between publication observations, under the enclosing startup deadline.;
         loop {
-            if let Some(info) = crate::net::runtime::device::list_port_infos_in(runtime)
-                .into_iter()
-                .find(|info| {
-                    info.driver_name == "virtio-net"
-                        && info.if_id.is_some_and(|id| {
-                            crate::net::runtime::manager::is_interface_operational_in(
-                                runtime,
-                                crate::net::runtime::manager::NetIfId(id),
-                            )
-                        })
-                })
-            {
-                return Ok::<_, kernel_api::service::time::TimerError>(info);
+            if let Some(port) = list_port_infos_in(runtime).into_iter().find_map(|info| {
+                let if_id = NetIfId(info.if_id?);
+                (info.driver_name == "virtio-net" && is_interface_operational_in(runtime, if_id))
+                    .then_some((info, if_id))
+            }) {
+                return Ok::<_, kernel_api::service::time::TimerError>(port);
             }
             crate::task::sleep_ms(10).await?;
         }
     };
-    let info = match with_timeout(discovery, 30_000).await {
-        TimeoutResult::Completed(Ok(info)) => info,
+    match with_timeout(discovery, 30_000).await {
+        TimeoutResult::Completed(Ok(port)) => Some(port),
         cause => {
             info!("[kernel-test][net] VirtIO port discovery failed: {cause:?}");
-            return false;
+            None
         }
-    };
-    let Some(if_id) = info.if_id.map(crate::net::runtime::manager::NetIfId) else {
+    }
+}
+
+async fn run_virtio_dma_roundtrip() -> bool {
+    let runtime = default_runtime();
+    let Some((info, if_id)) = discover_virtio_port(runtime).await else {
         return false;
     };
     if info.max_tx_segments.get() <= 1 {
@@ -117,17 +176,17 @@ async fn run_virtio_dma_roundtrip() -> bool {
     let Some(before) = crate::net::runtime::device::port_stats_in(runtime, info.port_id) else {
         return false;
     };
-    let Some(payload) = build_virtio_arp_probe(*info.mac.as_bytes()) else {
+    let Some(payload) = build_virtio_arp_probe(&virtio_arp_frame(*info.mac.as_bytes()), 1) else {
         info!("[kernel-test][net] VirtIO probe packet allocation failed");
         return false;
     };
     let Some(tx_before) = crate::net::runtime::device::port_tx_stats_in(runtime, if_id) else {
         return false;
     };
-    if crate::net::runtime::device::transmit_frame_in(
+    if transmit_frame_in(
         runtime,
         if_id,
-        crate::net::runtime::device::TxFrame::whole(payload),
+        TxFrame::whole(payload),
         NetTxMeta::default(),
     )
     .is_err()
@@ -187,6 +246,136 @@ async fn run_virtio_dma_roundtrip() -> bool {
     }
 }
 
+fn check_virtio_rejected_tx(
+    runtime: NetRuntimeHandle,
+    if_id: NetIfId,
+    wire: &[u8; ARP_FRAME_LEN],
+    limit: usize,
+) -> Result<(), &'static str> {
+    let over_limit = limit.checked_add(1).ok_or("invalid TX segment limit")?;
+    let payload =
+        build_virtio_arp_probe(wire, over_limit).ok_or("rejected TX packet allocation")?;
+    // The original backing and window of every segment must be returned, not
+    // merely copies of the bytes. No borrowed pointer is used for access.
+    let mut original = Vec::new();
+    original
+        .try_reserve_exact(over_limit)
+        .map_err(|_| "TX segment snapshot allocation")?;
+    original.extend(
+        payload
+            .segments()
+            .iter()
+            .map(|packet| (packet.as_ptr(), packet.len())),
+    );
+    let (receipt, reporter) = TxReceipt::reserve().map_err(|_| "TX receipt allocation")?;
+    let rejected = transmit_frame_in(
+        runtime,
+        if_id,
+        TxFrame::whole(payload).observe_completion(reporter),
+        NetTxMeta::default(),
+    )
+    .err()
+    .ok_or("over-limit frame admitted")?;
+    if rejected.cause() != TxAdmissionCause::TooManySegments
+        || receipt.observe() != TxObservation::Pending
+    {
+        return Err("over-limit frame did not return a pending owned TX");
+    }
+
+    let (header, TxBody::Owned(returned)) = rejected.into_frame().into_parts() else {
+        return Err("rejected TX did not preserve owned payload");
+    };
+    // Consuming the returned frame must release its reporter. The returned
+    // payload itself still owns all of the original data.
+    if header.is_some()
+        || receipt.observe() != TxObservation::Unconfirmed
+        || returned.total_len() != wire.len()
+        || !returned
+            .segments()
+            .iter()
+            .map(|packet| (packet.as_ptr(), packet.len()))
+            .eq(original)
+        || !returned
+            .segments()
+            .iter()
+            .flat_map(|packet| packet.data())
+            .eq(wire)
+    {
+        return Err("rejected TX changed its payload or did not cancel its receipt");
+    }
+    Ok(())
+}
+
+async fn run_virtio_tx_admission_recovery() -> bool {
+    let runtime = default_runtime();
+    let Some((info, if_id)) = discover_virtio_port(runtime).await else {
+        return false;
+    };
+    let Some(limit) = port_max_tx_segments_in(runtime, if_id).filter(|limit| *limit > 1) else {
+        info!("[kernel-test][net] VirtIO port has no scatter/gather admission");
+        return false;
+    };
+
+    let wire = virtio_arp_frame(*info.mac.as_bytes());
+    if let Err(cause) = check_virtio_rejected_tx(runtime, if_id, &wire, limit) {
+        info!("[kernel-test][net] VirtIO TX admission check failed: {cause}");
+        return false;
+    }
+
+    // Exercise two flow hashes; if QEMU negotiates only one hardware queue
+    // both share it. Completion must come from each frame's own DMA receipt,
+    // not a counter that background traffic can satisfy.
+    let mut receipts = arrayvec::ArrayVec::<TxReceipt, 2>::new();
+    for flow in [0, 1] {
+        let Some(payload) = build_virtio_arp_probe(&wire, limit) else {
+            info!("[kernel-test][net] VirtIO legal SG packet allocation failed");
+            return false;
+        };
+        let Ok((receipt, reporter)) = TxReceipt::reserve() else {
+            info!("[kernel-test][net] VirtIO legal SG receipt allocation failed");
+            return false;
+        };
+        let frame = TxFrame::whole(payload)
+            .in_flow(flow)
+            .observe_completion(reporter);
+        if let Err(error) = transmit_frame_in(runtime, if_id, frame, NetTxMeta::default()) {
+            info!(
+                "[kernel-test][net] VirtIO legal SG frame {flow} rejected: {:?}",
+                error.cause()
+            );
+            return false;
+        }
+        receipts.push(receipt);
+    }
+
+    let completed = async {
+        // LOOP_PROOF: mode=event; reason=Wait for both specific completions with a timer between observations until an outcome or the enclosing deadline.;
+        loop {
+            let outcomes = [receipts[0].observe(), receipts[1].observe()];
+            if outcomes.contains(&TxObservation::Unconfirmed) {
+                return Ok::<_, kernel_api::service::time::TimerError>(false);
+            }
+            if outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, TxObservation::Transmitted { .. }))
+            {
+                return Ok(true);
+            }
+            crate::task::sleep_ms(10).await?;
+        }
+    };
+    match with_timeout(completed, 10_000).await {
+        TimeoutResult::Completed(Ok(true)) => true,
+        cause => {
+            info!(
+                "[kernel-test][net] VirtIO legal SG TX completion failed: {cause:?}; outcomes={:?}",
+                [receipts[0].observe(), receipts[1].observe()]
+            );
+            false
+        }
+    }
+}
+
 pub async fn run_network_runtime_suite(case_filter: Option<&str>) -> NetworkRuntimeSuiteSummary {
     info!(target: "init", "[kernel-test][net] start");
     crate::io::iommu::api::reset_map_unmap_counts();
@@ -194,14 +383,26 @@ pub async fn run_network_runtime_suite(case_filter: Option<&str>) -> NetworkRunt
     let mut summary = NetworkRuntimeSuiteSummary::new();
     let mut selected_any = false;
 
-    if case_filter.is_none_or(|filter| str_eq(filter, VIRTIO_DMA_ROUNDTRIP_CASE)) {
+    for id in [VIRTIO_DMA_ROUNDTRIP_CASE, VIRTIO_TX_RECOVERY_CASE] {
+        if case_filter.is_some_and(|filter| !str_eq(filter, id)) {
+            continue;
+        }
         selected_any = true;
-        if run_virtio_dma_roundtrip().await {
+        if !summary.admit_virtio(crate::io::iommu::api::is_iommu_enabled()) {
+            info!(target: "init", "[kernel-test][net] case {id} blocked (IOMMU inactive)");
+            continue;
+        }
+        let passed = match id {
+            VIRTIO_DMA_ROUNDTRIP_CASE => run_virtio_dma_roundtrip().await,
+            VIRTIO_TX_RECOVERY_CASE => run_virtio_tx_admission_recovery().await,
+            _ => unreachable!(),
+        };
+        if passed {
             summary.passed += 1;
-            info!(target: "init", "[kernel-test][net] case {VIRTIO_DMA_ROUNDTRIP_CASE} ok");
+            info!(target: "init", "[kernel-test][net] case {id} ok");
         } else {
             summary.failed += 1;
-            info!(target: "init", "[kernel-test][net] case {VIRTIO_DMA_ROUNDTRIP_CASE} fail");
+            info!(target: "init", "[kernel-test][net] case {id} fail");
         }
     }
 
@@ -253,7 +454,7 @@ pub async fn run_network_runtime_suite(case_filter: Option<&str>) -> NetworkRunt
     info!(
         target: "init",
         "[kernel-test][net] result {}",
-        if summary.is_success() { "pass" } else { "fail" }
+        summary.outcome()
     );
 
     summary

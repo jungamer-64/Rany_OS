@@ -24,15 +24,15 @@ SMP             ?= 8
 SERIAL          ?= stdio
 IOMMU_AW_BITS   ?= 39
 NUMA            ?= 1
-NETWORK         ?= bridge
+NETWORK         ?= user
 NETS            ?=
-# When set to a nonzero value, `run` will avoid any host-side network
-# configuration changes.  The VM will behave as if NETWORK=none.  This is
-# the default to prevent accidental editing of the host.  Override with
-# NO_HOST_NET=0 if you explicitly want the old behavior.
+# Bridge requests fall back to user NAT unless NO_HOST_NET=0 is explicit.
+# A run only ever uses a preconfigured bridge through qemu-bridge-helper.
 NO_HOST_NET     ?= 1
 BRIDGE          ?= br0
 NIC             ?=
+BRIDGE_ACK      ?= 0
+export BRIDGE NIC BRIDGE_ACK NETS NO_HOST_NET
 NET_STATE_DIR   ?= target/net_state
 VFIO_NET_BDF    ?=
 VFIO_NET_BDFS   ?=
@@ -311,14 +311,14 @@ define RUN_PREFLIGHT_VFIO_RUN
 		if [ "$$_net_mode" = "1" ]; then _net_mode="bridge"; fi; \
 		if [ "$$_net_mode" = "0" ]; then _net_mode="none"; fi; \
 		if [ "$$_net_mode" = "vfio" ]; then _net_mode="pcie"; fi; \
-			if [ -n "$(NO_HOST_NET)" ] && [ "$(NO_HOST_NET)" != "0" ]; then \
+			if [ "$$NO_HOST_NET" != "0" ]; then \
 				case "$$_net_mode" in \
 					bridge) \
-						printf '   -> \033[33m[NET] Host network modifications disabled (NO_HOST_NET=%s); using user/NAT instead of bridge\033[0m\n' "$(NO_HOST_NET)"; \
+						printf '   -> \033[33m[NET] Host network modifications disabled (NO_HOST_NET=%s); using user/NAT instead of bridge\033[0m\n' "$$NO_HOST_NET"; \
 						_net_mode="user"; \
 						;; \
 					macvtap) \
-						printf '   -> \033[33m[NET] Host network modifications disabled (NO_HOST_NET=%s); disabling macvtap\033[0m\n' "$(NO_HOST_NET)"; \
+						printf '   -> \033[33m[NET] Host network modifications disabled (NO_HOST_NET=%s); disabling macvtap\033[0m\n' "$$NO_HOST_NET"; \
 						_net_mode="none"; \
 						;; \
 				esac; \
@@ -562,14 +562,21 @@ define LAUNCH_QEMU
 		cp "$(OVMF_VARS_ORIG)" "$(OVMF_VARS_LOCAL)"; \
 	fi; \
 	\
-	_tap=""; \
-	cleanup_tap() { \
-		if [ -n "$$_tap" ] && ip link show "$$_tap" >/dev/null 2>&1; then \
-			sudo ip link del "$$_tap" 2>/dev/null || true; \
-			printf '   -> [NET] tap %s removed\n' "$$_tap"; \
+	bridge_netdev() { \
+		case "$$1" in ''|.|..|-*|*[!a-zA-Z0-9_.-]*) printf '[NET] Invalid bridge name\n' >&2; return 1;; esac; \
+		if [ ! -d "/sys/class/net/$$1/bridge" ]; then \
+			printf '[NET] Bridge %s not provisioned. Use NETWORK=user or make net-setup (see make help).\n' "$$1" >&2; \
+			return 1; \
 		fi; \
+		if [ -n "$$2" ]; then \
+			case "$$2" in .|..|-*|*[!a-zA-Z0-9_.-]*) printf '[NET] Invalid NIC name\n' >&2; return 1;; esac; \
+			if [ ! -d "/sys/class/net/$$1/brif/$$2" ]; then \
+				printf '[NET] NIC %s is not attached to bridge %s\n' "$$2" "$$1" >&2; \
+				return 1; \
+			fi; \
+		fi; \
+		printf 'bridge,id=%s,br=%s' "$$3" "$$1"; \
 	}; \
-	trap cleanup_tap EXIT INT TERM; \
 	\
 	accel=""; \
 	if [ "$(TCG)" = "1" ]; then \
@@ -636,12 +643,12 @@ define LAUNCH_QEMU
 			"$$cores_node0" "$$mem_node0" "$$(( $(SMP) - cores_node0 ))" "$$mem_node1"; \
 	fi; \
 	\
-	_nets="$(NETS)"; \
+	_nets="$$NETS"; \
 	if [ -n "$$_nets" ]; then \
 		_net_mode="none"; \
 		_net_idx=0; \
 		_old_ifs="$$IFS"; \
-		IFS=','; set -- $$_nets; IFS="$$_old_ifs"; \
+		IFS=','; set -f; set -- $$_nets; set +f; IFS="$$_old_ifs"; \
 		for _net_desc in "$$@"; do \
 			[ -n "$$_net_desc" ] || continue; \
 			_net_id="net$$_net_idx"; \
@@ -651,7 +658,7 @@ define LAUNCH_QEMU
 				user) \
 					_netdev_args="user,id=$$_net_id"; \
 					if [ "$$_net_idx" = "0" ]; then \
-						_netdev_args="$$_netdev_args,hostfwd=tcp::5555-:80,hostfwd=udp::5556-:80"; \
+						_netdev_args="$$_netdev_args,hostfwd=udp::5556-:80"; \
 					fi; \
 					_device_args="virtio-net-pci,netdev=$$_net_id,mq=on,vectors=10,iommu_platform=on,disable-legacy=on"; \
 					qemu_args="$$qemu_args -netdev $$_netdev_args -device $$_device_args"; \
@@ -662,33 +669,14 @@ define LAUNCH_QEMU
 					_bridge="$${_bridge_spec%%:*}"; \
 					_nic=""; \
 					if [ "$$_bridge_spec" != "$$_bridge" ]; then _nic="$${_bridge_spec#*:}"; fi; \
-					if [ -n "$(NO_HOST_NET)" ] && [ "$(NO_HOST_NET)" != "0" ]; then \
+					if [ "$$NO_HOST_NET" != "0" ]; then \
 						printf '   -> \033[33m[NET] Host network modifications disabled; using user/NAT for descriptor %s\033[0m\n' "$$_net_desc"; \
 						_netdev_args="user,id=$$_net_id"; \
 						if [ "$$_net_idx" = "0" ]; then \
-							_netdev_args="$$_netdev_args,hostfwd=tcp::5555-:80,hostfwd=udp::5556-:80"; \
+							_netdev_args="$$_netdev_args,hostfwd=udp::5556-:80"; \
 						fi; \
 					else \
-						if ! ip link show "$$_bridge" >/dev/null 2>&1; then \
-							if [ -n "$$_nic" ]; then \
-								sudo ip link add "$$_bridge" type bridge 2>/dev/null || true; \
-								sudo ip link set "$$_bridge" up 2>/dev/null || true; \
-								sudo ip link set "$$_nic" master "$$_bridge" 2>/dev/null || true; \
-							else \
-								printf '   -> \033[33m[NET] Bridge %s missing; falling back to user/NAT for descriptor %s\033[0m\n' "$$_bridge" "$$_net_desc"; \
-								_netdev_args="user,id=$$_net_id"; \
-								if [ "$$_net_idx" = "0" ]; then \
-									_netdev_args="$$_netdev_args,hostfwd=tcp::5555-:80,hostfwd=udp::5556-:80"; \
-								fi; \
-							fi; \
-						fi; \
-						if [ -z "$$_netdev_args" ]; then \
-							_tap="tap$$_net_idx-$$$$"; \
-							sudo ip tuntap add "$$_tap" mode tap user $$(id -un) 2>/dev/null || true; \
-							sudo ip link set "$$_tap" master "$$_bridge" 2>/dev/null || true; \
-							sudo ip link set "$$_tap" up 2>/dev/null || true; \
-							_netdev_args="tap,id=$$_net_id,ifname=$$_tap,script=no,downscript=no"; \
-						fi; \
+						_netdev_args=$$(bridge_netdev "$$_bridge" "$$_nic" "$$_net_id") || exit 1; \
 					fi; \
 					_device_args="virtio-net-pci,netdev=$$_net_id,mq=on,vectors=10,iommu_platform=on,disable-legacy=on"; \
 					qemu_args="$$qemu_args -netdev $$_netdev_args -device $$_device_args"; \
@@ -725,14 +713,14 @@ define LAUNCH_QEMU
 	if [ "$$_net_mode" = "1" ]; then _net_mode="bridge"; fi; \
 	if [ "$$_net_mode" = "0" ]; then _net_mode="none"; fi; \
 	if [ "$$_net_mode" = "vfio" ]; then _net_mode="pcie"; fi; \
-		if [ -n "$(NO_HOST_NET)" ] && [ "$(NO_HOST_NET)" != "0" ]; then \
+		if [ "$$NO_HOST_NET" != "0" ]; then \
 			case "$$_net_mode" in \
 				bridge) \
-					printf '   -> \033[33m[NET] Host network modifications disabled (NO_HOST_NET=%s); using user/NAT instead of bridge\033[0m\n' "$(NO_HOST_NET)"; \
+					printf '   -> \033[33m[NET] Host network modifications disabled (NO_HOST_NET=%s); using user/NAT instead of bridge\033[0m\n' "$$NO_HOST_NET"; \
 					_net_mode="user"; \
 					;; \
 				macvtap) \
-					printf '   -> \033[33m[NET] Host network modifications disabled (NO_HOST_NET=%s); disabling macvtap\033[0m\n' "$(NO_HOST_NET)"; \
+					printf '   -> \033[33m[NET] Host network modifications disabled (NO_HOST_NET=%s); disabling macvtap\033[0m\n' "$$NO_HOST_NET"; \
 					_net_mode="none"; \
 					;; \
 			esac; \
@@ -742,69 +730,13 @@ define LAUNCH_QEMU
 		netdev_args=""; \
 case "$$_net_mode" in \
 			bridge) \
-				_bridge="$(BRIDGE)"; \
-				if ! ip link show "$$_bridge" >/dev/null 2>&1; then \
-					if [ -z "$(NIC)" ]; then \
-						printf '   -> \033[31m[NET] Bridge "%s" not found. Run: make net-setup NIC=<iface>\033[0m\n' "$$_bridge"; \
-						printf '   -> \033[33m[NET] Falling back to user/NAT mode\033[0m\n'; \
-						netdev_args="user,id=net0,hostfwd=tcp::5555-:80,hostfwd=udp::5556-:80"; \
-						printf '   -> \033[32m[NET] VirtIO-net user/NAT (fallback)\033[0m\n'; \
-					else \
-						printf '   -> \033[36m[NET] Auto-creating bridge %s with NIC %s...\033[0m\n' "$$_bridge" "$(NIC)"; \
-						_nic_mac=$$(cat /sys/class/net/$(NIC)/address 2>/dev/null); \
-						sudo ip link add "$$_bridge" type bridge 2>/dev/null || true; \
-						if [ -n "$$_nic_mac" ]; then \
-							sudo ip link set "$$_bridge" address "$$_nic_mac"; \
-							printf '   -> \033[32m[NET] Bridge MAC set to %s (from %s)\033[0m\n' "$$_nic_mac" "$(NIC)"; \
-						fi; \
-						sudo ip link set "$$_bridge" up; \
-						if command -v resolvectl >/dev/null 2>&1; then \
-							sudo resolvectl dns "$$_bridge" 1.1.1.1 1.0.0.1 >/dev/null 2>&1 || true; \
-							sudo resolvectl domain "$$_bridge" "~." >/dev/null 2>&1 || true; \
-							printf '   -> \033[32m[NET] Assigned DNS to %s\033[0m\n' "$$_bridge"; \
-						fi; \
-						_nic_ip=$$(ip -4 addr show "$(NIC)" 2>/dev/null | sed -n 's|.*inet \([^ ]*\).*|\1|p' | head -1); \
-						_nic_gw=$$(ip route show default dev "$(NIC)" 2>/dev/null | awk '{print $$3}' | head -1); \
-						sudo ip link set "$(NIC)" master "$$_bridge" 2>/dev/null || true; \
-						if [ -n "$$_nic_ip" ]; then \
-							sudo ip addr flush dev "$(NIC)" 2>/dev/null || true; \
-							sudo ip addr add "$$_nic_ip" dev "$$_bridge" 2>/dev/null || true; \
-						fi; \
-						if [ -n "$$_nic_gw" ]; then \
-							sudo ip route replace default via "$$_nic_gw" dev "$$_bridge" 2>/dev/null || true; \
-						fi; \
-						printf '   -> \033[32m[NET] Bridge %s created (IP: %s, GW: %s)\033[0m\n' "$$_bridge" "$${_nic_ip:-dhcp}" "$${_nic_gw:-none}"; \
-					fi; \
-				else \
-					if [ -n "$(NIC)" ]; then \
-						_br_mac=$$(cat /sys/class/net/$$_bridge/address 2>/dev/null); \
-						_nic_mac=$$(cat /sys/class/net/$(NIC)/address 2>/dev/null); \
-						if [ -n "$$_nic_mac" ] && [ "$$_br_mac" != "$$_nic_mac" ]; then \
-							printf '   -> \033[33m[NET] MAC mismatch (br0=%s NIC=%s) — fixing...\033[0m\n' "$$_br_mac" "$$_nic_mac"; \
-							sudo ip link set "$$_bridge" down 2>/dev/null || true; \
-							sudo ip link set "$$_bridge" address "$$_nic_mac" 2>/dev/null || true; \
-							sudo ip link set "$$_bridge" up 2>/dev/null || true; \
-							printf '   -> \033[32m[NET] Bridge MAC corrected to %s\033[0m\n' "$$_nic_mac"; \
-						fi; \
-						if command -v resolvectl >/dev/null 2>&1; then \
-							sudo resolvectl dns "$$_bridge" 1.1.1.1 1.0.0.1 >/dev/null 2>&1 || true; \
-							sudo resolvectl domain "$$_bridge" "~." >/dev/null 2>&1 || true; \
-						fi; \
-					fi; \
-				fi; \
-				if ip link show "$$_bridge" >/dev/null 2>&1; then \
-					_tap="tap$$$$"; \
-					sudo ip tuntap add "$$_tap" mode tap user $$(id -un) 2>/dev/null || true; \
-					sudo ip link set "$$_tap" master "$$_bridge" 2>/dev/null || true; \
-					sudo ip link set "$$_tap" up 2>/dev/null || true; \
-					netdev_args="tap,id=net0,ifname=$$_tap,script=no,downscript=no"; \
-					printf '   -> \033[32m[NET] VirtIO-net bridge/tap (bridge=%s, tap=%s)\033[0m\n' "$$_bridge" "$$_tap"; \
-				fi; \
+				netdev_args=$$(bridge_netdev "$$BRIDGE" "$$NIC" net0) || exit 1; \
+				printf '[NET] Using existing bridge %s via qemu-bridge-helper\n' "$$BRIDGE"; \
 				_attach_virtio_net=1; \
 				;; \
 			user) \
-				netdev_args="user,id=net0,hostfwd=tcp::5555-:80,hostfwd=udp::5556-:80"; \
-				printf '   -> \033[32m[NET] VirtIO-net user/NAT (hostfwd: tcp 5555->80, udp 5556->80)\033[0m\n'; \
+				netdev_args="user,id=net0,hostfwd=udp::5556-:80"; \
+				printf '   -> \033[32m[NET] VirtIO-net user/NAT (hostfwd: udp 5556->80)\033[0m\n'; \
 				_attach_virtio_net=1; \
 				;; \
 			macvtap) \
@@ -1063,153 +995,12 @@ stats:
 # ネットワーク管理 (bridge/tap/vfio)
 # ==============================================================================
 
-# Bridge + tap を手動セットアップ (make net-setup NIC=eth0)
+# Only opt-in setup can attach an idle, dedicated NIC. No L3 migration.
 net-setup:
-	@if [ -z "$(NIC)" ]; then \
-		printf '\033[31m[ERROR] NIC is required. Usage: make net-setup NIC=<iface>\033[0m\n'; \
-		printf '\033[33mAvailable interfaces:\033[0m\n'; \
-		ip -br link show | grep -v '^lo ' | awk '{printf "  %s (%s)\n", $$1, $$2}'; \
-		exit 1; \
-	fi
-	@_bridge="$(BRIDGE)"; \
-	_state_dir="$(NET_STATE_DIR)"; \
-	_state_file="$$_state_dir/$(NIC).state"; \
-	mkdir -p "$$_state_dir"; \
-	printf 'NIC %s\nBRIDGE %s\n' "$(NIC)" "$$_bridge" > "$$_state_file"; \
-	ip -4 addr show "$(NIC)" 2>/dev/null | awk '/inet /{print "IPV4 "$$2}' >> "$$_state_file"; \
-	ip -6 addr show "$(NIC)" 2>/dev/null | awk '/inet6 / && !/scope link/{print "IPV6 "$$2}' >> "$$_state_file"; \
-	ip route show default dev "$(NIC)" 2>/dev/null | awk '{print "DEFAULT_GW "$$3; exit}' >> "$$_state_file"; \
-	ip route show dev "$(NIC)" 2>/dev/null | grep -v 'proto kernel' | grep -v 'proto link' | grep -v '^default' | awk '{print "ROUTE "$$0}' >> "$$_state_file"; \
-	if command -v resolvectl >/dev/null 2>&1; then \
-		_dns=$$(resolvectl dns "$(NIC)" 2>/dev/null | sed 's/.*: //'); \
-		_dom=$$(resolvectl domain "$(NIC)" 2>/dev/null | sed 's/.*: //'); \
-		[ -n "$$_dns" ] && printf 'DNS %s\n' "$$_dns" >> "$$_state_file" || true; \
-		[ -n "$$_dom" ] && printf 'DNS_DOMAIN %s\n' "$$_dom" >> "$$_state_file" || true; \
-	fi; \
-	_old_master=$$(readlink /sys/class/net/$(NIC)/master 2>/dev/null | xargs basename 2>/dev/null || true); \
-	[ -n "$$_old_master" ] && printf 'OLD_MASTER %s\n' "$$_old_master" >> "$$_state_file" || true; \
-	printf '\033[36mSetting up bridge network...\033[0m\n'; \
-	printf '   Bridge : %s\n' "$$_bridge"; \
-	printf '   NIC    : %s\n' "$(NIC)"; \
-	printf '   State  : %s\n' "$$_state_file"; \
-	_nic_mac=$$(cat /sys/class/net/$(NIC)/address 2>/dev/null); \
-	if ip link show "$$_bridge" >/dev/null 2>&1; then \
-		_br_mac=$$(cat /sys/class/net/$$_bridge/address 2>/dev/null); \
-		if [ -n "$$_nic_mac" ] && [ "$$_br_mac" != "$$_nic_mac" ]; then \
-			printf '   -> \033[33m[NET] MAC mismatch (br0=%s NIC=%s) — fixing...\033[0m\n' "$$_br_mac" "$$_nic_mac"; \
-			sudo ip link set "$$_bridge" down 2>/dev/null || true; \
-			sudo ip link set "$$_bridge" address "$$_nic_mac" 2>/dev/null || true; \
-			sudo ip link set "$$_bridge" up 2>/dev/null || true; \
-			printf '   -> \033[32mBridge MAC corrected to %s\033[0m\n' "$$_nic_mac"; \
-		else \
-			printf '   -> \033[33m[SKIP] Bridge %s already exists (MAC OK)\033[0m\n' "$$_bridge"; \
-		fi; \
-	else \
-		sudo ip link add "$$_bridge" type bridge; \
-		if [ -n "$$_nic_mac" ]; then \
-			sudo ip link set "$$_bridge" address "$$_nic_mac"; \
-			printf '   -> \033[32mBridge MAC set to %s (from %s)\033[0m\n' "$$_nic_mac" "$(NIC)"; \
-		fi; \
-		printf '   -> \033[32mCreated bridge %s\033[0m\n' "$$_bridge"; \
-	fi; \
-	sudo ip link set "$$_bridge" up; \
-	if command -v resolvectl >/dev/null 2>&1; then \
-		sudo resolvectl dns "$$_bridge" 1.1.1.1 1.0.0.1 >/dev/null 2>&1 || true; \
-		sudo resolvectl domain "$$_bridge" "~." >/dev/null 2>&1 || true; \
-		printf '   -> \033[32m[NET] Assigned DNS 1.1.1.1 1.0.0.1 to %s\033[0m\n' "$$_bridge"; \
-	fi; \
-	_nic_ip=$$(ip -4 addr show "$(NIC)" 2>/dev/null | sed -n 's|.*inet \([^ ]*\) .*|\1|p' | head -1); \
-	_nic_gw=$$(ip route show default dev "$(NIC)" 2>/dev/null | awk '{print $$3}' | head -1); \
-	sudo ip link set "$(NIC)" master "$$_bridge" 2>/dev/null || true; \
-	if [ -n "$$_nic_ip" ]; then \
-		sudo ip addr flush dev "$(NIC)"; \
-		sudo ip addr add "$$_nic_ip" dev "$$_bridge"; \
-		printf '   -> \033[32mMigrated IP %s to %s\033[0m\n' "$$_nic_ip" "$$_bridge"; \
-	fi; \
-	if [ -n "$$_nic_gw" ]; then \
-		sudo ip route replace default via "$$_nic_gw" dev "$$_bridge"; \
-		printf '   -> \033[32mDefault route via %s on %s\033[0m\n' "$$_nic_gw" "$$_bridge"; \
-	fi; \
-	printf '   -> \033[32m[OK] Bridge %s is ready\033[0m\n' "$$_bridge"; \
-	printf '\n\033[36mUsage:\033[0m\n'; \
-	printf '  make run                         # bridge mode (default)\n'; \
-	printf '  make run NETWORK=bridge NIC=%s  # explicit\n' "$(NIC)"
+	@python3 scripts/qemu_bridge.py setup
 
-# Bridge + 関連 tap を削除 (make net-teardown [NIC=eth0])
-# NIC未指定時は brif から物理NICを自動検出して IP/ルートを復元する
 net-teardown:
-	@_bridge="$(BRIDGE)"; \
-	_state_dir="$(NET_STATE_DIR)"; \
-	printf '\033[36mTearing down bridge network (full restore)...\033[0m\n'; \
-	if ! ip link show "$$_bridge" >/dev/null 2>&1; then \
-		printf '   -> \033[33m[SKIP] Bridge %s does not exist\033[0m\n' "$$_bridge"; \
-		exit 0; \
-	fi; \
-	_nic="$(NIC)"; \
-	if [ -z "$$_nic" ]; then \
-		_nic=$$(ls /sys/class/net/"$$_bridge"/brif 2>/dev/null | grep -v '^tap' | head -1); \
-	fi; \
-	if [ -z "$$_nic" ] || ! ip link show "$$_nic" >/dev/null 2>&1; then \
-		printf '   -> \033[31m[ERROR] Cannot determine NIC to restore.\033[0m\n'; \
-		printf '      Usage: make net-teardown NIC=<iface>\n'; \
-		exit 1; \
-	fi; \
-	_state_file="$$_state_dir/$$_nic.state"; \
-	printf '   Bridge : %s\n' "$$_bridge"; \
-	printf '   NIC    : %s\n' "$$_nic"; \
-	for tap in $$(ls /sys/class/net/ 2>/dev/null | grep '^tap'); do \
-		_master=$$(cat /sys/class/net/$$tap/master/uevent 2>/dev/null | sed -n 's/INTERFACE=//p'); \
-		if [ "$$_master" = "$$_bridge" ]; then \
-			sudo ip link set "$$tap" nomaster 2>/dev/null || true; \
-			sudo ip link del "$$tap" 2>/dev/null || true; \
-			printf '   -> \033[32mRemoved tap: %s\033[0m\n' "$$tap"; \
-		fi; \
-	done; \
-	sudo ip link set "$$_nic" nomaster 2>/dev/null || true; \
-	sudo ip link set "$$_nic" up 2>/dev/null || true; \
-	sudo ip addr flush dev "$$_nic" 2>/dev/null || true; \
-	sudo ip -6 addr flush dev "$$_nic" 2>/dev/null || true; \
-	if [ -f "$$_state_file" ]; then \
-		printf '   -> \033[32mRestoring from state file: %s\033[0m\n' "$$_state_file"; \
-		grep '^IPV4 ' "$$_state_file" | awk '{print $$2}' | \
-			while IFS= read -r _a; do sudo ip addr add "$$_a" dev "$$_nic" 2>/dev/null || true; done; \
-		grep '^IPV6 ' "$$_state_file" | awk '{print $$2}' | \
-			while IFS= read -r _a; do sudo ip -6 addr add "$$_a" dev "$$_nic" 2>/dev/null || true; done; \
-		_gw=$$(grep '^DEFAULT_GW ' "$$_state_file" | awk '{print $$2}'); \
-		[ -n "$$_gw" ] && sudo ip route replace default via "$$_gw" dev "$$_nic" 2>/dev/null || true; \
-		grep '^ROUTE ' "$$_state_file" | sed 's/^ROUTE //' | \
-			while IFS= read -r _r; do sudo ip route replace $$_r dev "$$_nic" 2>/dev/null || true; done; \
-		if command -v resolvectl >/dev/null 2>&1; then \
-			sudo resolvectl revert "$$_bridge" 2>/dev/null || true; \
-			_saved_dns=$$(grep '^DNS ' "$$_state_file" | sed 's/^DNS //'); \
-			_saved_dom=$$(grep '^DNS_DOMAIN ' "$$_state_file" | sed 's/^DNS_DOMAIN //'); \
-			if [ -n "$$_saved_dns" ]; then \
-				sudo resolvectl dns "$$_nic" $$_saved_dns 2>/dev/null || true; \
-			else \
-				sudo resolvectl revert "$$_nic" 2>/dev/null || true; \
-			fi; \
-			[ -n "$$_saved_dom" ] && sudo resolvectl domain "$$_nic" $$_saved_dom 2>/dev/null || true; \
-			printf '   -> \033[32mDNS restored on %s\033[0m\n' "$$_nic"; \
-		fi; \
-		_ipv4_restored=$$(grep '^IPV4 ' "$$_state_file" | awk '{print $$2}' | tr '\n' ' '); \
-		_gw_restored=$$(grep '^DEFAULT_GW ' "$$_state_file" | awk '{print $$2}'); \
-		printf '   -> \033[32m[OK] NIC %s restored (IP: %s GW: %s)\033[0m\n' "$$_nic" "$${_ipv4_restored:-none}" "$${_gw_restored:-none}"; \
-	else \
-		printf '   -> \033[33m[WARN] No state file found (%s), best-effort from br0\033[0m\n' "$$_state_file"; \
-		_br_ips=$$(ip -4 addr show "$$_bridge" 2>/dev/null | sed -n 's|.*inet \([^ ]*\) .*|\1|p'); \
-		_br_gw=$$(ip route show default dev "$$_bridge" 2>/dev/null | awk '{print $$3}' | head -1); \
-		[ -n "$$_br_ips" ] && for _ip in $$_br_ips; do sudo ip addr add "$$_ip" dev "$$_nic" 2>/dev/null || true; done; \
-		[ -n "$$_br_gw" ] && sudo ip route replace default via "$$_br_gw" dev "$$_nic" 2>/dev/null || true; \
-		if command -v resolvectl >/dev/null 2>&1; then \
-			sudo resolvectl revert "$$_bridge" 2>/dev/null || true; \
-			sudo resolvectl revert "$$_nic" 2>/dev/null || true; \
-		fi; \
-	fi; \
-	sudo ip addr flush dev "$$_bridge" 2>/dev/null || true; \
-	sudo ip link set "$$_bridge" down 2>/dev/null || true; \
-	sudo ip link del "$$_bridge" 2>/dev/null || true; \
-	[ -f "$$_state_file" ] && rm -f "$$_state_file" && printf '   -> \033[32mState file removed\033[0m\n' || true; \
-	printf '   -> \033[32m[OK] Bridge %s removed\033[0m\n' "$$_bridge"
+	@python3 scripts/qemu_bridge.py teardown
 
 # Bridge 状態を表示
 net-status:
@@ -1229,7 +1020,7 @@ net-status:
 		done; \
 	else \
 		printf '   Bridge: \033[31m%s (NOT FOUND)\033[0m\n' "$$_bridge"; \
-		printf '   -> Run: make net-setup NIC=<iface>\n'; \
+		printf '   -> See make help for dedicated bridge setup\n'; \
 	fi
 
 # VFIO PCIe パススルー準備 (run 時の自動bind/unbindは行わない)
@@ -1527,15 +1318,15 @@ help:
 	@echo "  CPU=MODEL               QEMU CPU model (default: auto)"
 	@echo "  IOMMU_AW_BITS=N        intel-iommu aw-bits (default: 39)"
 	@echo "  NUMA=0|1               NUMA topology (default: 1)"
-	@echo "  NETWORK=bridge|user|macvtap|pcie|vfio|none  Network mode (default: bridge)"
+	@echo "  NETWORK=bridge|user|macvtap|pcie|vfio|none  Network mode (default: user)"
 	@echo "  NETS=LIST               Comma-separated NIC descriptors (user, bridge:<bridge>[:<nic>], macvtap:<if>, pcie:<bdf>)"
-	@echo "                                     bridge  = attach to existing bridge/tap (no host edits)"
+	@echo "                                     bridge  = existing bridge via qemu-bridge-helper (NO_HOST_NET=0)"
 	@echo "                                     user    = QEMU user NAT (slirp, no root)"
 	@echo "                                     macvtap = macvtap passthrough"
 	@echo "                                     pcie/vfio = PCIe passthrough (pre-configured VFIO only)"
 	@echo "                                     none/0  = disabled"
 	@echo "  BRIDGE=NAME            Bridge device name (default: br0)"
-	@echo "  NIC=IFACE              Host NIC to add to bridge (auto-setup)"
+	@echo "  NIC=IFACE              Dedicated NIC; run only checks bridge membership"
 	@echo "  VFIO_NET_BDF=BDF       PCI BDF for passthrough (legacy single-device alias)"
 	@echo "  VFIO_NET_BDFS=LIST     Comma-separated PCI BDF list for passthrough"
 	@echo "  VFIO_ACK=0|1           Safety ack required by vfio-prepare (set 1)"
@@ -1564,8 +1355,9 @@ help:
 	@echo "Utilities:"
 	@echo "  make check-deps    - Verify toolchain & dependencies"
 	@echo "  make reset-vars    - Reset UEFI variables (OVMF_VARS.fd)"
-	@echo "  make net-setup NIC=eth0  - Create bridge + attach NIC (sudo)"
-	@echo "  make net-teardown NIC=eth0 - Remove bridge + restore NIC"
+	@echo "  make net-setup NIC=eth0 BRIDGE_ACK=1 - Attach an UP, unmanaged, unnumbered NIC (sudo)"
+	@echo "  make net-teardown NIC=eth0 - Remove only our unused bridge (sudo)"
+	@echo "  make run NETWORK=bridge NO_HOST_NET=0 - Requires a permitted QEMU bridge helper"
 	@echo "  make net-status    - Show bridge/tap status"
 	@echo "  make vfio-prepare VFIO_NET_BDFS=0000:01:00.0,0000:01:00.1 VFIO_ACK=1 - Bind NIC(s) to vfio-pci"
 	@echo "  make vfio-restore VFIO_NET_BDFS=0000:01:00.0,0000:01:00.1 - Restore NIC(s) to original driver"

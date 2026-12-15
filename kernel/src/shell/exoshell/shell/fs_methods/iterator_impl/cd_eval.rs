@@ -49,6 +49,7 @@ impl ExoShell {
     /// イベントキュー経由の非同期APIを使用し、
     /// NETWORK_STACKロックの同期取得を完全に回避する。
     pub(super) async fn dispatch_namespace_command(
+        &self,
         parts: &[&str],
         namespace: &str,
     ) -> ExoValue<'static> {
@@ -61,8 +62,7 @@ impl ExoShell {
             match namespace {
                 "net" => {
                     let ns = crate::shell::exoshell::namespaces::net::NetNamespace;
-                    let caps = crate::security::CapabilitySet::empty();
-                    ns.call(method, &args, &caps).await
+                    ns.call(method, &args, &self.capabilities).await
                 }
                 _ => ExoValue::String(Cow::Owned(format!(
                     "Usage: {} <method> [args...]",
@@ -170,10 +170,15 @@ impl ExoShell {
         net.dns_stats()       - DNS query and cache statistics
         net.mdns_hosts()      - .local hosts learned via mDNS
     net.ntp_sync("ip")    - Sync wall clock via SNTP (CAP_NET_ADMIN)
+    HTTP requires CAP_NET_ADMIN in the shell, running task and active domain.
     net.http_get("url" [, timeout_ms]) - HTTP/HTTPS GET (HTTPS verified by built-in roots)
-    net.http_post("url", "body" [, content_type [, timeout_ms]]) - HTTP/HTTPS POST
-    net.http_start()      - Start host HTTP service on :80 (CAP_NET_ADMIN, CAP_NET_BIND)
-    net.http_status()     - Host HTTP service counters
+    net.http_post("url", "body" [, content_type [, timeout_ms]]) - HTTP/HTTPS POST (CAP_NET_ADMIN)
+    net.http_start()      - Enable kernel-local diagnostics (CAP_NET_ADMIN, CAP_NET_BIND)
+                            http://127.0.0.1:80 only; no TCP listener or QEMU host forwarding
+                            Local request bodies are limited to 64 KiB.
+                            /logs also needs CAP_SYS_ADMIN; /stats, /executors, /info,
+                            and /memory also need CAP_SYS_PTRACE
+    net.http_status()     - Local diagnostic endpoint and counters (CAP_NET_ADMIN)
     net.snapshot()        - Full network diagnostic snapshot
     net.events(limit?)    - Recent network events (default: 20)
 

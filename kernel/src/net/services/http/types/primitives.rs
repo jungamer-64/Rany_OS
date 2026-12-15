@@ -135,7 +135,6 @@ impl HttpStatusCode {
     pub const OK: Self = Self(200);
     pub const BAD_REQUEST: Self = Self(400);
     pub const NOT_FOUND: Self = Self(404);
-    pub const REQUEST_TIMEOUT: Self = Self(408);
     pub const SERVICE_UNAVAILABLE: Self = Self(503);
 
     pub fn new(code: u16) -> Option<Self> {

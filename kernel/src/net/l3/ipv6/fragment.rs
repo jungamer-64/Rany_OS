@@ -153,6 +153,8 @@ pub struct Ipv6FragmentBuffer {
     created_at: u64,
     /// Original fragment ownership chain used to rebuild a packet-backed result.
     segments: Vec<FragmentSegment>,
+    // Segments retire together when this datagram leaves the reassembler.
+    retained_slots: usize,
 }
 
 impl Ipv6FragmentBuffer {
@@ -199,6 +201,7 @@ impl Ipv6FragmentBuffer {
             first: None,
             created_at: timestamp,
             segments: Vec::new(),
+            retained_slots: 0,
         }
     }
 
@@ -386,6 +389,7 @@ impl Ipv6FragmentBuffer {
                 );
                 return Err(Ipv6ReassemblyError::ResourceLimit);
             }
+            self.retained_slots += payload_packet.segments().len();
             self.segments.push(FragmentSegment {
                 _slots: slots,
                 offset,
@@ -602,6 +606,10 @@ impl Ipv6FragmentReassembler {
     /// Prevents a single attacker from monopolizing the entire buffer pool.
     const MAX_BUFFERS_PER_SOURCE: usize = 8;
 
+    /// Per ingress link, one peer may retain two full-size fragmented
+    /// datagrams, but cannot claim the entire runtime RX budget.
+    pub(crate) const MAX_SLOTS_PER_SOURCE: usize = Self::MAX_HELD_FRAGMENTS / 4;
+
     /// Maximum fragments retained across all datagrams. A fragment that would
     /// exceed it discards its own datagram, so the received-buffer pool keeps
     /// capacity for non-fragmented traffic while reassembly is under load.
@@ -641,20 +649,27 @@ impl Ipv6FragmentReassembler {
         self.stats.fragments_received = self.stats.fragments_received.saturating_add(1);
 
         let key = Ipv6FragmentKey::new(src, dst, frag.identification);
+        // Bound storage even when the upper-layer protocol is unknown until
+        // reassembly. Non-initial fragments count against the same peer.
+        let (datagrams, held) = self
+            .buffers
+            .iter()
+            .filter(|(existing, _)| existing.src == src)
+            .fold((0, 0), |(count, held), (_, buf)| {
+                (count + 1, held + buf.retained_slots)
+            });
+        if held + frag_payload.segments().len() > Self::MAX_SLOTS_PER_SOURCE {
+            self.stats.dropped_limit = self.stats.dropped_limit.saturating_add(1);
+            self.buffers.remove(&key);
+            return Ok(None);
+        }
         let Some(slots) = self.slots.reserve(&frag_payload) else {
             self.stats.dropped_limit = self.stats.dropped_limit.saturating_add(1);
             self.buffers.remove(&key);
             return Ok(None);
         };
         if !self.buffers.contains_key(&key) {
-            if self.buffers.len() >= self.max_buffers
-                || self
-                    .buffers
-                    .keys()
-                    .filter(|existing| existing.src == src)
-                    .count()
-                    >= Self::MAX_BUFFERS_PER_SOURCE
-            {
+            if self.buffers.len() >= self.max_buffers || datagrams >= Self::MAX_BUFFERS_PER_SOURCE {
                 self.stats.dropped_limit = self.stats.dropped_limit.saturating_add(1);
                 return Ok(None);
             }

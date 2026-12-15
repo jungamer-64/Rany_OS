@@ -140,17 +140,20 @@ pub async fn neighbor_resolution_elapsed_timeout_smoke() -> bool {
 
 macro_rules! run_case {
     ($func:path) => {{
-        #[cfg(all(test, feature = "qemu-test-export"))]
-        {
-            let _ = stringify!($func);
-            true
-        }
-        #[cfg(not(all(test, feature = "qemu-test-export")))]
-        {
-            $func();
-            true
-        }
+        $func();
+        true
     }};
+}
+
+#[cfg(test)]
+#[test]
+fn exported_case_executes_its_body_once() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    fn record_call() {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    let _ = run_case!(record_call);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
 }
 
 pub fn dhcp_v4_build_request_renewal_uses_ciaddr_and_omits_serverid_requestedip_smoke() -> bool {

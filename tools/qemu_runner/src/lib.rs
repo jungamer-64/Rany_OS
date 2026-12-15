@@ -4,7 +4,6 @@ mod serial_probe;
 pub use qmp::QmpError;
 
 use std::fmt;
-use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -988,7 +987,6 @@ const CPU_HOTPLUG_BLOCKER_EJECT_READY: &str = "[kernel-test] cpu-hotplug blocker
 const CPU_HOTPLUG_RETRY_EJECT_READY: &str = "[kernel-test] cpu-hotplug retry-eject-ready";
 const CPU_HOTPLUG_READD_READY: &str = "[kernel-test] cpu-hotplug readd-ready";
 const CPU_HOTPLUG_FINAL_EJECT_READY: &str = "[kernel-test] cpu-hotplug final-eject-ready";
-const QMP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const QMP_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1191,13 +1189,6 @@ fn qmp_operation_deadline(run_deadline: Instant) -> Instant {
     operation_deadline.min(run_deadline)
 }
 
-fn reserve_qmp_address() -> Result<SocketAddr, RunError> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(RunError::QemuLaunch)?;
-    let address = listener.local_addr().map_err(RunError::QemuLaunch)?;
-    drop(listener);
-    Ok(address)
-}
-
 fn validate_cpu_topology(config: &RunConfig) -> Result<(), RunError> {
     if config.smp == 0 || config.smp > config.max_cpus || config.max_cpus > 256 {
         return Err(RunError::InvalidCpuTopology {
@@ -1390,24 +1381,33 @@ fn poll_qemu(
     log_path: PathBuf,
     qemu_stderr_path: PathBuf,
     mut child: std::process::Child,
-    qmp_client: Option<QmpClient>,
     mut serial_probe: Option<SerialProbe>,
-    mut boot_started: Option<Instant>,
+    start: Instant,
 ) -> Result<RunReport, RunError> {
-    let start = Instant::now();
+    let mut boot_started =
+        (release_kernel_requested() && config.profile == "boot-smoke").then_some(start);
     let timeout = Duration::from_secs(config.timeout_secs);
     let run_deadline = start + timeout;
-    let hotplug_mode = cpu_hotplug_mode(&config.profile);
-    let mut hotplug = qmp_client.map(|client| {
-        CpuHotplugRun::new(
-            client,
-            hotplug_mode.expect("QMP client requires a CPU hotplug profile"),
-        )
-    });
+    let mut hotplug = if let Some(mode) = cpu_hotplug_mode(&config.profile) {
+        match QmpClient::connect(&mut child, qmp_operation_deadline(run_deadline)) {
+            Ok(client) => Some(CpuHotplugRun::new(client, mode)),
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunError::Qmp {
+                    source: Box::new(source),
+                    log_path: Box::new(log_path),
+                    qemu_stderr_path: Box::new(qemu_stderr_path),
+                });
+            }
+        }
+    } else {
+        None
+    };
 
     // LOOP_PROOF: mode=event; reason=Each child observation exits on the run deadline, QMP failure, guest result, or process termination, retaining diagnostics on failure.;
     loop {
-        if start.elapsed() > timeout {
+        if Instant::now() >= run_deadline {
             let _ = child.kill();
             let _ = child.wait();
             return Err(RunError::Timeout {
@@ -1430,7 +1430,7 @@ fn poll_qemu(
         }
 
         if let Some(probe) = serial_probe.as_mut()
-            && let Err(error) = probe.advance(&log_path)
+            && let Err(error) = probe.advance(&log_path, &mut child)
         {
             let _ = child.kill();
             let _ = child.wait();
@@ -1516,11 +1516,10 @@ fn poll_qemu(
                     start.elapsed(),
                 ));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(if boot_started.is_some() {
-                10
-            } else {
-                100
-            })),
+            Ok(None) => {
+                let delay = Duration::from_millis(if boot_started.is_some() { 10 } else { 100 });
+                thread::sleep(delay.min(run_deadline.saturating_duration_since(Instant::now())));
+            }
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1547,7 +1546,7 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
     let log_dir = root.join("target").join("qemu-logs");
     std::fs::create_dir_all(&log_dir).map_err(RunError::QemuLaunch)?;
     let log_path = log_dir.join(format!("fullboot-{label}.log"));
-    std::fs::File::create(&log_path).map_err(RunError::QemuLaunch)?;
+    let log_file = std::fs::File::create(&log_path).map_err(RunError::QemuLaunch)?;
     let qemu_stderr_path = log_dir.join(format!("fullboot-{label}-qemu-stderr.log"));
     let qemu_stderr_file =
         std::fs::File::create(&qemu_stderr_path).map_err(RunError::QemuLaunch)?;
@@ -1570,10 +1569,7 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
         }
         _ => None,
     };
-    let serial_probe = serial_exchange
-        .map(SerialProbe::bind)
-        .transpose()
-        .map_err(|error| RunError::SerialProbe(error, Box::new(log_path.clone())))?;
+    let serial_probe = serial_exchange.map(SerialProbe::new);
     let ovmf_code_arg = format!(
         "if=pflash,format=raw,readonly=on,file={}",
         ovmf_code.display()
@@ -1592,12 +1588,6 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
     } else {
         None
     };
-    let qmp_address = if cpu_hotplug_mode(&config.profile).is_some() {
-        Some(reserve_qmp_address()?)
-    } else {
-        None
-    };
-
     let mut qemu_cmd = Command::new("qemu-system-x86_64");
     eprintln!(
         "full-boot profile '{}' using QEMU accel '{}'",
@@ -1642,24 +1632,27 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
         .stdout(Stdio::null())
         .stderr(Stdio::from(qemu_stderr_file));
 
-    if let Some(probe) = serial_probe.as_ref() {
-        let chardev = probe
-            .chardev_arg(&log_path)
-            .map_err(|error| RunError::SerialProbe(error, Box::new(log_path.clone())))?;
-        qemu_cmd.args(["-chardev", &chardev, "-serial", "chardev:com1"]);
+    // COM1 probes and hotplug are disjoint profiles. In either case use
+    // private child handles, never a guessed TCP port or first local peer.
+    if serial_probe.is_some() {
+        // Redirection also keeps the path out of QEMU's key/value parser.
+        qemu_cmd
+            .args(["-monitor", "none", "-serial", "stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(log_file));
     } else {
+        drop(log_file);
         qemu_cmd
             .arg("-serial")
             .arg(format!("file:{}", log_path.display()));
+        if cpu_hotplug_mode(&config.profile).is_some() {
+            qemu_cmd
+                .args(["-qmp", "stdio"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+        }
     }
-
     qemu_cmd.args(&memory_args);
-
-    if let Some(address) = qmp_address {
-        qemu_cmd
-            .arg("-qmp")
-            .arg(format!("tcp:{address},server=on,wait=off"));
-    }
 
     if let Some((storage_disk, nvme_disk)) = &storage_disk_path {
         qemu_cmd
@@ -1703,33 +1696,16 @@ pub fn run_fullboot(config: &RunConfig) -> Result<RunReport, RunError> {
         qemu_cmd.arg(extra);
     }
 
-    let boot_started =
-        (release_kernel_requested() && config.profile == "boot-smoke").then(Instant::now);
-    let mut child = qemu_cmd.spawn().map_err(RunError::QemuLaunch)?;
-    let qmp_client = match qmp_address {
-        Some(address) => match QmpClient::connect(address, Instant::now() + QMP_CONNECT_TIMEOUT) {
-            Ok(client) => Some(client),
-            Err(source) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(RunError::Qmp {
-                    source: Box::new(source),
-                    log_path: Box::new(log_path),
-                    qemu_stderr_path: Box::new(qemu_stderr_path),
-                });
-            }
-        },
-        None => None,
-    };
+    let start = Instant::now();
+    let child = qemu_cmd.spawn().map_err(RunError::QemuLaunch)?;
     poll_qemu(
         config,
         image.kernel_payload_path,
         log_path,
         qemu_stderr_path,
         child,
-        qmp_client,
         serial_probe,
-        boot_started,
+        start,
     )
 }
 
@@ -1767,8 +1743,7 @@ mod tests {
             "test-stderr".into(),
             child.unwrap(),
             None,
-            None,
-            None,
+            Instant::now(),
         );
         assert_eq!(std::fs::read_to_string(&log).unwrap(), serial);
         std::fs::remove_file(&log).unwrap();
@@ -1799,8 +1774,7 @@ mod tests {
             PathBuf::new(),
             child.unwrap(),
             None,
-            None,
-            None,
+            Instant::now(),
         );
 
         std::fs::remove_file(log_path).unwrap();

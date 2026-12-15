@@ -18,10 +18,10 @@ impl RuntimeCommandHandler {
 
         let _ = socket.with_inner_mut(|inner| {
             inner.mark_closed();
-            inner.recv_waker.wake();
-            inner.send_waker.wake();
-            inner.connect_waker.wake();
-            inner.accept_waker.wake();
+            inner.recv_waker.request_wake();
+            inner.send_waker.request_wake();
+            inner.connect_waker.request_wake();
+            inner.accept_waker.request_wake();
         });
 
         let _ = crate::net::l4::socket::unregister_socket_in(runtime, socket_id);

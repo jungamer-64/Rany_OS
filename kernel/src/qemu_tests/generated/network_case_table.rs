@@ -47,6 +47,7 @@ pub(super) static NETWORK_RUNTIME_CASES: &[(&str, NetworkRuntimeCase)] = &[
     ("net_peripheral_dhcp_v6_requesting_retransmit_exhaustion_goes_to_init_smoke", NetworkRuntimeCase::Sync(crate::qemu_tests::net_peripheral_dhcp_v6_requesting_retransmit_exhaustion_goes_to_init_smoke)),
     ("net_peripheral_dhcp_v6_solicit_advertise_request_reply_complete_flow_smoke", NetworkRuntimeCase::Sync(crate::qemu_tests::net_peripheral_dhcp_v6_solicit_advertise_request_reply_complete_flow_smoke)),
     ("net_peripheral_ethernet_owned_ipv4_payload_smoke", NetworkRuntimeCase::Sync(crate::qemu_tests::net_peripheral_ethernet_owned_ipv4_payload_smoke)),
+    ("net_peripheral_http_local_diagnostics_smoke", NetworkRuntimeCase::Sync(crate::qemu_tests::net_peripheral_http_local_diagnostics_smoke)),
     ("net_peripheral_igmp_build_leave_smoke", NetworkRuntimeCase::Sync(crate::qemu_tests::net_peripheral_igmp_build_leave_smoke)),
     ("net_peripheral_igmp_build_report_smoke", NetworkRuntimeCase::Sync(crate::qemu_tests::net_peripheral_igmp_build_report_smoke)),
     ("net_peripheral_igmp_igmp_checksum_smoke", NetworkRuntimeCase::Sync(crate::qemu_tests::net_peripheral_igmp_igmp_checksum_smoke)),

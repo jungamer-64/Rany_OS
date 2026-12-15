@@ -3,11 +3,10 @@
 // ============================================================================
 //! RuntimeCommandHandler ソケット制御/ライフサイクル系メソッド
 
-use super::common::{endpoint_error_from_network, with_stack};
+use super::common::{endpoint_error_from_network, finish_command, with_stack};
 use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::RuntimeCommand;
-use crate::net::runtime::command::complete_command;
 use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
 use crate::net::runtime::transport::tcp_table_in;
 
@@ -88,8 +87,7 @@ impl RuntimeCommandHandler {
                     .and_then(|stack| {
                         self.make_tcp_connection_with_stack(runtime, local, remote, scope, stack)
                     });
-                complete_command(reply, result);
-                EventHandleResult::Success
+                finish_command(reply, result)
             }
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::MulticastJoin {
@@ -103,8 +101,7 @@ impl RuntimeCommandHandler {
                 let success = stack.is_some_and(|stack| {
                     stack.join_multicast_group_on(owner, if_id, ip, crate::task::current_tick())
                 });
-                complete_command(reply, success);
-                EventHandleResult::Success
+                finish_command(reply, success)
             }
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::MulticastLeave {
@@ -115,8 +112,7 @@ impl RuntimeCommandHandler {
             ) => {
                 let ip = crate::net::l3::ipv4::Ipv4Address::new(group);
                 let success = stack.is_some_and(|stack| stack.leave_multicast_group(owner, ip));
-                complete_command(reply, success);
-                EventHandleResult::Success
+                finish_command(reply, success)
             }
             RuntimeCommand::Transport(
                 crate::net::runtime::command::TransportCommand::TcpBind {
@@ -131,8 +127,7 @@ impl RuntimeCommandHandler {
                     .and_then(|_| {
                         self.make_tcp_acceptor_with_stack(runtime, local, scope, backlog)
                     });
-                complete_command(reply, result);
-                EventHandleResult::Success
+                finish_command(reply, result)
             }
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::ProcessLocalTimeouts,

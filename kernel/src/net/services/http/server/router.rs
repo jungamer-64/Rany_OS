@@ -10,105 +10,94 @@ use crate::net::payload::GeneratedPacketWriter;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::services::http::types::{
     ConnectionDirective, HttpHeaderName, HttpHeaderValue, HttpInboundRequest, HttpMethod,
-    HttpResponse, HttpStatusCode, HttpVersion,
+    HttpResponse, HttpStatusCode,
 };
 use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};
 
-use super::index_html;
+use super::{LocalAuthority, index_html};
+use crate::net::services::http::client::HttpClientError;
+use crate::security::capability::{CAP_SYS_ADMIN, CAP_SYS_PTRACE};
 
-pub(super) enum RequestResponse {
-    Respond {
-        payload: PacketPayload,
-        keep_alive: bool,
-    },
-    // 通常レスポンスと 503 fallback の両方の構築に失敗したため、
-    // 書き込みを行わず接続を終了すべき状態。
-    Close,
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    Index,
+    Health,
+    Stats,
+    Info,
+    Logs,
+    Executors,
+    Memory,
+    Echo,
+    NotFound,
 }
 
-fn keep_alive_for_request(request: &HttpInboundRequest) -> bool {
-    let default_keep_alive = request.version == HttpVersion::Http1_1;
+impl Route {
+    // Classify once, then authorize and dispatch the same value. Neither
+    // request headers nor a second string comparison can change the route.
+    fn authorized(
+        request: &HttpInboundRequest,
+        authority: LocalAuthority,
+    ) -> Result<Self, HttpClientError> {
+        let route = match request.method {
+            HttpMethod::Get if request.uri_eq("/") => Self::Index,
+            HttpMethod::Get if request.uri_eq("/health") => Self::Health,
+            HttpMethod::Get if request.uri_eq("/stats") => Self::Stats,
+            HttpMethod::Get if request.uri_eq("/info") => Self::Info,
+            HttpMethod::Get if request.uri_eq("/logs") => Self::Logs,
+            HttpMethod::Get if request.uri_eq("/executors") => Self::Executors,
+            HttpMethod::Get if request.uri_eq("/memory") => Self::Memory,
+            HttpMethod::Post if request.uri_eq("/echo") => Self::Echo,
+            _ => Self::NotFound,
+        };
 
-    match request.connection_directive() {
-        Some(ConnectionDirective::Close) => false,
-        Some(ConnectionDirective::KeepAlive) => true,
-        None => default_keep_alive,
-    }
-}
-
-fn build_json_response_or_log(
-    status: HttpStatusCode,
-    body: &str,
-    keep_alive: bool,
-    context: &str,
-) -> Option<PacketPayload> {
-    match build_json_response(status, body, keep_alive) {
-        Ok(payload) => Some(payload),
-        Err(err) => {
-            log::error!(
-                "[HOST-HTTP] failed to build {} fallback response: {:?}",
-                context,
-                err
-            );
-            None
-        }
-    }
-}
-
-pub(super) fn build_service_unavailable_response_or_log() -> Option<PacketPayload> {
-    build_json_response_or_log(
-        HttpStatusCode::SERVICE_UNAVAILABLE,
-        "{\"status\":\"service_unavailable\"}",
-        false,
-        "service_unavailable",
-    )
-}
-
-pub(super) fn build_bad_request_response_or_log() -> Option<PacketPayload> {
-    build_json_response_or_log(
-        HttpStatusCode::BAD_REQUEST,
-        "{\"status\":\"bad_request\"}",
-        false,
-        "bad_request",
-    )
-}
-
-pub(super) fn build_timeout_response_or_log() -> Option<PacketPayload> {
-    build_json_response_or_log(
-        HttpStatusCode::REQUEST_TIMEOUT,
-        "{\"status\":\"timeout\"}",
-        false,
-        "timeout",
-    )
-}
-
-pub(super) fn build_request_response_or_fallback(
-    runtime: NetRuntimeHandle,
-    request: HttpInboundRequest,
-) -> RequestResponse {
-    let keep_alive = keep_alive_for_request(&request);
-
-    match build_response_for_request(runtime, request, keep_alive) {
-        Ok(payload) => RequestResponse::Respond {
-            payload,
-            keep_alive,
-        },
-        Err(err) => {
-            log::error!("[HOST-HTTP] response build failed: {:?}", err);
-            match build_service_unavailable_response_or_log() {
-                Some(payload) => RequestResponse::Respond {
-                    payload,
-                    keep_alive: false,
-                },
-                None => {
-                    log::error!(
-                        "[HOST-HTTP] failed to build 503 fallback response; closing connection"
-                    );
-                    RequestResponse::Close
+        match route {
+            Self::Index | Self::Health | Self::Echo | Self::NotFound => {}
+            Self::Logs => {
+                if !authority.0.has_capability(CAP_SYS_ADMIN) {
+                    return Err(HttpClientError::LocalAccessDenied("CAP_SYS_ADMIN"));
+                }
+            }
+            Self::Stats | Self::Info | Self::Executors | Self::Memory => {
+                if !authority.0.has_capability(CAP_SYS_PTRACE) {
+                    return Err(HttpClientError::LocalAccessDenied("CAP_SYS_PTRACE"));
                 }
             }
         }
+        Ok(route)
     }
+}
+
+pub(super) fn respond(
+    runtime: NetRuntimeHandle,
+    request: HttpInboundRequest,
+    authority: LocalAuthority,
+) -> Result<PacketPayload, HttpClientError> {
+    let route = Route::authorized(&request, authority)?;
+    super::http_runtime_in(runtime)
+        .total_requests
+        .fetch_add(1, Ordering::Relaxed);
+
+    let response = match route {
+        Route::Index => build_index_response(),
+        Route::Health => build_health_response_in(runtime),
+        Route::Stats => build_stats_response(runtime),
+        Route::Info => build_info_response(),
+        Route::Logs => build_log_response(),
+        Route::Executors => build_executor_stats_response(),
+        Route::Memory => build_memory_info_response(),
+        Route::Echo => build_echo_response(request),
+        Route::NotFound => {
+            build_json_response(HttpStatusCode::NOT_FOUND, "{\"status\":\"not_found\"}")
+        }
+    };
+    response
+        .or_else(|_| {
+            build_json_response(
+                HttpStatusCode::SERVICE_UNAVAILABLE,
+                "{\"status\":\"service_unavailable\"}",
+            )
+        })
+        .map_err(|_| HttpClientError::ReadError)
 }
 
 fn aggregate_port_runtime_stats_in(runtime: NetRuntimeHandle) -> (usize, u64, u64, u64, u64) {
@@ -132,7 +121,6 @@ fn aggregate_port_runtime_stats_in(runtime: NetRuntimeHandle) -> (usize, u64, u6
 
 fn build_health_response_in(
     runtime: NetRuntimeHandle,
-    keep_alive: bool,
 ) -> Result<PacketPayload, HttpResponseBuildError> {
     let (ports, rx_packets, tx_packets, tx_errors, rx_errors) =
         aggregate_port_runtime_stats_in(runtime);
@@ -149,93 +137,24 @@ fn build_health_response_in(
         tx_errors,
         rx_errors
     );
-    build_json_response(HttpStatusCode::OK, &body, keep_alive)
-}
-
-fn build_response_for_request(
-    runtime: NetRuntimeHandle,
-    request: HttpInboundRequest,
-    keep_alive: bool,
-) -> Result<PacketPayload, HttpResponseBuildError> {
-    super::http_runtime_in(runtime)
-        .total_requests
-        .fetch_add(1, Ordering::Relaxed);
-
-    if request.method == HttpMethod::Get {
-        return build_get_response(runtime, &request, keep_alive);
-    }
-
-    if request.method == HttpMethod::Post && request.uri_eq("/echo") {
-        return build_echo_response(request, keep_alive);
-    }
-
-    build_json_response(
-        HttpStatusCode::NOT_FOUND,
-        "{\"status\":\"not_found\"}",
-        keep_alive,
-    )
-}
-
-fn build_get_response(
-    runtime: NetRuntimeHandle,
-    request: &HttpInboundRequest,
-    keep_alive: bool,
-) -> Result<PacketPayload, HttpResponseBuildError> {
-    if request.uri_eq("/") {
-        return build_index_response(keep_alive);
-    }
-    if request.uri_eq("/health") {
-        return build_health_response_in(runtime, keep_alive);
-    }
-    if request.uri_eq("/stats") {
-        return build_stats_response(runtime, keep_alive);
-    }
-    if request.uri_eq("/info") {
-        return build_info_response(keep_alive);
-    }
-    if request.uri_eq("/logs") {
-        return build_log_response(keep_alive);
-    }
-    if request.uri_eq("/executors") {
-        return build_executor_stats_response(keep_alive);
-    }
-    if request.uri_eq("/memory") {
-        return build_memory_info_response(keep_alive);
-    }
-
-    build_json_response(
-        HttpStatusCode::NOT_FOUND,
-        "{\"status\":\"not_found\"}",
-        keep_alive,
-    )
+    build_json_response(HttpStatusCode::OK, &body)
 }
 
 fn build_echo_response(
     request: HttpInboundRequest,
-    keep_alive: bool,
 ) -> Result<PacketPayload, HttpResponseBuildError> {
     if let Some(body) = request.into_body_payload() {
-        build_payload_response(
-            HttpStatusCode::OK,
-            "application/octet-stream",
-            body,
-            keep_alive,
-            &[],
-        )
+        build_payload_response(HttpStatusCode::OK, "application/octet-stream", body, &[])
     } else {
-        build_json_response(
-            HttpStatusCode::BAD_REQUEST,
-            "{\"status\":\"missing_body\"}",
-            keep_alive,
-        )
+        build_json_response(HttpStatusCode::BAD_REQUEST, "{\"status\":\"missing_body\"}")
     }
 }
 
-fn build_index_response(keep_alive: bool) -> Result<PacketPayload, HttpResponseBuildError> {
-    build_html_response(HttpStatusCode::OK, index_html::INDEX_HTML, keep_alive)
+fn build_index_response() -> Result<PacketPayload, HttpResponseBuildError> {
+    build_html_response(HttpStatusCode::OK, index_html::INDEX_HTML)
 }
 
-fn build_log_response(keep_alive: bool) -> Result<PacketPayload, HttpResponseBuildError> {
+fn build_log_response() -> Result<PacketPayload, HttpResponseBuildError> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(crate::io::log::HISTORY_BYTES)
@@ -247,16 +166,13 @@ fn build_log_response(keep_alive: bool) -> Result<PacketPayload, HttpResponseBui
         HttpStatusCode::OK,
         "text/plain; charset=utf-8",
         snapshot.text,
-        keep_alive,
         &[("X-Log-Truncated", truncated)],
     )
 }
 
-fn build_executor_stats_response(
-    keep_alive: bool,
-) -> Result<PacketPayload, HttpResponseBuildError> {
+fn build_executor_stats_response() -> Result<PacketPayload, HttpResponseBuildError> {
     let Some(snapshot) = crate::task::scheduler_snapshot() else {
-        return build_json_response(HttpStatusCode::SERVICE_UNAVAILABLE, "[]", keep_alive);
+        return build_json_response(HttpStatusCode::SERVICE_UNAVAILABLE, "[]");
     };
 
     let mut json = String::from("[\n");
@@ -276,10 +192,10 @@ fn build_executor_stats_response(
     }
     json.push_str("\n]");
 
-    build_json_response(HttpStatusCode::OK, &json, keep_alive)
+    build_json_response(HttpStatusCode::OK, &json)
 }
 
-fn build_memory_info_response(keep_alive: bool) -> Result<PacketPayload, HttpResponseBuildError> {
+fn build_memory_info_response() -> Result<PacketPayload, HttpResponseBuildError> {
     let (free_frames, total_frames) = crate::mm::phys::frame_allocator::frame_allocator_stats();
     let total_kb = total_frames as u64 * 4;
     let free_kb = free_frames * 4;
@@ -293,12 +209,11 @@ fn build_memory_info_response(keep_alive: bool) -> Result<PacketPayload, HttpRes
 "#,
         total_kb, free_kb, used_kb, heap_used, heap_free
     );
-    build_json_response(HttpStatusCode::OK, &json, keep_alive)
+    build_json_response(HttpStatusCode::OK, &json)
 }
 
 fn build_stats_response(
     runtime: NetRuntimeHandle,
-    keep_alive: bool,
 ) -> Result<PacketPayload, HttpResponseBuildError> {
     let state = super::http_runtime_in(runtime);
     let requests = state.total_requests.load(Ordering::Relaxed);
@@ -328,10 +243,10 @@ fn build_stats_response(
         requests, bytes_rx, bytes_tx, connections, heap_used, heap_free, timer_ticks
     );
 
-    build_json_response(HttpStatusCode::OK, &json, keep_alive)
+    build_json_response(HttpStatusCode::OK, &json)
 }
 
-fn build_info_response(keep_alive: bool) -> Result<PacketPayload, HttpResponseBuildError> {
+fn build_info_response() -> Result<PacketPayload, HttpResponseBuildError> {
     let domain_stats = crate::domain::get_domain_stats();
     let sas_stats = crate::sas::stats();
     let spectre = crate::security::spectre::status_summary();
@@ -373,23 +288,21 @@ fn build_info_response(keep_alive: bool) -> Result<PacketPayload, HttpResponseBu
         spectre.using_retpoline
     );
 
-    build_json_response(HttpStatusCode::OK, &json, keep_alive)
+    build_json_response(HttpStatusCode::OK, &json)
 }
 
 fn build_json_response(
     status: HttpStatusCode,
     body: &str,
-    keep_alive: bool,
 ) -> Result<PacketPayload, HttpResponseBuildError> {
-    build_custom_response(status, "application/json", body, keep_alive)
+    build_custom_response(status, "application/json", body)
 }
 
 fn build_html_response(
     status: HttpStatusCode,
     body: &str,
-    keep_alive: bool,
 ) -> Result<PacketPayload, HttpResponseBuildError> {
-    build_custom_response(status, "text/html; charset=utf-8", body, keep_alive)
+    build_custom_response(status, "text/html; charset=utf-8", body)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -402,14 +315,8 @@ fn build_payload_response(
     status: HttpStatusCode,
     content_type: &'static str,
     body: PacketPayload,
-    keep_alive: bool,
     additional_headers: &[(&str, &str)],
 ) -> Result<PacketPayload, HttpResponseBuildError> {
-    let connection = if keep_alive {
-        ConnectionDirective::KeepAlive
-    } else {
-        ConnectionDirective::Close
-    };
     let mut response = HttpResponse::new(status, status.reason_phrase()).header_typed(
         HttpHeaderName::ContentType,
         HttpHeaderValue::from_static(content_type),
@@ -422,7 +329,7 @@ fn build_payload_response(
     response
         .header_typed(
             HttpHeaderName::Connection,
-            HttpHeaderValue::from_static(connection.as_header_value()),
+            HttpHeaderValue::from_static(ConnectionDirective::Close.as_header_value()),
         )
         .body_payload(body)
         .ok_or(HttpResponseBuildError::AllocationFailed)?
@@ -434,7 +341,6 @@ fn build_custom_response_with_headers(
     status: HttpStatusCode,
     content_type: &'static str,
     body: &str,
-    keep_alive: bool,
     additional_headers: &[(&str, &str)],
 ) -> Result<PacketPayload, HttpResponseBuildError> {
     let mut writer = GeneratedPacketWriter::new(body.len(), DEFAULT_PACKET_HEADROOM)
@@ -448,7 +354,6 @@ fn build_custom_response_with_headers(
         writer
             .finish()
             .ok_or(HttpResponseBuildError::AllocationFailed)?,
-        keep_alive,
         additional_headers,
     )
 }
@@ -457,7 +362,75 @@ fn build_custom_response(
     status: HttpStatusCode,
     content_type: &'static str,
     body: &str,
-    keep_alive: bool,
 ) -> Result<PacketPayload, HttpResponseBuildError> {
-    build_custom_response_with_headers(status, content_type, body, keep_alive, &[])
+    build_custom_response_with_headers(status, content_type, body, &[])
+}
+
+// Host fixtures exercise the actual parser and authorization path without
+// allocating from the kernel's DMA-backed packet pool.
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::services::http::parser::HttpParser;
+    use crate::security::capability::{CAP_NET_ADMIN, CapabilitySet};
+
+    fn request(method: &str, path: &str) -> HttpInboundRequest {
+        let wire = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let mut parser = HttpParser::new();
+        parser
+            .push_payload(
+                PacketPayload::try_single(packet_fixture_with_data(wire.as_bytes())).unwrap(),
+            )
+            .unwrap();
+        parser.try_parse_request().unwrap().unwrap()
+    }
+
+    #[test]
+    fn restricted_routes_require_both_shell_and_task_authority() {
+        let full = CapabilitySet::full();
+        let net = CapabilitySet::with_permitted(CAP_NET_ADMIN);
+        for (path, granted, expected) in [
+            ("/stats", CAP_SYS_PTRACE, Route::Stats),
+            ("/executors", CAP_SYS_PTRACE, Route::Executors),
+            ("/info", CAP_SYS_PTRACE, Route::Info),
+            ("/memory", CAP_SYS_PTRACE, Route::Memory),
+            ("/logs", CAP_SYS_ADMIN, Route::Logs),
+        ] {
+            let request = request("GET", path);
+            for (shell, task) in [(&full, &net), (&net, &full)] {
+                assert!(
+                    matches!(
+                        Route::authorized(&request, LocalAuthority::new(shell, task).unwrap()),
+                        Err(HttpClientError::LocalAccessDenied(_))
+                    ),
+                    "{path}"
+                );
+            }
+            let allowed = CapabilitySet::with_permitted(CAP_NET_ADMIN | granted);
+            assert_eq!(
+                Route::authorized(&request, LocalAuthority::new(&allowed, &allowed).unwrap())
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_network_diagnostics_and_unknown_targets_keep_their_routes() {
+        let net = CapabilitySet::with_permitted(CAP_NET_ADMIN);
+        for (method, target, expected) in [
+            ("GET", "/", Route::Index),
+            ("GET", "/health", Route::Health),
+            ("POST", "/echo", Route::Echo),
+            ("POST", "/logs", Route::NotFound),
+            ("GET", "/logs?other", Route::NotFound),
+        ] {
+            let request = request(method, target);
+            assert_eq!(
+                Route::authorized(&request, LocalAuthority::new(&net, &net).unwrap()).unwrap(),
+                expected
+            );
+        }
+    }
 }

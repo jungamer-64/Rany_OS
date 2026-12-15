@@ -4,13 +4,15 @@
 //! RuntimeCommandHandler 共通型/ヘルパー
 
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId};
-use crate::net::runtime::command::{CommandReplyPayload, CommandReplyTicket};
+use crate::net::runtime::command::{CommandReplyPayload, CommandReplyTicket, PendingReply};
 
 /// イベント処理の結果
 #[derive(Debug)]
 pub enum EventHandleResult {
     /// 処理成功
     Success,
+    /// Dispatch succeeded. Publish the reply outside the CPU stack guard.
+    Reply(PendingReply),
     /// ソケットが見つからない
     SocketNotFound(SocketId),
     /// プロトコルエラー
@@ -52,8 +54,19 @@ pub(super) fn finish_command<T: CommandReplyPayload>(
     reply: CommandReplyTicket<T>,
     value: T,
 ) -> EventHandleResult {
-    crate::net::runtime::command::complete_command(reply, value);
-    EventHandleResult::Success
+    EventHandleResult::Reply(PendingReply::new(reply, value))
+}
+
+impl EventHandleResult {
+    pub(in crate::net::runtime) fn publish_reply(self) -> Self {
+        match self {
+            Self::Reply(reply) => {
+                reply.publish();
+                Self::Success
+            }
+            other => other,
+        }
+    }
 }
 
 #[inline]

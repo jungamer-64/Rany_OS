@@ -231,13 +231,6 @@ impl Future for RawRecvFuture {
     type Output = Result<(PacketPayload, NetIfId), EndpointError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.socket.try_recv_raw_payload() {
-            Ok(result) => Poll::Ready(Ok(result)),
-            Err(EndpointError::Timeout) => {
-                self.socket.register_recv_waker(cx.waker());
-                Poll::Pending
-            }
-            Err(error) => Poll::Ready(Err(error)),
-        }
+        self.socket.poll_recv_raw_payload(cx.waker())
     }
 }

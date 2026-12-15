@@ -8,7 +8,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::command::{ControlCommand, RuntimeCommand};
+use crate::net::runtime::command::RuntimeCommand;
 use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
 use crate::net::runtime::context::NetCpuResources;
 use crate::net::runtime::stack::NetworkStack;
@@ -36,7 +36,7 @@ pub(crate) async fn runtime_command_task_in(
             return;
         };
         let count = dispatch_batch(&resources, first, |event, stack| {
-            handler.dispatch(runtime, event, stack)
+            handler.dispatch_deferred(runtime, event, stack)
         });
         if count == MAX_BATCH_SIZE {
             crate::task::yield_now().await;
@@ -49,33 +49,28 @@ fn dispatch_batch(
     first: RuntimeCommand,
     mut dispatch: impl FnMut(RuntimeCommand, Option<&mut NetworkStack>) -> EventHandleResult,
 ) -> usize {
-    // Cache the lock result, including a poisoned stack, until an aggregate
-    // query ends this segment. Only another dequeued command needs a new guard.
-    let mut segment = None;
+    // Dequeuing can wake a producer, and publishing a reply can synchronously
+    // poll another command. Do neither while holding the CPU stack guard.
     let mut next = Some(first);
     let mut count = 0;
     for _ in 0..MAX_BATCH_SIZE {
         let Some(event) = next.take().or_else(|| resources.command_queue.recv()) else {
             break;
         };
-        let guard = segment.get_or_insert_with(|| resources.stack.lock().ok());
+        let mut guard = resources.stack.lock().ok();
         let stack = guard.as_deref_mut().and_then(Option::as_mut);
-        let result = if matches!(
-            &event,
-            RuntimeCommand::Control(
-                ControlCommand::GetInterfaceStats { .. }
-                    | ControlCommand::ListInterfaceStats { .. }
-            )
-        ) {
-            // Preserve the normal pre-dispatch refresh. The collector then
-            // reads one stack at a time, never holding this CPU's across peers.
+        let result = if event.dispatch_without_stack_guard() {
+            // Retain the pre-dispatch refresh, then release the guard before
+            // a peer-stack lookup or a transport callback can re-enter.
             if let Some(stack) = stack {
                 stack.refresh_interface_topology();
             }
-            drop(segment.take());
+            drop(guard);
             dispatch(event, None)
         } else {
-            dispatch(event, stack)
+            let result = dispatch(event, stack);
+            drop(guard);
+            result
         };
         process_handle_result(result);
         count += 1;
@@ -87,6 +82,7 @@ fn dispatch_batch(
 fn process_handle_result(result: EventHandleResult) {
     match result {
         EventHandleResult::Success => {}
+        EventHandleResult::Reply(reply) => reply.publish(),
         EventHandleResult::SocketNotFound(fd) => {
             log::debug!("Network: Socket {} not found (already closed)", fd.raw());
         }
@@ -116,12 +112,58 @@ fn process_handle_result(result: EventHandleResult) {
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 #[test]
+fn send_and_close_dispatch_without_the_local_stack_guard() {
+    use crate::net::l4::socket::Socket;
+    use crate::net::runtime::command::TransportCommand;
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
+    use core::task::Waker;
+
+    struct Probe(Arc<NetCpuResources>, AtomicU32);
+    impl Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            assert!(self.0.stack.try_lock().is_ok());
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let cpu = runtime
+        .context()
+        .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
+        .unwrap();
+    *cpu.stack.lock().ok().expect("isolated stack") = Some(NetworkStack::new_in(runtime));
+    let socket = Socket::new_raw_in(runtime);
+    let socket_id = socket.socket_id();
+    let probe = Arc::new(Probe(Arc::clone(&cpu), AtomicU32::new(0)));
+    let mut waiter = Some(Waker::from(Arc::clone(&probe)));
+    socket
+        .with_inner_mut(|inner| inner.recv_waker.register(&mut waiter))
+        .unwrap();
+    let close = RuntimeCommand::Transport(TransportCommand::CloseSocket { socket_id });
+    let send = RuntimeCommand::Transport(TransportCommand::TcpDataReady { socket_id });
+    assert!(cpu.command_queue.send(send));
+    let handler = RuntimeCommandHandler::new();
+    let count = dispatch_batch(&cpu, close, |event, stack| {
+        assert!(stack.is_none());
+        assert!(cpu.stack.try_lock().is_ok());
+        handler.dispatch_deferred(runtime, event, stack)
+    });
+    assert_eq!(count, 2);
+    assert_eq!(probe.1.load(Ordering::Relaxed), 1);
+    assert!(runtime.context().sockets.get(socket_id).is_none());
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
 fn interface_stats_batch_releases_and_restores_the_local_stack_in_order() {
-    use crate::net::runtime::command::new_command_channel_in;
+    use crate::net::runtime::command::{ControlCommand, new_command_channel_in};
     use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
     use crate::net::runtime::stack::NetworkConfig;
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
     use core::future::Future;
-    use core::pin::pin;
+    use core::pin::{Pin, pin};
     use core::task::{Context, Poll, Waker};
 
     fn ready<T>(reply: impl Future<Output = T>) -> T {
@@ -153,7 +195,22 @@ fn interface_stats_batch_releases_and_restores_the_local_stack_in_order() {
         target_ip: [192, 0, 2, 1],
         reply,
     };
-    let (before, first_reply) = new_command_channel_in(runtime);
+    // A non-aggregate reply can synchronously request the same CPU stack.
+    struct StackProbe(Arc<NetCpuResources>, AtomicU32);
+    impl Wake for StackProbe {
+        fn wake(self: Arc<Self>) {
+            assert!(self.0.stack.try_lock().is_ok());
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let probe = Arc::new(StackProbe(Arc::clone(&cpu), AtomicU32::new(0)));
+    let waker = Waker::from(Arc::clone(&probe));
+    let (before, mut first_reply) = new_command_channel_in(runtime);
+    assert!(
+        Pin::new(&mut first_reply)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
     let (get, one_reply) = new_command_channel_in(runtime);
     let (list, all_reply) = new_command_channel_in(runtime);
     let (after, last_reply) = new_command_channel_in(runtime);
@@ -187,9 +244,10 @@ fn interface_stats_batch_releases_and_restores_the_local_stack_in_order() {
             _ => panic!("commands must be dispatched in queue order"),
         }
         index += 1;
-        handler.dispatch(runtime, event, stack)
+        handler.dispatch_deferred(runtime, event, stack)
     });
     assert_eq!(count, 4);
+    assert_eq!(probe.1.load(Ordering::Relaxed), 1);
     assert!(queue.is_quiescent());
     assert_eq!(ready(first_reply), Some(false));
     let one = ready(one_reply).unwrap();

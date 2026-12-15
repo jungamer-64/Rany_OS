@@ -4,8 +4,7 @@
 //! Socket value handle backed by registry-owned socket state.
 
 use super::state::UdpWaiterId;
-use crate::net::l3::ipv4::Ipv4Address;
-use crate::net::l4::udp::UdpPayload;
+use crate::net::l4::udp::{UdpMulticastGroup, UdpPayload};
 use core::task::{Poll, Waker};
 
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId, SocketResult};
@@ -218,12 +217,6 @@ impl Socket {
             .poll_tcp_accept(self.socket_id, waker)
     }
 
-    pub fn register_recv_waker(&self, waker: &core::task::Waker) {
-        let _ = self.with_inner_mut(|inner| {
-            inner.recv_waker.register(waker);
-        });
-    }
-
     #[cfg(feature = "qemu-test-export")]
     pub fn push_payload(&self, payload: PacketPayload) -> usize {
         self.try_push_payload(payload).unwrap_or(0)
@@ -242,7 +235,7 @@ impl Socket {
                     tcp.stats.record_rx_segment(pushed);
                 }
                 Self::notify_tcb_data_received(self.runtime, self.socket_id, pushed);
-                inner.recv_waker.wake();
+                inner.recv_waker.request_wake();
             }
             Ok(pushed)
         });
@@ -255,7 +248,7 @@ impl Socket {
     pub(crate) fn deliver_udp_payload(
         &self,
         if_id: NetIfId,
-        ipv4_group: Option<Ipv4Address>,
+        group: Option<UdpMulticastGroup>,
         addr: EndpointAddr,
         ttl: u8,
         payload: UdpPayload,
@@ -267,9 +260,9 @@ impl Socket {
                     return Err(EndpointError::NotConnected);
                 }
                 // Serialize receive admission with join/leave, before retaining
-                // backing or taking waiters. Host IGMP membership (including
-                // all-hosts) is not a subscription for every UDP port.
-                if let Some(group) = ipv4_group
+                // backing or taking waiters. Neither host IGMP membership
+                // nor IPv6 all-nodes subscribes every UDP port.
+                if let Some(group) = group
                     && !inner.is_multicast_member(if_id, group)
                 {
                     return Err(EndpointError::PermissionDenied);
@@ -314,22 +307,37 @@ impl Socket {
         })
     }
 
+    fn dequeue_raw_payload(inner: &mut SocketState) -> SocketResult<(PacketPayload, NetIfId)> {
+        if !inner.is_raw_open() {
+            return Err(EndpointError::NotConnected);
+        }
+        inner
+            .raw_mut()
+            .and_then(|raw| raw.pending_payloads.pop_front())
+            .map(|(if_id, payload)| (payload, if_id))
+            .ok_or(EndpointError::Timeout)
+    }
+
+    #[cfg(any(test, feature = "qemu-test-export"))]
     pub fn try_recv_raw_payload(&self) -> SocketResult<(PacketPayload, NetIfId)> {
-        self.with_inner_mut(|inner| {
-            if !inner.is_raw_open() {
-                return Err(EndpointError::NotConnected);
-            }
+        self.with_inner_mut(Self::dequeue_raw_payload)
+            .unwrap_or(Err(EndpointError::NotFound))
+    }
 
-            if let Some((if_id, payload)) = inner
-                .raw_mut()
-                .and_then(|raw| raw.pending_payloads.pop_front())
-            {
-                return Ok((payload, if_id));
+    pub(in crate::net::l4) fn poll_recv_raw_payload(
+        &self,
+        waker: &Waker,
+    ) -> Poll<SocketResult<(PacketPayload, NetIfId)>> {
+        let mut replacement = Some(waker.clone());
+        // No gap between observing an empty queue and installing the waiter.
+        self.with_inner_mut(|inner| match Self::dequeue_raw_payload(inner) {
+            Err(EndpointError::Timeout) => {
+                inner.recv_waker.register(&mut replacement);
+                Poll::Pending
             }
-
-            Err(EndpointError::Timeout)
+            result => Poll::Ready(result),
         })
-        .unwrap_or(Err(EndpointError::NotFound))
+        .unwrap_or(Poll::Ready(Err(EndpointError::NotFound)))
     }
 
     pub fn deliver_raw_payload(&self, if_id: NetIfId, payload: PacketPayload) -> SocketResult<()> {
@@ -353,7 +361,7 @@ impl Socket {
                 return Err(EndpointError::BufferFull);
             }
             raw.pending_payloads.push_back((if_id, payload));
-            inner.recv_waker.wake();
+            inner.recv_waker.request_wake();
             Ok(())
         })
         .unwrap_or(Err(EndpointError::NotFound))?;
@@ -384,11 +392,8 @@ impl Socket {
     }
 
     pub(in crate::net::l4) fn cancel_udp_receive(&self, id: UdpWaiterId) {
-        let _ = self.with_inner_mut(|inner| {
-            if let Some(udp) = inner.udp_mut() {
-                udp.waiters.cancel(id);
-            }
-        });
+        let retired = self.with_inner_mut(|inner| inner.udp_mut()?.waiters.cancel(id));
+        drop(retired);
     }
 
     pub(in crate::net::l4) fn poll_recv_udp_payload(
@@ -396,12 +401,14 @@ impl Socket {
         waiter: &mut Option<UdpWaiterId>,
         waker: &Waker,
     ) -> Poll<SocketResult<(NetIfId, EndpointAddr, u8, UdpPayload)>> {
+        let mut replacement = Some(waker.clone());
+        let mut retired = None;
         self.with_inner_mut(|inner| {
             let Some(udp) = inner.udp_mut() else {
                 return Poll::Ready(Err(EndpointError::NotConnected));
             };
             if let Some(id) = waiter.take() {
-                udp.waiters.cancel(id);
+                retired = udp.waiters.cancel(id);
             }
             match Self::dequeue_udp_payload(inner) {
                 Err(EndpointError::Timeout) => {
@@ -410,7 +417,7 @@ impl Socket {
                         inner
                             .udp_mut()
                             .ok_or(EndpointError::NotConnected)?
-                            .register(waker)?,
+                            .register(&mut replacement)?,
                     );
                     Poll::Pending
                 }
@@ -424,10 +431,10 @@ impl Socket {
         let _ = self.with_inner_mut(|inner| {
             inner.mark_closed();
 
-            inner.recv_waker.wake();
-            inner.send_waker.wake();
-            inner.connect_waker.wake();
-            inner.accept_waker.wake();
+            inner.recv_waker.request_wake();
+            inner.send_waker.request_wake();
+            inner.connect_waker.request_wake();
+            inner.accept_waker.request_wake();
         });
 
         try_enqueue_command_in(

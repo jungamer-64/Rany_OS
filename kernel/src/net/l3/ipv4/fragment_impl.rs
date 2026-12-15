@@ -64,6 +64,8 @@ pub struct FragmentBuffer {
     last_update: u64,
     /// Original fragment payload ownership chain used to rebuild a packet-backed result.
     segments: Vec<FragmentSegment>,
+    // Segments retire together when this datagram leaves the reassembler.
+    retained_slots: usize,
 }
 
 impl FragmentBuffer {
@@ -97,6 +99,7 @@ impl FragmentBuffer {
             created_at: timestamp,
             last_update: timestamp,
             segments: Vec::new(),
+            retained_slots: 0,
         }
     }
 
@@ -240,6 +243,7 @@ impl FragmentBuffer {
                 );
                 return false;
             }
+            self.retained_slots += payload_packet.segments().len();
             self.segments.push(FragmentSegment {
                 _slots: slots,
                 offset: fragment_offset,
@@ -435,6 +439,10 @@ impl FragmentReassembler {
     /// Prevents a single attacker from monopolizing the entire buffer pool.
     const MAX_BUFFERS_PER_SOURCE: usize = 16;
 
+    /// Per ingress link, one peer may retain two full-size fragmented
+    /// datagrams, but cannot claim the entire runtime RX budget.
+    pub(crate) const MAX_SLOTS_PER_SOURCE: usize = Self::MAX_HELD_FRAGMENTS / 4;
+
     /// Maximum fragments retained across all datagrams. A fragment that would
     /// exceed it discards its own datagram, so the received-buffer pool keeps
     /// capacity for non-fragmented traffic while reassembly is under load.
@@ -477,20 +485,27 @@ impl FragmentReassembler {
         self.stats.fragments_received = self.stats.fragments_received.saturating_add(1);
 
         let key = FragmentKey::from_header(header);
+        // Count owners, not just datagrams: a non-initial fragment can
+        // extend an existing queue without opening a new one.
+        let (datagrams, held) = self
+            .buffers
+            .iter()
+            .filter(|(existing, _)| existing.src == key.src)
+            .fold((0, 0), |(count, held), (_, buf)| {
+                (count + 1, held + buf.retained_slots)
+            });
+        if held + payload_packet.segments().len() > Self::MAX_SLOTS_PER_SOURCE {
+            self.stats.dropped_limit = self.stats.dropped_limit.saturating_add(1);
+            self.buffers.remove(&key);
+            return None;
+        }
         let Some(slots) = self.slots.reserve(&payload_packet) else {
             self.stats.dropped_limit = self.stats.dropped_limit.saturating_add(1);
             self.buffers.remove(&key);
             return None;
         };
         if !self.buffers.contains_key(&key) {
-            if self.buffers.len() >= self.max_buffers
-                || self
-                    .buffers
-                    .keys()
-                    .filter(|existing| existing.src == key.src)
-                    .count()
-                    >= Self::MAX_BUFFERS_PER_SOURCE
-            {
+            if self.buffers.len() >= self.max_buffers || datagrams >= Self::MAX_BUFFERS_PER_SOURCE {
                 self.stats.dropped_limit = self.stats.dropped_limit.saturating_add(1);
                 return None;
             }

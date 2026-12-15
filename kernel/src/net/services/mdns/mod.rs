@@ -1592,7 +1592,7 @@ fn primary_socket_retires_queued_replies_on_link_epoch_not_dns_change() {
         socket
             .deliver_udp_payload(
                 id,
-                Some(MDNS_MULTICAST_GROUP),
+                Some(MDNS_MULTICAST_GROUP.into()),
                 peer,
                 255,
                 UdpPayload::Data(packet),

@@ -34,7 +34,7 @@
 .PARAMETER NoNuma
     Disable NUMA topology simulation.
 .PARAMETER Network
-    Enable VirtIO network device with IOMMU support (hostfwd: tcp/udp 5555->80).
+    Enable VirtIO network device with IOMMU support (hostfwd: udp 5555->80).
 .PARAMETER Networks
     Ordered NIC descriptors: "user", "bridge:<bridge>[:<nic>]", "macvtap:<ifname>", "pcie:<bdf>".
 .PARAMETER Monitor
@@ -318,7 +318,7 @@ function Build-Signer {
     }
     
     if ($needsBuild) {
-        Write-Step "屏・・ "Building Kernel Signer Tool..."
+        Write-Step "[build]" "Building Kernel Signer Tool..."
         Push-Location $SIGNER_TOOL_DIR
         try {
             $hostTarget = Get-HostTarget
@@ -398,7 +398,7 @@ function Build-Kernel {
 }
 
 function Sign-Kernel-Binary {
-    Write-Step "笨搾ｸ・ "Signing Kernel..."
+    Write-Step "[sign]" "Signing Kernel..."
     
     if (-not (Test-Path $KERNEL_RAW)) { throw "Kernel binary not found at $KERNEL_RAW" }
 
@@ -510,7 +510,7 @@ function Get-QemuAccelerator {
 function Start-Qemu {
     param([string]$FatDir)
     
-    Write-Step "箕・・ "Launching QEMU..."
+    Write-Step "[qemu]" "Launching QEMU..."
     
     # Firmware Setup
     $ovmfCode = Join-Path $OVMF_DIR "OVMF_CODE.fd"
@@ -606,7 +606,7 @@ function Start-Qemu {
             if ($descriptor -eq "user") {
                 $netdevArgs = "user,id=$netId"
                 if ($i -eq 0) {
-                    $netdevArgs += ",hostfwd=tcp::5555-:80,hostfwd=udp::5556-:80"
+                    $netdevArgs += ",hostfwd=udp::5556-:80"
                 }
                 $deviceArgs = "virtio-net-pci,netdev=$netId,mq=on,vectors=10,iommu_platform=on,disable-legacy=on"
                 $qemuArgs += @("-netdev", $netdevArgs, "-device", $deviceArgs)
@@ -643,10 +643,10 @@ function Start-Qemu {
         }
     }
     elseif ($Network) {
-        $netdevArgs = "user,id=net0,hostfwd=tcp::5555-:80,hostfwd=udp::5555-:80"
+        $netdevArgs = "user,id=net0,hostfwd=udp::5555-:80"
         $deviceArgs = "virtio-net-pci,netdev=net0,mq=on,vectors=10,iommu_platform=on,disable-legacy=on"
         $qemuArgs += @("-netdev", $netdevArgs, "-device", $deviceArgs)
-        Write-Done "[NET] VirtIO-net enabled (hostfwd: 5555->80)"
+        Write-Done "[NET] VirtIO-net enabled (hostfwd: udp 5555->80)"
     }
 
     # NVMe Device
@@ -735,7 +735,7 @@ try {
     # Performance Report
     $script:TotalWatch.Stop()
     $elapsed = $script:TotalWatch.Elapsed.TotalSeconds.ToString('F2')
-    Write-Step "笨・ "Build success in ${elapsed}s"
+    Write-Step "[done]" "Build success in ${elapsed}s"
     
     # 4. Execution
     if (-not $NoRun) {

@@ -54,6 +54,51 @@ pub fn net_peripheral_ethernet_owned_ipv4_payload_smoke() -> bool {
     crate::net::qemu_tests::ethernet_owned_ipv4_payload_smoke()
 }
 
+pub fn net_peripheral_http_local_diagnostics_smoke() -> bool {
+    use crate::net::services::http::{
+        client::HttpClientError,
+        server,
+        types::{HttpRequest, HttpStatusCode},
+    };
+    use crate::security::capability::{CAP_NET_ADMIN, CapabilitySet};
+
+    // Exercise the actual task credentials and packet allocator in fullboot.
+    let Ok(runtime) = crate::net::runtime::create_runtime() else {
+        return false;
+    };
+    let admin = CapabilitySet::with_permitted(CAP_NET_ADMIN);
+    let health = || HttpRequest::get("http://127.0.0.1/health").unwrap();
+    if !matches!(
+        server::local_exchange(runtime, health(), &admin),
+        Err(HttpClientError::LocalServiceDisabled)
+    ) {
+        return false;
+    }
+    server::start_once(runtime);
+    let Ok(response) = server::local_exchange(runtime, health(), &admin) else {
+        return false;
+    };
+    let logs = HttpRequest::get("http://127.0.0.1/logs").unwrap();
+    if !matches!(
+        server::local_exchange(runtime, logs, &admin),
+        Err(HttpClientError::LocalAccessDenied("CAP_SYS_ADMIN"))
+    ) {
+        return false;
+    }
+
+    let mut opened = false;
+    crate::net::l4::socket::for_each_socket_in(runtime, |_| opened = true);
+    let stats = server::stats_in(runtime);
+    !opened
+        && stats.active_connections == 0
+        && stats.total_requests == 1
+        && response.status_code == HttpStatusCode::OK
+        && response.body.as_ref().is_some_and(|body| {
+            body.spans(&response.payload)
+                .any(|span| span.find_bytes(br#""status":"ok""#).is_some())
+        })
+}
+
 pub fn net_peripheral_tcp_segment_builder_smoke() -> bool {
     crate::net::qemu_tests::tcp_segment_builder_smoke()
 }

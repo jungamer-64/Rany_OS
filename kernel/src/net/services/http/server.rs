@@ -1,12 +1,14 @@
-// ============================================================================
-// kernel/src/net/services/http/server.rs - サービス / HTTP / サーバ
-// ============================================================================
+//! Kernel-local HTTP diagnostics for ExoShell. This runtime has no TCP loopback
+//! device: binding a socket to 127.0.0.1 would not make it locally reachable.
+//! Reserve the literal URL in ExoShell instead. No listener, DNS result, Host
+//! header, or forwarded connection can grant access to the router.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use crate::net::l4::tcp::{EndpointAddr, TcpAcceptor, TcpError};
+use super::client::HttpClientError;
+use super::types::{HttpInboundResponse, HttpRequest, HttpRequestUri, HttpScheme};
 use crate::net::runtime::NetRuntimeHandle;
-use crate::task::{self, TimeoutResult};
+use crate::security::capability::{CAP_NET_ADMIN, CapabilitySet};
 
 mod connection;
 mod index_html;
@@ -32,7 +34,7 @@ impl HttpRuntimeState {
     }
 }
 
-/// Observable state of the host HTTP service.
+/// Local exchanges in progress and HTTP message bytes, not TCP traffic.
 #[derive(Debug, Clone, Copy)]
 pub struct HttpServiceStats {
     pub running: bool,
@@ -57,284 +59,91 @@ fn http_runtime_in(runtime: NetRuntimeHandle) -> &'static HttpRuntimeState {
     &runtime.context().http
 }
 
-/// 同時接続数の上限
 const MAX_CONCURRENT_CONNECTIONS: u32 = 16;
-const HOST_HTTP_READY_POLL_MS: u64 = 100;
-const HOST_HTTP_RETRY_BASE_MS: u64 = 100;
-const HOST_HTTP_RETRY_MAX_MS: u64 = 5_000;
-// 100ms << 6 = 6400ms となり、HOST_HTTP_RETRY_MAX_MS(5000ms) にクランプされる。
-const HOST_HTTP_BACKOFF_CAP_SHIFT: u32 = 6;
-pub(super) const HOST_HTTP_CONNECTION_TIMEOUT_MS: u64 = 10_000;
-pub(super) const HOST_HTTP_READ_TRIES: usize = 20;
-pub(super) const HOST_HTTP_READ_TIMEOUT_MS: u64 = 100;
-// deadline 判定コストを抑えるため、読み取り試行ごとではなく N 回ごとにチェックする。
-// READ_TIMEOUT_MS(100ms) * STRIDE(2) = 最長 200ms の判定遅延を許容する代わりに、
-// 高頻度 current_tick() 呼び出しを抑制する。
-pub(super) const HOST_HTTP_READ_DEADLINE_CHECK_STRIDE: usize = 2;
+pub(crate) const MAX_LOCAL_BODY_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Copy)]
-enum ServiceRestartCause {
-    Bind(TcpError),
-    NextConnection(TcpError),
-}
-
-/// Starts the HTTP acceptor supervisor on the bootstrap CPU.
-///
-/// # Errors
-///
-/// Returns the scheduler error when the bootstrap CPU cannot accept the service task.
-pub fn start_once(runtime: NetRuntimeHandle) -> Result<(), crate::task::SpawnError> {
-    if http_runtime_in(runtime)
+/// The shell checks both CAP_NET_ADMIN and CAP_NET_BIND before enabling
+/// diagnostics. Enabling them never delegates read access to another caller.
+pub(crate) fn start_once(runtime: NetRuntimeHandle) {
+    http_runtime_in(runtime)
         .started
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        log::info!("[HOST-HTTP] service already started, skipping");
-        return Ok(());
-    }
-
-    log::info!("[HOST-HTTP] scheduling host HTTP service on 0.0.0.0:80");
-    match crate::task::spawn(
-        async move {
-            let Some(cpu) = crate::cpu::CurrentCpu::acquire().map(|current| current.id()) else {
-                log::error!("[HOST-HTTP] service task has no CPU-local execution context");
-                http_runtime_in(runtime)
-                    .started
-                    .store(false, Ordering::Release);
-                return;
-            };
-            log::info!("[HOST-HTTP] service running on CPU {}", cpu);
-            run_service_supervisor_in(runtime).await;
-            http_runtime_in(runtime)
-                .started
-                .store(false, Ordering::Release);
-            log::error!("[HOST-HTTP] acceptor supervisor terminated unexpectedly");
-        },
-        crate::task::TaskOptions::pinned(crate::cpu::CpuId::BOOTSTRAP),
-    ) {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            http_runtime_in(runtime)
-                .started
-                .store(false, Ordering::Release);
-            Err(error)
-        }
-    }
+        .store(true, Ordering::Release);
 }
 
-const fn http_supervisor_backoff_ms(consecutive_failures: u32) -> u64 {
-    let shift = if consecutive_failures > HOST_HTTP_BACKOFF_CAP_SHIFT {
-        HOST_HTTP_BACKOFF_CAP_SHIFT
-    } else {
-        consecutive_failures
-    };
-    let delay = HOST_HTTP_RETRY_BASE_MS << shift;
-    if delay > HOST_HTTP_RETRY_MAX_MS {
-        HOST_HTTP_RETRY_MAX_MS
-    } else {
-        delay
-    }
+pub(crate) fn is_local_uri(uri: &HttpRequestUri) -> bool {
+    matches!(
+        uri,
+        HttpRequestUri::Absolute { scheme: HttpScheme::Http, host, port, .. }
+            if host.as_str() == "127.0.0.1" && port.as_u16() == 80
+    )
 }
 
-fn should_log_http_restart_warning(consecutive_failures: u32) -> bool {
-    consecutive_failures < 4 || consecutive_failures.is_power_of_two()
-}
-
-fn http_config_usable(config: &crate::net::api::config::InterfaceConfigSnapshot) -> bool {
-    config.admin_up
-        && config.link_up
-        && config.ip != [0, 0, 0, 0]
-        && config.mac != [0, 0, 0, 0, 0, 0]
-}
-
-fn http_network_ready_in(runtime: NetRuntimeHandle) -> bool {
-    if !crate::net::runtime::device::is_initialized_in(runtime) {
-        return false;
-    }
-
-    crate::net::api::config::primary_interface_config_from_runtime_in(runtime)
-        .as_ref()
-        .is_some_and(http_config_usable)
-}
-
-async fn wait_for_http_network_ready_in(
+/// Called only by ExoShell for an explicit local URL, never by HttpClient.
+/// Local errors must be returned directly, without a network retry.
+pub(crate) fn local_exchange(
     runtime: NetRuntimeHandle,
-) -> Result<(), kernel_api::service::time::TimerError> {
-    let mut logged_wait = false;
-    // LOOP_PROOF: mode=event; reason=Readiness is rechecked after an admitted timer wait and success or timer admission failure returns.;
-    loop {
-        if http_network_ready_in(runtime) {
-            return Ok(());
-        }
+    request: HttpRequest,
+    shell: &CapabilitySet,
+) -> Result<HttpInboundResponse, HttpClientError> {
+    if !is_local_uri(&request.uri) {
+        return Err(HttpClientError::InvalidUrl);
+    }
 
-        if !logged_wait {
-            log::info!("[HOST-HTTP] waiting for usable network configuration before binding");
-            logged_wait = true;
-        }
+    // Do not inherit bootstrap kernel privileges if no task is installed.
+    let task = crate::cpu::CurrentCpu::acquire()
+        .and_then(|cpu| cpu.execution())
+        .ok_or(HttpClientError::LocalAccessDenied("a running task"))?;
+    let authority = LocalAuthority::for_domain(shell, &task.caps, task.domain)?;
+    let _slot = ExchangeSlot::acquire(http_runtime_in(runtime))?;
+    connection::exchange(runtime, request, authority)
+}
 
-        task::sleep_ms(HOST_HTTP_READY_POLL_MS).await?;
+/// Neither an elevated task nor an unrestricted shell is sufficient alone.
+struct LocalAuthority(CapabilitySet);
+
+impl LocalAuthority {
+    fn for_domain(
+        shell: &CapabilitySet,
+        task: &CapabilitySet,
+        domain: crate::domain::DomainId,
+    ) -> Result<Self, HttpClientError> {
+        // A task keeps its admission snapshot even after a domain revocation.
+        // Check the same registry used by Subject::for_task on every exchange.
+        let live = crate::domain::domain_security_handle(domain)
+            .map_err(|_| HttpClientError::LocalAccessDenied("a live domain"))?;
+        let current = CapabilitySet::with_permitted(task.effective & live.caps.effective);
+        Self::new(shell, &current)
+    }
+
+    fn new(shell: &CapabilitySet, task: &CapabilitySet) -> Result<Self, HttpClientError> {
+        let caps = CapabilitySet::with_permitted(shell.effective & task.effective);
+        if !caps.has_capability(CAP_NET_ADMIN) {
+            return Err(HttpClientError::LocalAccessDenied("CAP_NET_ADMIN"));
+        }
+        Ok(Self(caps))
     }
 }
 
-fn log_http_restart(cause: ServiceRestartCause, consecutive_failures: u32, backoff_ms: u64) {
-    if !should_log_http_restart_warning(consecutive_failures) {
-        return;
-    }
+struct ExchangeSlot<'a>(&'a AtomicU32);
 
-    match cause {
-        ServiceRestartCause::Bind(err) => {
-            log::warn!(
-                "[HOST-HTTP] bind failed on port 80: {:?} (restart #{}, backoff={}ms)",
-                err,
-                consecutive_failures + 1,
-                backoff_ms
-            );
+impl<'a> ExchangeSlot<'a> {
+    fn acquire(state: &'a HttpRuntimeState) -> Result<Self, HttpClientError> {
+        if !state.started.load(Ordering::Acquire) {
+            return Err(HttpClientError::LocalServiceDisabled);
         }
-        ServiceRestartCause::NextConnection(err) => {
-            log::warn!(
-                "[HOST-HTTP] next_connection error: {:?} (rebind #{}, backoff={}ms)",
-                err,
-                consecutive_failures + 1,
-                backoff_ms
-            );
-        }
+        let active = &state.active_connections;
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_CONCURRENT_CONNECTIONS).then(|| n + 1)
+            })
+            .map_err(|_| HttpClientError::LocalServiceBusy)?;
+        Ok(Self(active))
     }
 }
 
-async fn bind_http_acceptor_in(runtime: NetRuntimeHandle) -> Result<TcpAcceptor, TcpError> {
-    TcpAcceptor::bind_in(runtime, EndpointAddr::new([0, 0, 0, 0], 80)).await
-}
-
-async fn run_service_supervisor_in(runtime: NetRuntimeHandle) {
-    let mut consecutive_failures = 0u32;
-
-    // LOOP_PROOF: mode=event; reason=The supervisor awaits network readiness, accepts connections or waits its restart backoff, and terminal timer failure returns.;
-    loop {
-        if let Err(cause) = wait_for_http_network_ready_in(runtime).await {
-            log::error!("HTTP network readiness timer failed: {cause}");
-            return;
-        }
-
-        let acceptor = match bind_http_acceptor_in(runtime).await {
-            Ok(acceptor) => {
-                if consecutive_failures > 0 {
-                    log::info!(
-                        "[HOST-HTTP] acceptor recovered after {} restart attempt(s)",
-                        consecutive_failures
-                    );
-                }
-                consecutive_failures = 0;
-                log::info!("[HOST-HTTP] accepting connections on 0.0.0.0:80");
-                acceptor
-            }
-            Err(err) => {
-                let backoff_ms = http_supervisor_backoff_ms(consecutive_failures);
-                log_http_restart(
-                    ServiceRestartCause::Bind(err),
-                    consecutive_failures,
-                    backoff_ms,
-                );
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                if let Err(cause) = task::sleep_ms(backoff_ms).await {
-                    log::error!("HTTP restart timer failed: {cause}");
-                    return;
-                }
-                continue;
-            }
-        };
-
-        if let Err(err) = run_service_in(runtime, acceptor).await {
-            if let TcpError::Timer(cause) = err {
-                log::error!("HTTP accept timer failed: {cause}");
-                return;
-            }
-            let backoff_ms = http_supervisor_backoff_ms(consecutive_failures);
-            log_http_restart(
-                ServiceRestartCause::NextConnection(err),
-                consecutive_failures,
-                backoff_ms,
-            );
-            consecutive_failures = consecutive_failures.saturating_add(1);
-            if let Err(cause) = task::sleep_ms(backoff_ms).await {
-                log::error!("HTTP restart timer failed: {cause}");
-                return;
-            }
-        }
-    }
-}
-
-async fn run_service_in(runtime: NetRuntimeHandle, acceptor: TcpAcceptor) -> Result<(), TcpError> {
-    // LOOP_PROOF: mode=event; reason=Loop progress is controlled by explicit break or return on state transitions/events.;
-    loop {
-        match task::with_timeout(acceptor.next_connection(), 500).await {
-            TimeoutResult::TimerFailed(cause) => return Err(TcpError::Timer(cause)),
-            TimeoutResult::TimedOut => {
-                task::yield_now().await;
-            }
-            TimeoutResult::Completed(Ok((client, peer))) => {
-                let Some(active_after) = try_acquire_connection_slot(runtime) else {
-                    log::warn!(
-                        "[HOST-HTTP] connection limit reached ({}), rejecting {:?}",
-                        http_runtime_in(runtime)
-                            .active_connections
-                            .load(Ordering::Acquire),
-                        peer
-                    );
-                    // 接続を閉じて次を受け付ける
-                    client.close();
-                    continue;
-                };
-
-                log::info!(
-                    "[HOST-HTTP] accepted connection from {:?} (active: {})",
-                    peer,
-                    active_after
-                );
-
-                // 【設計書準拠】各接続を独立タスクとしてspawn（並行処理）
-                if let Err(error) = crate::task::spawn(
-                    async move {
-                        connection::handle_client(runtime, client).await;
-                        http_runtime_in(runtime)
-                            .active_connections
-                            .fetch_sub(1, Ordering::AcqRel);
-                    },
-                    crate::task::TaskOptions::any(),
-                ) {
-                    http_runtime_in(runtime)
-                        .active_connections
-                        .fetch_sub(1, Ordering::AcqRel);
-                    log::warn!(
-                        "[HOST-HTTP] failed to schedule connection task: {:?}",
-                        error
-                    );
-                }
-            }
-            TimeoutResult::Completed(Err(err)) => {
-                return Err(err);
-            }
-        }
-    }
-}
-
-fn try_acquire_connection_slot(runtime: NetRuntimeHandle) -> Option<u32> {
-    let active_connections = &http_runtime_in(runtime).active_connections;
-    // LOOP_PROOF: mode=event; reason=CAS reserves one connection slot or a changed observation is retried, and the concurrent-connection limit rejects further admission.;
-    loop {
-        let current = active_connections.load(Ordering::Acquire);
-        if current >= MAX_CONCURRENT_CONNECTIONS {
-            return None;
-        }
-
-        let next = current.checked_add(1)?;
-        if active_connections
-            .compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Some(next);
-        }
-
-        core::hint::spin_loop();
+impl Drop for ExchangeSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -343,49 +152,105 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_backoff_is_exponential_and_capped() {
-        assert_eq!(http_supervisor_backoff_ms(0), 100);
-        assert_eq!(http_supervisor_backoff_ms(1), 200);
-        assert_eq!(http_supervisor_backoff_ms(3), 800);
-        assert_eq!(http_supervisor_backoff_ms(5), 3_200);
-        assert_eq!(http_supervisor_backoff_ms(6), 5_000);
-        assert_eq!(http_supervisor_backoff_ms(7), 5_000);
-        assert_eq!(http_supervisor_backoff_ms(8), 5_000);
+    fn local_uri_requires_explicit_http_loopback_authority() {
+        for uri in ["http://127.0.0.1/", "HTTP://127.0.0.1:80/logs"] {
+            assert!(is_local_uri(&HttpRequestUri::parse(uri).unwrap()));
+        }
+        for uri in [
+            "/logs",
+            "https://127.0.0.1:80/logs",
+            "http://127.0.0.1:8080/",
+            "http://localhost/",
+            "http://127.0.0.1.example/",
+            "http://127.0.0.1@example/",
+            "http://[::1]/",
+            "http://0.0.0.0/",
+        ] {
+            assert!(!is_local_uri(&HttpRequestUri::parse(uri).unwrap()), "{uri}");
+        }
     }
 
     #[test]
-    fn http_restart_logging_is_rate_limited() {
-        assert!(should_log_http_restart_warning(0));
-        assert!(should_log_http_restart_warning(1));
-        assert!(should_log_http_restart_warning(3));
-        assert!(!should_log_http_restart_warning(5));
-        assert!(should_log_http_restart_warning(8));
+    fn local_authority_requires_both_effective_permissions() {
+        let full = CapabilitySet::full();
+        let mut restricted = full;
+        restricted.drop(CAP_NET_ADMIN);
+        assert!(LocalAuthority::new(&full, &restricted).is_err());
+        assert!(LocalAuthority::new(&restricted, &full).is_err());
+        assert!(LocalAuthority::new(&full, &full).is_ok());
+    }
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn local_access_rechecks_live_domain_after_admission() {
+        use crate::domain::{self, DomainId};
+        use crate::security::capability::CAP_SYS_ADMIN;
+
+        domain::init().unwrap();
+        let full = CapabilitySet::full();
+        let check = |owner| LocalAuthority::for_domain(&full, &full, owner);
+        assert!(check(DomainId::KERNEL).is_ok());
+        assert!(matches!(
+            check(DomainId::new(u64::MAX)),
+            Err(HttpClientError::LocalAccessDenied("a live domain"))
+        ));
+        let owner = domain::create_domain("http_diagnostics_owner".into()).unwrap();
+        domain::set_domain_capabilities(owner, full).unwrap();
+        assert!(check(owner).unwrap().0.has_capability(CAP_SYS_ADMIN));
+        domain::set_domain_capabilities(owner, CapabilitySet::with_permitted(CAP_NET_ADMIN))
+            .unwrap();
+        assert!(!check(owner).unwrap().0.has_capability(CAP_SYS_ADMIN));
+        domain::set_domain_capabilities(owner, CapabilitySet::empty()).unwrap();
+        assert!(matches!(
+            check(owner),
+            Err(HttpClientError::LocalAccessDenied("CAP_NET_ADMIN"))
+        ));
+        domain::terminate_domain(owner).unwrap();
+        assert!(matches!(
+            check(owner),
+            Err(HttpClientError::LocalAccessDenied("a live domain"))
+        ));
     }
 
     #[test]
-    fn http_config_requires_nonzero_ip_and_mac() {
-        let unusable = crate::net::api::config::InterfaceConfigSnapshot {
-            if_id: 0,
-            name: alloc::string::String::from("eth0"),
-            admin_up: true,
-            link_up: true,
-            ip: [0, 0, 0, 0],
-            netmask: [0, 0, 0, 0],
-            gateway: [0, 0, 0, 0],
-            mac: [0, 0, 0, 0, 0, 0],
-        };
-        let usable = crate::net::api::config::InterfaceConfigSnapshot {
-            if_id: 0,
-            name: alloc::string::String::from("eth0"),
-            admin_up: true,
-            link_up: true,
-            ip: [192, 168, 1, 10],
-            netmask: [255, 255, 255, 0],
-            gateway: [192, 168, 1, 1],
-            mac: [0x02, 0x00, 0x5e, 0x00, 0x53, 0x01],
-        };
+    fn local_start_is_per_runtime_and_rejects_excess_work_until_release() {
+        use crate::net::runtime::context::tests::runtime_fixture;
 
-        assert!(!http_config_usable(&unusable));
-        assert!(http_config_usable(&usable));
+        let runtime = runtime_fixture();
+        let other = runtime_fixture();
+        let state = http_runtime_in(runtime);
+        assert!(matches!(
+            ExchangeSlot::acquire(state),
+            Err(HttpClientError::LocalServiceDisabled)
+        ));
+        start_once(runtime);
+        assert!(stats_in(runtime).running);
+        assert!(!stats_in(other).running);
+
+        let slots: alloc::vec::Vec<_> = (0..MAX_CONCURRENT_CONNECTIONS)
+            .map(|_| ExchangeSlot::acquire(state).unwrap())
+            .collect();
+        start_once(runtime);
+        assert!(matches!(
+            ExchangeSlot::acquire(state),
+            Err(HttpClientError::LocalServiceBusy)
+        ));
+        drop(slots);
+        assert_eq!(stats_in(runtime).active_connections, 0);
+        assert!(ExchangeSlot::acquire(state).is_ok());
+    }
+
+    #[cfg(not(target_os = "none"))]
+    #[test]
+    fn missing_execution_does_not_inherit_bootstrap_access() {
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        start_once(runtime);
+        let request = HttpRequest::get("http://127.0.0.1/logs").unwrap();
+        assert!(matches!(
+            local_exchange(runtime, request, &CapabilitySet::full()),
+            Err(HttpClientError::LocalAccessDenied(_))
+        ));
+        assert_eq!(stats_in(runtime).total_requests, 0);
+        assert_eq!(stats_in(runtime).active_connections, 0);
     }
 }

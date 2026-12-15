@@ -317,7 +317,39 @@ pub fn tcp_close_hands_connection_to_runtime_until_fin_ack_smoke() -> bool {
         RuntimeCommand::Transport(TransportCommand::CloseSocket { socket_id })
             if socket_id == fixture.socket.socket_id()
     ));
-    let _ = crate::net::runtime::command_handler::drive_command_in(fixture.runtime, close);
+    // Refuse the first data admission before the queue acquires any
+    // payload. A later maintenance pass must retry without a live handle.
+    use crate::net::l4::tcp::retransmit::{
+        get_or_create_retransmit_queue, retransmit_queue_remove,
+    };
+    use crate::net::runtime::command_handler::{EventHandleResult, drive_command_in};
+    retransmit_queue_remove(fixture.runtime, IF_ID, fixture.local, fixture.remote);
+    assert!(matches!(
+        drive_command_in(fixture.runtime, close),
+        EventHandleResult::ProtocolError(crate::net::l4::types::EndpointError::NotConnected)
+    ));
+    assert_eq!(fixture.tcb_state(), Some(TcpConnectionState::CloseWait));
+    assert_eq!(
+        fixture
+            .socket
+            .with_inner(|inner| inner.send_payload_bytes()),
+        Some(4)
+    );
+    assert!(fixture.take_segments().is_empty());
+    assert!(get_or_create_retransmit_queue(
+        fixture.runtime,
+        IF_ID,
+        fixture.local,
+        fixture.remote
+    ));
+    tcp_table_in(fixture.runtime).maintain(fixture.runtime, crate::time::get_uptime_ms());
+    fixture.drive_data_ready();
+    assert_eq!(
+        fixture
+            .socket
+            .with_inner(|inner| inner.close_failure_expired(u64::MAX)),
+        Some(false)
+    );
 
     let sent = fixture.take_segments();
     assert_eq!(sent.len(), 2);

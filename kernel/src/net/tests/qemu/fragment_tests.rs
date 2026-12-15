@@ -98,8 +98,11 @@ pub fn ipv4_held_fragment_budget_bounds_reassembler_smoke() -> bool {
     let per_datagram = u16::try_from(FragmentBuffer::MAX_FRAGMENTS).expect("limit fits");
     let datagrams = FragmentReassembler::MAX_HELD_FRAGMENTS / FragmentBuffer::MAX_FRAGMENTS;
     for id in 0..u16::try_from(datagrams).expect("datagram count fits") {
+        // Distribute the global load across peers so this case tests the
+        // shared runtime limit rather than the per-link source quota.
+        let peer = [10, 0, 1, u8::try_from(id).unwrap() + 1];
         for index in 0..per_datagram {
-            assert!(ipv4_fragment(&mut reassembler, [10, 0, 0, 3], id, index, 0).is_none());
+            assert!(ipv4_fragment(&mut reassembler, peer, id, index, 0).is_none());
         }
     }
     assert_eq!(reassembler.active_buffers(), datagrams);

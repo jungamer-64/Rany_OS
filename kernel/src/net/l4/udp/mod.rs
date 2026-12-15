@@ -334,15 +334,49 @@ impl UdpEndpoint {
             .map(|(if_id, addr, ttl, payload)| (if_id, udp_addr_from_socket(addr), ttl, payload))
     }
 
-    /// Admit IPv4 multicast UDP on this endpoint for the joined group and
-    /// interface until leave or close. A leave does not discard datagrams
-    /// already queued. Cancellation after enqueue does not undo a join.
-    pub fn join_multicast_group(&self, group: Ipv4Address) -> impl Future<Output = bool> {
+    /// Admit multicast on the selected link until leave or close. For IPv6
+    /// only the already-received all-nodes group is available: there is no
+    /// MLD, and solicited-node membership is for NDP, not UDP.
+    /// Cancellation after enqueue does not undo an IPv4 join.
+    pub fn join_multicast_group(
+        &self,
+        group: impl Into<UdpMulticastGroup>,
+    ) -> impl Future<Output = bool> {
+        let group = group.into();
         let runtime = self.runtime;
-        let owner = self.socket.socket_id();
-        let scope = self.socket.with_inner(|inner| inner.scope);
+        let socket = self.socket;
         async move {
-            let Some(if_id) = scope.and_then(|scope| match scope {
+            let Some(scope) = socket.with_inner(|inner| inner.scope) else {
+                return false;
+            };
+            let group = match group {
+                UdpMulticastGroup::V4(group) => group,
+                UdpMulticastGroup::V6(group) => {
+                    if group != Ipv6Address::ALL_NODES_LINK_LOCAL {
+                        return false;
+                    }
+                    let Ok(path) =
+                        crate::net::runtime::manager::resolve_ipv6_path_in(runtime, scope, group)
+                    else {
+                        return false;
+                    };
+                    return socket
+                        .with_inner_mut(|inner| {
+                            if !inner.is_udp_bound()
+                                || inner.local_addr.is_none()
+                                || !inner.scope.matches_if(path.if_id)
+                            {
+                                return false;
+                            }
+                            if let Some(joined) = inner.multicast_link(group) {
+                                return joined == path.if_id;
+                            }
+                            inner.admit_multicast(path.if_id, group, || true)
+                        })
+                        .unwrap_or(false);
+                }
+            };
+            let Some(if_id) = (match scope {
                 InterfaceScope::Pinned(if_id) => {
                     crate::net::runtime::manager::is_interface_operational_in(runtime, if_id)
                         .then_some(if_id)
@@ -356,14 +390,38 @@ impl UdpEndpoint {
             }) else {
                 return false;
             };
-            crate::net::runtime::stack::join_multicast_in(runtime, owner, if_id, group).await
+            crate::net::runtime::stack::join_multicast_in(runtime, socket.socket_id(), if_id, group)
+                .await
         }
     }
 
     /// Release the original membership, not a newly selected route. Leave
     /// remains valid after the joined interface goes down.
-    pub fn leave_multicast_group(&self, group: Ipv4Address) -> impl Future<Output = bool> {
-        crate::net::runtime::stack::leave_multicast_in(self.runtime, self.socket.socket_id(), group)
+    pub fn leave_multicast_group(
+        &self,
+        group: impl Into<UdpMulticastGroup>,
+    ) -> impl Future<Output = bool> {
+        let group = group.into();
+        let socket = self.socket;
+        async move {
+            match group {
+                UdpMulticastGroup::V4(group) => {
+                    crate::net::runtime::stack::leave_multicast_in(
+                        socket.runtime(),
+                        socket.socket_id(),
+                        group,
+                    )
+                    .await
+                }
+                UdpMulticastGroup::V6(group) => socket
+                    .with_inner_mut(|inner| {
+                        inner
+                            .multicast_link(group)
+                            .is_some_and(|id| inner.revoke_multicast(id, group))
+                    })
+                    .unwrap_or(false),
+            }
+        }
     }
 
     /// Success means IP accepted the datagram, possibly for deferred neighbor
@@ -643,8 +701,8 @@ mod datagram_tests {
         assert_eq!((received_if, source.port(), ttl), (if_id, 12345, 255));
         assert!(matches!(body, UdpPayload::Empty));
 
-        // IPv6 multicast is independent of IPv4 subscriptions. Same source
-        // and ports as above, with the checksum for destination ff02::fb.
+        // A valid checksum and matching UDP port are not a subscription.
+        // Same source and ports as above, checksum for ff02::fb.
         let dst = Ipv6Address::new([0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb]);
         let bytes = [0x30, 0x39, 0x1f, 0x90, 0, 8, 0x82, 0x5c];
         let payload = PacketPayload::try_single(packet_fixture_with_data(&bytes)).unwrap();
@@ -653,11 +711,85 @@ mod datagram_tests {
             .take_from(payload)
             .unwrap();
         let result = UdpProcessor::process_window_v6_on(runtime, if_id, window, v6(2), dst, 255);
-        assert_eq!(result.map_err(|(error, _)| error), Ok(()));
+        assert_eq!(
+            result.map_err(|(error, _)| error),
+            Err(UdpResult::DeliveryRejected)
+        );
+        assert!(socket.try_recv_udp_payload().is_err());
+    }
+
+    #[test]
+    fn ipv6_multicast_requires_socket_group_and_ingress() {
+        use crate::net::runtime::manager::{self, LinkState, PrimaryPreference};
+        use crate::net::runtime::stack::NetworkConfig;
+        use core::task::Waker;
+
+        let runtime = runtime_fixture();
+        manager::init_network_manager_in(runtime);
+        let add = |name| {
+            let id =
+                manager::register_interface_in(runtime, name, PrimaryPreference::Auto).unwrap();
+            let config = NetworkConfig {
+                ipv6: Some(Default::default()),
+                ..NetworkConfig::default()
+            };
+            manager::set_interface_config_in(runtime, id, config).unwrap();
+            manager::set_interface_link_state_in(runtime, id, LinkState::Up).unwrap();
+            id
+        };
+        let a = add("first");
+        let b = add("second");
+        let endpoint = UdpEndpoint::bind_in(runtime, InterfaceScope::Any, 8080, None).unwrap();
+        let src = Ipv6Address::new([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let dst = Ipv6Address::ALL_NODES_LINK_LOCAL;
+        let mdns = Ipv6Address::new([0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb]);
+        let ingress = |link, group, bytes: &[u8]| {
+            let packet = PacketPayload::try_single(packet_fixture_with_data(bytes)).unwrap();
+            let window = crate::net::payload::OwnedPayloadBounds::checked(&packet, 0, bytes.len())
+                .unwrap()
+                .take_from(packet)
+                .unwrap();
+            UdpProcessor::process_window_v6_on(runtime, link, window, src, group, 255)
+                .map_err(|(err, _)| err)
+        };
+        let empty = &[0x30, 0x39, 0x1f, 0x90, 0, 8, 0x83, 0x56];
+        let data = &[0x30, 0x39, 0x1f, 0x90, 0, 9, 0x59, 0x54, 42];
+        let rejected = Err(UdpResult::DeliveryRejected);
+        assert_eq!(ingress(a, dst, empty), rejected);
+        assert_eq!(ingress(a, dst, data), rejected);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut join = |group| {
+            core::pin::pin!(endpoint.join_multicast_group(group))
+                .as_mut()
+                .poll(&mut cx)
+        };
+        assert_eq!(join(src), Poll::Ready(false));
+        assert_eq!(join(mdns), Poll::Ready(false));
+        assert_eq!(join(dst), Poll::Ready(true));
+        assert_eq!(join(dst), Poll::Ready(true));
+        assert_eq!(ingress(b, dst, data), rejected);
+        assert_eq!(
+            ingress(a, mdns, &[0x30, 0x39, 0x1f, 0x90, 0, 8, 0x82, 0x5c]),
+            rejected
+        );
+        assert!(endpoint.try_recv().is_none());
+        assert_eq!(ingress(a, dst, data), Ok(()));
+        assert_eq!(ingress(a, dst, empty), Ok(()));
+        assert_eq!(
+            core::pin::pin!(endpoint.leave_multicast_group(dst))
+                .as_mut()
+                .poll(&mut cx),
+            Poll::Ready(true)
+        );
+        assert_eq!(ingress(a, dst, data), rejected);
+        assert!(
+            matches!(endpoint.try_recv(), Some((id, _, 255, UdpPayload::Data(p))) if id == a && p.segments()[0].data() == [42])
+        );
         assert!(matches!(
-            socket.try_recv_udp_payload(),
-            Ok((_, _, _, UdpPayload::Empty))
+            endpoint.try_recv(),
+            Some((_, _, _, UdpPayload::Empty))
         ));
+        assert!(endpoint.try_recv().is_none());
     }
 
     #[test]

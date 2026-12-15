@@ -1,6 +1,6 @@
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::io::{self, Write};
 use std::path::Path;
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 const PROMPT: &[u8] = b"\x1b[35m>\x1b[0m ";
@@ -24,94 +24,64 @@ enum Progress {
 }
 
 pub(super) struct SerialProbe {
-    listener: TcpListener,
-    stream: Option<TcpStream>,
     progress: Progress,
 }
 
 impl SerialProbe {
-    pub(super) fn bind(exchange: SerialExchange) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        listener.set_nonblocking(true)?;
+    pub(super) fn new(exchange: SerialExchange) -> Self {
         let progress = match exchange {
             SerialExchange::ShellHelp => Progress::ShellPrompt,
             SerialExchange::Kgdb => Progress::Kgdb {
                 next_request: Instant::now(),
             },
         };
-        Ok(Self {
-            listener,
-            stream: None,
-            progress,
-        })
+        Self { progress }
     }
 
-    pub(super) fn chardev_arg(&self, log: &Path) -> io::Result<String> {
-        let port = self.listener.local_addr()?.port();
-        let log = log.display().to_string().replace(',', ",,");
-        Ok(format!(
-            "socket,id=com1,host=127.0.0.1,port={port},server=off,logfile={log}"
-        ))
-    }
-
-    pub(super) fn advance(&mut self, log_path: &Path) -> io::Result<()> {
+    pub(super) fn advance(&mut self, log_path: &Path, child: &mut Child) -> io::Result<()> {
         if self.is_complete() {
             return Ok(());
         }
-        if self.stream.is_none() {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(true)?;
-                    self.stream = Some(stream);
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(error) => return Err(error),
-            }
-        }
-
-        let log = std::fs::read(log_path)?;
-        let stream = self
-            .stream
+        let input = child
+            .stdin
             .as_mut()
-            .expect("serial probe accepted a QEMU connection");
-        // QEMU's logfile provides the transcript. Drain the socket as well
-        // so the peer keeps accepting output when the host buffers fill.
-        let mut received = [0; 4096];
-        for _ in 0..16 {
-            match stream.read(&mut received) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => break,
-                Err(error) => return Err(error),
-            }
-        }
+            .ok_or_else(|| io::Error::other("missing QEMU COM1 input pipe"))?;
+        self.exchange(&std::fs::read(log_path)?, input)
+    }
+
+    fn exchange(&mut self, log: &[u8], stream: &mut impl Write) -> io::Result<()> {
+        // QEMU's Windows stdio backend drops CR on piped input. The guest
+        // shell accepts LF on both hosts. Never reconnect a failed exchange.
+        let tail = |from| {
+            log.get(from..)
+                .ok_or_else(|| io::Error::other("COM1 transcript was truncated"))
+        };
         match self.progress {
             Progress::ShellPrompt => {
-                if find(&log, b"COM1 interrupt-driven output ready").is_some()
-                    && find(&log, PROMPT).is_some()
+                if find(log, b"COM1 interrupt-driven output ready").is_some()
+                    && find(log, PROMPT).is_some()
                 {
-                    stream.write_all(b"help\r")?;
+                    stream.write_all(b"help\n")?;
                     self.progress = Progress::HelpOutput { from: log.len() };
                 }
             }
             Progress::HelpOutput { from } => {
-                if complete_help(&log[from..]) {
-                    stream.write_all(b"exit\r")?;
+                if complete_help(tail(from)?) {
+                    stream.write_all(b"exit\n")?;
                     self.progress = Progress::ShellExit { from: log.len() };
                 }
             }
             Progress::ShellExit { from } => {
-                if find(&log[from..], b"Goodbye!").is_some()
-                    && find(&log[from..], b"[SHELL] serial shell task exit").is_some()
+                if find(tail(from)?, b"Goodbye!").is_some()
+                    && find(tail(from)?, b"[SHELL] serial shell task exit").is_some()
                 {
                     self.progress = Progress::Complete;
                 }
             }
             Progress::Kgdb { next_request } => {
-                if find(&log, GDB_REPLY).is_some() {
+                if find(log, GDB_REPLY).is_some() {
                     self.progress = Progress::Complete;
-                } else if Instant::now() >= next_request && find(&log, HANDOFF).is_some() {
+                } else if Instant::now() >= next_request && find(log, HANDOFF).is_some() {
                     // Send a read-only stop-reply query. The firmware no
                     // longer consumes COM1 after the handoff marker.
                     stream.write_all(b"$?#3f")?;
@@ -149,6 +119,36 @@ fn complete_help(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_uses_the_child_input_and_checks_the_full_transcript() {
+        let mut probe = SerialProbe::new(SerialExchange::ShellHelp);
+        let mut input = Vec::new();
+        let mut log = Vec::from(b"COM1 interrupt-driven output ready".as_slice());
+        log.extend(PROMPT);
+        probe.exchange(&log, &mut input).unwrap();
+        assert_eq!(input, b"help\n");
+        assert!(probe.exchange(b"", &mut input).is_err());
+        log.extend(HELP_TITLE);
+        log.extend([b' '; 4096]);
+        log.extend(HELP_END);
+        log.extend(PROMPT);
+        probe.exchange(&log, &mut input).unwrap();
+        assert_eq!(input, b"help\nexit\n");
+        assert!(!probe.is_complete());
+        log.extend(b"Goodbye!\n[SHELL] serial shell task exit");
+        probe.exchange(&log, &mut input).unwrap();
+        assert!(probe.is_complete());
+    }
+
+    #[test]
+    fn com1_pipe_failure_is_terminal() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        drop(reader);
+        let mut probe = SerialProbe::new(SerialExchange::Kgdb);
+        assert!(probe.exchange(HANDOFF, &mut writer).is_err());
+        assert!(!probe.is_complete());
+    }
 
     #[test]
     fn help_must_cross_the_send_queue_and_return_to_a_prompt() {

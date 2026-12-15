@@ -577,7 +577,14 @@ impl SocketRegistry {
             .try_reserve(1)
             .map_err(|_| EndpointError::ResourceExhausted)?;
         tcp.accept_queue.push_back(child);
-        listener_state.accept_waker.wake();
+        listener_state.accept_waker.request_wake();
+        let wake = listener_state.accept_waker.take_requested();
+        drop(child_state);
+        drop(listener_state);
+        drop(sockets);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
         Ok(())
     }
 
@@ -586,6 +593,7 @@ impl SocketRegistry {
         listener: SocketId,
         waker: &Waker,
     ) -> Poll<SocketResult<(Socket, EndpointAddr)>> {
+        let mut replacement = Some(waker.clone());
         let sockets = self.sockets.read().unwrap_or_else(|e| e.into_inner());
         let Some(listener_record) = sockets.get(listener) else {
             return Poll::Ready(Err(EndpointError::NotFound));
@@ -615,7 +623,7 @@ impl SocketRegistry {
             child.set_tcp_state(TcpSocketState::Connected)?;
             return Poll::Ready(Ok((Socket::from_registered(id, record.runtime), remote)));
         }
-        listener_state.accept_waker.register(waker);
+        listener_state.accept_waker.register(&mut replacement);
         Poll::Pending
     }
 
@@ -682,8 +690,27 @@ impl SocketRegistry {
         let mut state = record.state.lock().unwrap_or_else(|e| e.into_inner());
         let result = f(&mut state);
         // Close may precede unregister or fail to enqueue its cleanup command.
-        if state.is_udp() && !state.is_udp_bound() {
+        let closed_waiters = if state.is_udp() && !state.is_udp_bound() {
             self.retire_multicast(&mut state);
+            state.udp_mut().map(|udp| core::mem::take(&mut udp.waiters))
+        } else {
+            None
+        };
+        // Detach while serialized with poll. Executor callbacks may poll
+        // again or unregister the entire socket, requiring both locks.
+        let wakes = [
+            state.recv_waker.take_requested(),
+            state.send_waker.take_requested(),
+            state.connect_waker.take_requested(),
+            state.accept_waker.take_requested(),
+        ];
+        drop(state);
+        drop(sockets);
+        if let Some(waiters) = closed_waiters {
+            waiters.wake();
+        }
+        for waker in wakes.into_iter().flatten() {
+            waker.wake();
         }
         Some(result)
     }
@@ -782,6 +809,103 @@ impl SocketRegistry {
 impl Default for SocketRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::runtime::context::tests::runtime_fixture;
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
+    use kernel_api::resource::net::PacketPayload;
+
+    struct Reenter(Socket, AtomicU32);
+
+    impl Wake for Reenter {
+        fn wake(self: Arc<Self>) {
+            let registry = &self.0.runtime().context().sockets;
+            // Never block the test runner if either guard regresses.
+            let table = registry
+                .sockets
+                .try_write()
+                .and_then(Result::ok)
+                .expect("socket registry unlocked");
+            let record = table.get(self.0.socket_id()).expect("socket registered");
+            assert!(record.state.try_lock().is_ok());
+            drop(table);
+            assert!(self.0.with_inner(|_| ()).is_some());
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn observer(socket: Socket) -> (Arc<Reenter>, Waker) {
+        let wake = Arc::new(Reenter(socket, AtomicU32::new(0)));
+        let waker = Waker::from(Arc::clone(&wake));
+        (wake, waker)
+    }
+
+    #[test]
+    fn tcp_end_and_accept_release_socket_and_registry_before_wake() {
+        let runtime = runtime_fixture();
+        let listener = Socket::new_tcp_in(runtime, TcpSocketState::Listening);
+        let (wake, waker) = observer(listener);
+        assert!(listener.poll_accept(&waker).is_pending());
+        let local = EndpointAddr::new([192, 0, 2, 1], 80);
+        let remote = EndpointAddr::new([192, 0, 2, 2], 1024);
+        let child = listener
+            .prepare_passive_child(local, remote, NetIfId(1))
+            .unwrap();
+        listener.publish_passive_child(child).unwrap();
+        assert_eq!(wake.1.load(Ordering::Relaxed), 1);
+        assert!(matches!(listener.poll_accept(&waker), Poll::Ready(Ok(_))));
+
+        let (wake, waker) = observer(child);
+        let mut recv = Some(waker.clone());
+        let mut send = Some(waker.clone());
+        let mut connect = Some(waker);
+        child
+            .with_inner_mut(|state| {
+                state.recv_waker.register(&mut recv);
+                state.send_waker.register(&mut send);
+                state.connect_waker.register(&mut connect);
+                state.finish_tcp_receive();
+            })
+            .unwrap();
+        assert_eq!(wake.1.load(Ordering::Relaxed), 1);
+        child
+            .with_inner_mut(|state| state.end_tcp_connection(None))
+            .unwrap();
+        assert_eq!(wake.1.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn raw_delivery_and_udp_close_release_registry_before_wake() {
+        let runtime = runtime_fixture();
+        let raw = Socket::new_raw_in(runtime);
+        let (wake, waker) = observer(raw);
+        assert!(raw.poll_recv_raw_payload(&waker).is_pending());
+        let data = PacketPayload::try_single(packet_fixture_with_data(b"raw")).unwrap();
+        raw.deliver_raw_payload(NetIfId(1), data).unwrap();
+        assert_eq!(wake.1.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            raw.poll_recv_raw_payload(&waker),
+            Poll::Ready(Ok(_))
+        ));
+
+        let udp = Socket::new_udp_in(runtime);
+        let (wake, waker) = observer(udp);
+        let mut first = None;
+        let mut second = None;
+        assert!(udp.poll_recv_udp_payload(&mut first, &waker).is_pending());
+        assert!(udp.poll_recv_udp_payload(&mut second, &waker).is_pending());
+        udp.with_inner_mut(SocketState::mark_closed).unwrap();
+        assert_eq!(wake.1.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            udp.poll_recv_udp_payload(&mut first, &waker),
+            Poll::Ready(Err(EndpointError::NotConnected))
+        ));
     }
 }
 

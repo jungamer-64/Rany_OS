@@ -17,7 +17,7 @@ use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 
 use crate::net::datapath::mempool::PacketRef;
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId};
@@ -33,6 +33,22 @@ pub(crate) enum RuntimeCommand {
     Ingress(IngressCommand),
     Transport(TransportCommand),
     Control(ControlCommand),
+}
+
+impl RuntimeCommand {
+    /// Aggregate statistics lock peer stacks. Send/close use the socket and
+    /// TCB tables directly and may notify application tasks synchronously.
+    pub(super) fn dispatch_without_stack_guard(&self) -> bool {
+        matches!(
+            self,
+            Self::Control(
+                ControlCommand::GetInterfaceStats { .. }
+                    | ControlCommand::ListInterfaceStats { .. }
+            ) | Self::Transport(
+                TransportCommand::TcpDataReady { .. } | TransportCommand::CloseSocket { .. }
+            )
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -512,14 +528,14 @@ command_reply_payload!(Result<bool, alloc::string::String>, StringBool);
 
 struct CommandReplyEntry {
     value: Option<CommandReplyValue>,
-    waker: crate::sync::atomic_waker::AtomicWaker,
+    waker: Option<Waker>,
 }
 
 impl CommandReplyEntry {
     const fn new() -> Self {
         Self {
             value: None,
-            waker: crate::sync::atomic_waker::AtomicWaker::new(),
+            waker: None,
         }
     }
 }
@@ -551,46 +567,46 @@ impl CommandReplyRegistry {
         ticket: CommandReplyTicket<T>,
         cx: &mut Context<'_>,
     ) -> Poll<T> {
-        if let Ok(mut entries) = self.entries.lock() {
-            let value = entries
-                .get_mut(&ticket.id)
-                .and_then(|entry| entry.value.take());
-            if let Some(value) = value {
-                entries.remove(&ticket.id);
-                return Poll::Ready(take_reply_or_type_mismatch::<T>(value));
-            }
-
-            if let Some(entry) = entries.get_mut(&ticket.id) {
-                entry.waker.register(cx.waker());
-            }
-        }
-
-        if let Ok(mut entries) = self.entries.lock() {
-            let value = entries
-                .get_mut(&ticket.id)
-                .and_then(|entry| entry.value.take());
-            if let Some(value) = value {
-                entries.remove(&ticket.id);
-                return Poll::Ready(take_reply_or_type_mismatch::<T>(value));
-            }
-        }
-
-        Poll::Pending
+        // Readiness and registration share one lock. RawWaker clone/drop
+        // callbacks, like wake, may synchronously re-enter this registry.
+        let mut replacement = Some(cx.waker().clone());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = entries.get_mut(&ticket.id) else {
+            return Poll::Pending;
+        };
+        let Some(value) = entry.value.take() else {
+            core::mem::swap(&mut entry.waker, &mut replacement);
+            return Poll::Pending;
+        };
+        let retired = entries.remove(&ticket.id);
+        drop(entries);
+        drop(retired);
+        Poll::Ready(take_reply_or_type_mismatch::<T>(value))
     }
 
-    fn complete<T: CommandReplyPayload>(&self, ticket: CommandReplyTicket<T>, value: T) {
-        if let Ok(mut entries) = self.entries.lock()
-            && let Some(entry) = entries.get_mut(&ticket.id)
-        {
-            entry.value = Some(value.into_reply_value());
-            entry.waker.wake();
+    fn complete(&self, id: u64, value: CommandReplyValue) {
+        let (retired, waker) = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = entries.get_mut(&id) else {
+                return;
+            };
+            (entry.value.replace(value), entry.waker.take())
+        };
+        drop(retired);
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 
     fn unregister<T>(&self, ticket: CommandReplyTicket<T>) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.remove(&ticket.id);
-        }
+        // A cancelled reply can own a connection whose destructor calls
+        // back into the network stack. Retire the whole entry after unlock.
+        let retired = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ticket.id);
+        drop(retired);
     }
 }
 
@@ -636,12 +652,44 @@ impl<T> Drop for CommandFuture<T> {
     }
 }
 
+/// Keep ticket and payload paired until the dispatcher's stack guard is gone.
+/// Even a cancelled reply can run arbitrary cleanup (e.g. TCP handle drop).
+#[must_use]
+pub(crate) struct PendingReply {
+    runtime: NetRuntimeHandle,
+    id: u64,
+    value: CommandReplyValue,
+}
+
+impl PendingReply {
+    pub(super) fn new<T: CommandReplyPayload>(ticket: CommandReplyTicket<T>, value: T) -> Self {
+        Self {
+            runtime: ticket.runtime,
+            id: ticket.id,
+            value: value.into_reply_value(),
+        }
+    }
+
+    pub(super) fn publish(self) {
+        self.runtime
+            .context()
+            .command_replies
+            .complete(self.id, self.value);
+    }
+}
+
+impl core::fmt::Debug for PendingReply {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingReply")
+            .field("id", &self.id)
+            .field("kind", &self.value.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn complete_command<T: CommandReplyPayload>(ticket: CommandReplyTicket<T>, value: T) {
-    ticket
-        .runtime
-        .context()
-        .command_replies
-        .complete(ticket, value);
+    PendingReply::new(ticket, value).publish();
 }
 
 pub(crate) fn new_command_channel_in<T: CommandReplyPayload>(
@@ -1146,6 +1194,65 @@ impl CommandDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_waker_can_poll_the_same_ticket_after_publication() {
+        struct Reenter(CommandReplyTicket<bool>, AtomicUsize);
+
+        impl alloc::task::Wake for Reenter {
+            fn wake(self: Arc<Self>) {
+                let replies = &self.0.runtime.context().command_replies;
+                // Detect the regression without hanging on a recursive lock.
+                assert!(replies.entries.try_lock().is_ok());
+                let mut cx = Context::from_waker(Waker::noop());
+                assert_eq!(replies.poll(self.0, &mut cx), Poll::Ready(true));
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        let (ticket, mut reply) = new_command_channel_in::<bool>(runtime);
+        let observer = Arc::new(Reenter(ticket, AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&observer));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut reply).poll(&mut cx).is_pending());
+        complete_command(ticket, true);
+        assert_eq!(observer.1.load(Ordering::Relaxed), 1);
+        drop(reply);
+        complete_command(ticket, false);
+        assert_eq!(observer.1.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn reply_replacement_and_cancellation_release_wakers_after_unlock() {
+        struct Observer(NetRuntimeHandle, Arc<AtomicUsize>);
+
+        impl alloc::task::Wake for Observer {
+            fn wake(self: Arc<Self>) {
+                panic!("cancelled reply must not wake");
+            }
+        }
+
+        impl Drop for Observer {
+            fn drop(&mut self) {
+                assert!(self.0.context().command_replies.entries.try_lock().is_ok());
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let runtime = crate::net::runtime::context::tests::runtime_fixture();
+        let (ticket, mut reply) = new_command_channel_in::<bool>(runtime);
+        let drops = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let waker = Waker::from(Arc::new(Observer(runtime, Arc::clone(&drops))));
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut reply).poll(&mut cx).is_pending());
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        drop(reply);
+        complete_command(ticket, true);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn dhcp_probe_and_query_share_the_arp_ingress_stack() {

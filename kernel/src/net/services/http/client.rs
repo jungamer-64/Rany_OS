@@ -212,6 +212,11 @@ fn ensure_connection_close_header(req: &mut HttpRequest) {
 
 #[derive(Debug)]
 pub enum HttpClientError {
+    /// ExoShell's kernel-local diagnostic endpoint never falls back to TCP.
+    LocalAccessDenied(&'static str),
+    LocalServiceDisabled,
+    LocalServiceBusy,
+    LocalRequestTooLarge,
     DnsResolutionFailed,
     ConnectionFailed,
     InvalidUrl,
@@ -229,6 +234,12 @@ pub enum HttpClientError {
 impl core::fmt::Display for HttpClientError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::LocalAccessDenied(cap) => write!(f, "local diagnostics require {cap}"),
+            Self::LocalServiceDisabled => {
+                f.write_str("local diagnostics disabled; run net.http_start()")
+            }
+            Self::LocalServiceBusy => f.write_str("local diagnostics at capacity"),
+            Self::LocalRequestTooLarge => f.write_str("local diagnostic request too large"),
             Self::DnsResolutionFailed => f.write_str("DNS resolution failed"),
             Self::ConnectionFailed => f.write_str("TCP connection failed"),
             Self::InvalidUrl => f.write_str("invalid URL"),

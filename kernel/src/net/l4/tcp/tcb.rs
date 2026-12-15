@@ -1272,7 +1272,7 @@ impl TcbTable {
     /// drive persist probes. Never acquire a socket lock under the TCB lock:
     /// receive accounting takes those locks in the opposite order.
     fn schedule_pending_sends(&self, runtime: NetRuntimeHandle, current_tick: u64) {
-        use crate::net::l4::socket::lookup_socket_in;
+        use crate::net::l4::socket::{TcpSocketState, lookup_socket_in, unregister_socket_in};
         use crate::net::runtime::command::{
             RuntimeCommand, TransportCommand, try_enqueue_command_in,
         };
@@ -1292,36 +1292,77 @@ impl TcbTable {
                     )
                     .then(|| {
                         (
+                            bucket.key,
                             entry.socket_id,
-                            entry.effective_send_window() > 0
-                                || entry.zero_window_probe_due(current_tick),
+                            entry.effective_send_window() > 0,
+                            entry.zero_window_probe_due(current_tick),
                         )
                     })
                 })
                 .collect()
         };
-        for (socket_id, can_send) in candidates {
-            let pending = lookup_socket_in(runtime, socket_id)
-                .and_then(|socket| {
-                    socket.with_inner(|inner| {
-                        if inner.has_send_data() {
-                            can_send
-                        } else {
-                            inner.tcp_state()
-                                == Some(crate::net::l4::socket::TcpSocketState::Closing)
-                        }
+        let mut queue_full = false;
+        for (key, socket_id, can_send, probe) in candidates {
+            let Some(socket) = lookup_socket_in(runtime, socket_id) else {
+                continue;
+            };
+            // Socket Closing precedes the wire FIN. Only local failures in
+            // that interval count; a closed window is not such a failure.
+            let Some((pending, expired)) = socket.with_inner_mut(|inner| {
+                let data = inner.has_send_data();
+                if data && !can_send {
+                    inner.clear_close_failure();
+                }
+                let pending = if data {
+                    can_send || probe
+                } else {
+                    inner.tcp_state() == Some(TcpSocketState::Closing)
+                };
+                (pending, inner.close_failure_expired(current_tick))
+            }) else {
+                continue;
+            };
+            if expired {
+                // Recheck both owners under the same lock order as send.
+                // Never abort a replacement flow or an already admitted FIN.
+                let flow = self.lock_ingress(key.if_id, key.local, key.remote);
+                let removed = socket.with_inner(|inner| {
+                    if !inner.close_failure_expired(current_tick) {
+                        return None;
+                    }
+                    self.remove_matching(key.if_id, key.local, key.remote, |entry| {
+                        entry.socket_id == socket_id
+                            && matches!(
+                                entry.state.kind(),
+                                TcpConnectionState::Established | TcpConnectionState::CloseWait
+                            )
+                            && (!inner.has_send_data() || entry.effective_send_window() > 0)
                     })
-                })
-                .unwrap_or(false);
+                });
+                if let Some(Some(removed)) = removed {
+                    super::termination::abort_connection_in(runtime, removed);
+                    drop(flow);
+                    // Retained-handle operations can still have waiters.
+                    // Settle them outside the ingress and table locks.
+                    let _ = socket.with_inner_mut(|inner| {
+                        inner.end_tcp_connection(Some(EndpointError::Timeout))
+                    });
+                    let _ = unregister_socket_in(runtime, socket_id);
+                    continue;
+                }
+            }
             if pending
-                && try_enqueue_command_in(
-                    runtime,
-                    RuntimeCommand::Transport(TransportCommand::TcpDataReady { socket_id }),
-                )
-                .is_err()
+                && (queue_full
+                    || try_enqueue_command_in(
+                        runtime,
+                        RuntimeCommand::Transport(TransportCommand::TcpDataReady { socket_id }),
+                    )
+                    .is_err())
             {
-                // The next maintenance pass retries the still-owned data.
-                break;
+                // Keep scanning for expiring closes even when the queue is
+                // saturated. Do not let a busy earlier socket starve them.
+                queue_full = true;
+                let _ = socket.with_inner_mut(|inner| inner.record_close_failure());
             }
         }
     }
@@ -2761,15 +2802,10 @@ mod timer_tests {
             occupies_sequence_space: false,
         }
     }
-    fn establish(table: &TcbTable) {
+    fn establish_for(table: &TcbTable, socket_id: SocketId) {
         table
             .insert(TcpControlBlock::start_connect(
-                SocketId::from_raw(4),
-                LOCAL,
-                REMOTE,
-                9000,
-                false,
-                IF,
+                socket_id, LOCAL, REMOTE, 9000, false, IF,
             ))
             .unwrap();
         assert!(table.establish_from_syn_ack(
@@ -2780,6 +2816,134 @@ mod timer_tests {
             TcpHandshakeOptions::default()
         ));
     }
+
+    fn establish(table: &TcbTable) {
+        establish_for(table, SocketId::from_raw(4));
+    }
+
+    fn close_fixture(runtime: NetRuntimeHandle, with_data: bool) -> Socket {
+        use crate::net::l4::test_support::packet_fixture_with_data;
+        use kernel_api::resource::net::PacketPayload;
+
+        let socket = Socket::new_registered_tcp_in(runtime, TcpSocketState::Connected);
+        socket
+            .with_inner_mut(|inner| {
+                inner.local_addr = Some(LOCAL);
+                inner.remote_addr = Some(REMOTE);
+                if with_data {
+                    let payload = PacketPayload::try_single(packet_fixture_with_data(b"data"))
+                        .expect("fixture packet");
+                    assert!(inner.send_payload(payload).is_ok());
+                }
+            })
+            .unwrap();
+        establish_for(tcp_table_in(runtime), socket.socket_id());
+        socket
+    }
+
+    #[test]
+    fn rejected_close_and_failed_data_or_fin_admission_are_reclaimed() {
+        use crate::net::l4::tcp::TcpConnection;
+        use crate::net::runtime::command::{RuntimeCommand, TransportCommand};
+        use crate::net::runtime::command_handler::{EventHandleResult, drive_command_in};
+
+        for with_data in [false, true] {
+            let runtime = runtime_fixture();
+            let table = tcp_table_in(runtime);
+            let socket = close_fixture(runtime, with_data);
+            let cpu = runtime
+                .context()
+                .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
+                .unwrap();
+            cpu.command_queue.begin_drain();
+            // No retransmit queue: admission fails before consuming the
+            // queued bytes or FIN. Rejection must drive close inline.
+            let start = crate::time::get_uptime_ms();
+            TcpConnection::from_socket(socket).close();
+            let after = crate::time::get_uptime_ms();
+            assert!(cpu.command_queue.is_quiescent());
+            assert_eq!(
+                socket.with_inner(|inner| (
+                    inner.tcp_state(),
+                    inner.send_payload_bytes(),
+                    inner.close_failure_expired(start + 59_999),
+                    inner.close_failure_expired(after + 60_000),
+                )),
+                Some((
+                    Some(TcpSocketState::Closing),
+                    if with_data { 4 } else { 0 },
+                    false,
+                    true
+                ))
+            );
+            assert_eq!(
+                table.read(IF, LOCAL, REMOTE, |tcb| TcpControlBlockSnapshot::from(tcb)
+                    .snd_nxt),
+                Some(9001)
+            );
+            let retry = || {
+                RuntimeCommand::Transport(TransportCommand::TcpDataReady {
+                    socket_id: socket.socket_id(),
+                })
+            };
+            assert!(matches!(
+                drive_command_in(runtime, retry()),
+                EventHandleResult::ProtocolError(EndpointError::NotConnected)
+            ));
+            table.schedule_pending_sends(runtime, start + 59_999);
+            assert!(socket.is_tcp());
+            table.schedule_pending_sends(runtime, after + 60_000);
+            assert!(!socket.is_tcp());
+            assert!(
+                table
+                    .read_by_socket_id(socket.socket_id(), |_| ())
+                    .is_none()
+            );
+            assert!(matches!(
+                drive_command_in(runtime, retry()),
+                EventHandleResult::SocketNotFound(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn closing_zero_window_is_not_a_local_admission_failure() {
+        use crate::net::l4::tcp::TcpConnection;
+
+        let runtime = runtime_fixture();
+        let table = tcp_table_in(runtime);
+        let socket = close_fixture(runtime, true);
+        let now = crate::time::get_uptime_ms();
+        table
+            .record_ack_and_close_progress(
+                IF,
+                LOCAL,
+                REMOTE,
+                AckSegment {
+                    window: 0,
+                    ..standard_ack(9001)
+                },
+                now,
+            )
+            .unwrap();
+        TcpConnection::from_socket(socket).close();
+        // A prior local failure must not impose a deadline on peer persist.
+        socket
+            .with_inner_mut(|inner| inner.record_close_failure())
+            .unwrap();
+        for tick in [now + 120_000, now + 240_000] {
+            table.schedule_pending_sends(runtime, tick);
+            assert_eq!(
+                socket.with_inner(|inner| (inner.tcp_state(), inner.send_payload_bytes())),
+                Some((Some(TcpSocketState::Closing), 4))
+            );
+            assert_eq!(
+                table.read(IF, LOCAL, REMOTE, |tcb| tcb.state()),
+                Some(TcpConnectionState::Established)
+            );
+        }
+    }
+
     #[test]
     fn delayed_ack_uses_elapsed_milliseconds() {
         let runtime = runtime_fixture();

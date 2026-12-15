@@ -568,18 +568,15 @@ impl ExoShell {
             "netstat" => NetNamespace::netstat().await,
             "route" => {
                 if parts.len() > 1 {
-                    Self::dispatch_namespace_command(
-                        &["net", &format!("route_{}", parts[1])],
-                        "net",
-                    )
-                    .await
+                    self.dispatch_namespace_command(&["net", &format!("route_{}", parts[1])], "net")
+                        .await
                 } else {
                     NetNamespace::routes().await
                 }
             }
             "uname" => SysNamespace::info(),
             "free" => SysNamespace::memory(),
-            "net" => Self::dispatch_namespace_command(&parts, parts[0]).await,
+            "net" => self.dispatch_namespace_command(&parts, parts[0]).await,
             "uptime" => SysNamespace::time(),
             _ => {
                 return Err(format!(

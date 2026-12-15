@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 
@@ -158,55 +158,115 @@ pub(super) enum DeviceDeleteOutcome {
     },
 }
 
+// Only the spawned child inherits these pipes. Pipe I/O can block on either
+// platform, so isolate it on one worker with one outstanding request. A timeout
+// is terminal: the runner kills and reaps the child, closing both peer ends.
+enum Transfer {
+    Read,
+    Write(Vec<u8>),
+}
+
+struct Request {
+    transfer: Transfer,
+    done: SyncSender<io::Result<Vec<u8>>>,
+}
+
 pub(super) struct QmpClient {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    requests: SyncSender<Request>,
     events: VecDeque<Value>,
     next_command_id: u64,
 }
 
 impl QmpClient {
-    pub(super) fn connect(address: SocketAddr, deadline: Instant) -> Result<Self, QmpError> {
-        // LOOP_PROOF: mode=event; reason=Each bounded TCP connection attempt succeeds or stops retrying at the caller deadline.;
-        let stream = loop {
-            match TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
-                Ok(stream) => break stream,
-                Err(error) if Instant::now() < deadline => {
-                    let _ = error;
-                    thread::sleep(Duration::from_millis(25));
+    fn transport(
+        reader: impl Read + Send + 'static,
+        mut writer: impl Write + Send + 'static,
+    ) -> Result<Self, QmpError> {
+        let (requests, receiver) = mpsc::sync_channel::<Request>(1);
+        thread::Builder::new()
+            .name("qemu-qmp".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(reader);
+                for request in receiver {
+                    let result = match request.transfer {
+                        Transfer::Read => {
+                            let mut frame = Vec::new();
+                            reader
+                                .by_ref()
+                                .take(MAX_QMP_FRAME_BYTES as u64)
+                                .read_until(b'\n', &mut frame)
+                                .map(|_| frame)
+                        }
+                        Transfer::Write(bytes) => writer
+                            .write_all(&bytes)
+                            .and_then(|()| writer.flush())
+                            .map(|()| Vec::new()),
+                    };
+                    if request.done.send(result).is_err() {
+                        break;
+                    }
                 }
-                Err(error) => {
-                    return Err(QmpError::Io {
-                        operation: "connect",
-                        source: error,
-                    });
-                }
-            }
-        };
-        stream.set_nodelay(true).map_err(|source| QmpError::Io {
-            operation: "configure transport",
-            source,
-        })?;
-        let writer = stream.try_clone().map_err(|source| QmpError::Io {
-            operation: "clone transport",
-            source,
-        })?;
-        let mut client = Self {
-            reader: BufReader::new(stream),
-            writer,
+            })
+            .map_err(|source| QmpError::Io {
+                operation: "start pipe worker",
+                source,
+            })?;
+        Ok(Self {
+            requests,
             events: VecDeque::new(),
             next_command_id: 1,
-        };
+        })
+    }
 
-        let greeting = client.read_message(deadline, "greeting")?;
+    fn transfer(
+        &self,
+        transfer: Transfer,
+        deadline: Instant,
+        operation: &'static str,
+    ) -> Result<Vec<u8>, QmpError> {
+        if Instant::now() >= deadline {
+            return Err(QmpError::TimedOut { operation });
+        }
+        let (done, result) = mpsc::sync_channel(1);
+        let closed = || QmpError::Io {
+            operation,
+            source: io::Error::other("QMP pipe worker unavailable"),
+        };
+        self.requests
+            .try_send(Request { transfer, done })
+            .map_err(|_| closed())?;
+        result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                RecvTimeoutError::Timeout => QmpError::TimedOut { operation },
+                RecvTimeoutError::Disconnected => closed(),
+            })?
+            .map_err(|source| QmpError::Io { operation, source })
+    }
+
+    pub(super) fn connect(
+        child: &mut std::process::Child,
+        deadline: Instant,
+    ) -> Result<Self, QmpError> {
+        let (Some(reader), Some(writer)) = (child.stdout.take(), child.stdin.take()) else {
+            return Err(QmpError::Protocol {
+                operation: "connect",
+                detail: "QEMU was started without private QMP pipes".into(),
+            });
+        };
+        Self::transport(reader, writer)?.negotiate(deadline)
+    }
+
+    fn negotiate(mut self, deadline: Instant) -> Result<Self, QmpError> {
+        let greeting = self.read_message(deadline, "greeting")?;
         if !greeting.get("QMP").is_some_and(Value::is_object) {
             return Err(QmpError::Protocol {
                 operation: "greeting",
                 detail: String::from("message has no QMP greeting object").into_boxed_str(),
             });
         }
-        client.execute("qmp_capabilities", Map::new(), deadline)?;
-        Ok(client)
+        self.execute("qmp_capabilities", Map::new(), deadline)?;
+        Ok(self)
     }
 
     pub(super) fn query_hotpluggable_cpus(
@@ -279,17 +339,23 @@ impl QmpClient {
         arguments.insert("driver".into(), Value::String(driver.to_string()));
         arguments.insert("id".into(), Value::String(device_id.into()));
         self.execute("device_add", arguments, deadline)?;
-        let qom_path = self
-            .query_hotpluggable_cpus(deadline)?
-            .into_iter()
-            .find(|slot| {
-                slot.driver == driver && slot.properties == properties && slot.qom_path.is_some()
-            })
-            .and_then(|slot| slot.qom_path)
-            .ok_or_else(|| QmpError::Protocol {
+        // QEMU installs explicitly named x86 devices under /machine/peripheral.
+        // Topology properties alone are not an identity for the new device.
+        let qom_path = format!("/machine/peripheral/{device_id}").into_boxed_str();
+        let slots = self.query_hotpluggable_cpus(deadline)?;
+        let mut matching = slots
+            .iter()
+            .filter(|slot| slot.qom_path.as_ref() == Some(&qom_path));
+        if !matching
+            .next()
+            .is_some_and(|slot| slot.driver == driver && slot.properties == properties)
+            || matching.next().is_some()
+        {
+            return Err(QmpError::Protocol {
                 operation: "device_add",
-                detail: String::from("added CPU slot has no occupied QOM path").into_boxed_str(),
-            })?;
+                detail: format!("no unique matching CPU at {qom_path}").into_boxed_str(),
+            });
+        }
         Ok(HotpluggedCpu {
             device_id: Box::from(device_id),
             qom_path,
@@ -368,20 +434,12 @@ impl QmpClient {
             "arguments": arguments,
             "id": command_id,
         });
-        serde_json::to_writer(&mut self.writer, &command).map_err(|source| QmpError::Json {
+        let mut frame = serde_json::to_vec(&command).map_err(|source| QmpError::Json {
             operation: "encode command",
             source,
         })?;
-        self.writer
-            .write_all(b"\r\n")
-            .map_err(|source| QmpError::Io {
-                operation: "write command delimiter",
-                source,
-            })?;
-        self.writer.flush().map_err(|source| QmpError::Io {
-            operation: "flush command",
-            source,
-        })?;
+        frame.extend_from_slice(b"\r\n");
+        self.transfer(Transfer::Write(frame), deadline, "write command")?;
 
         // LOOP_PROOF: mode=event; reason=Each deadline-bound read delivers a queued event or the matching command response, and malformed responses or deadline expiry return an error.;
         loop {
@@ -442,46 +500,17 @@ impl QmpClient {
         deadline: Instant,
         operation: &'static str,
     ) -> Result<Value, QmpError> {
-        let mut frame = Vec::new();
-        // LOOP_PROOF: mode=event; reason=Each read consumes bytes within the frame limit or ends at the deadline, delimiter, or EOF.;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(QmpError::TimedOut { operation });
-            }
-            self.reader
-                .get_mut()
-                .set_read_timeout(Some(remaining))
-                .map_err(|source| QmpError::Io { operation, source })?;
-            let chunk = self
-                .reader
-                .fill_buf()
-                .map_err(|source| match source.kind() {
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-                        QmpError::TimedOut { operation }
-                    }
-                    _ => QmpError::Io { operation, source },
-                })?;
-            if chunk.is_empty() {
-                return Err(QmpError::Protocol {
-                    operation,
-                    detail: "transport closed before a complete message".into(),
-                });
-            }
-            let newline = chunk.iter().position(|&b| b == b'\n');
-            let take = newline.map_or(chunk.len(), |index| index + 1);
-            let available = MAX_QMP_FRAME_BYTES - frame.len();
-            if take > available || (take == available && newline.is_none()) {
-                return Err(QmpError::Protocol {
-                    operation,
-                    detail: "message exceeds the QMP frame limit".into(),
-                });
-            }
-            frame.extend_from_slice(&chunk[..take]);
-            self.reader.consume(take);
-            if newline.is_some() {
-                break;
-            }
+        let frame = self.transfer(Transfer::Read, deadline, operation)?;
+        if !frame.ends_with(b"\n") {
+            return Err(QmpError::Protocol {
+                operation,
+                detail: if frame.len() == MAX_QMP_FRAME_BYTES {
+                    "message exceeds the QMP frame limit"
+                } else {
+                    "transport closed before a complete message"
+                }
+                .into(),
+            });
         }
         let payload = frame
             .strip_suffix(b"\r\n")
@@ -568,26 +597,63 @@ fn qom_path_is_within(path: &str, parent: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::io::{PipeReader, PipeWriter, pipe};
+    use std::time::Duration;
 
-    fn connected_pair() -> (QmpClient, TcpStream) {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (peer, _) = listener.accept().unwrap();
+    fn connected_pair() -> (QmpClient, PipeWriter, PipeReader) {
+        let (reader, responses) = pipe().unwrap();
+        let (commands, writer) = pipe().unwrap();
         (
-            QmpClient {
-                reader: BufReader::new(writer.try_clone().unwrap()),
-                writer,
-                events: VecDeque::new(),
-                next_command_id: 1,
-            },
-            peer,
+            QmpClient::transport(reader, writer).unwrap(),
+            responses,
+            commands,
         )
     }
 
     #[test]
+    fn qmp_private_pipe_deadline_covers_greeting_and_prevents_late_writes() {
+        let (client, _responses, _commands) = connected_pair();
+        assert!(matches!(
+            client.negotiate(Instant::now() + Duration::from_millis(40)),
+            Err(QmpError::TimedOut {
+                operation: "greeting"
+            })
+        ));
+        let (mut client, _responses, mut commands) = connected_pair();
+        assert!(matches!(
+            client.execute("query-hotpluggable-cpus", Map::new(), Instant::now()),
+            Err(QmpError::TimedOut {
+                operation: "write command"
+            })
+        ));
+        drop(client);
+        let mut bytes = Vec::new();
+        commands.read_to_end(&mut bytes).unwrap();
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn qmp_rejects_unrelated_or_ambiguous_occupied_cpu_paths() {
+        let cpu = json!({"type":"cpu","props":{},"qom-path":"/machine/peripheral/new"});
+        let unrelated = json!({"type":"cpu","props":{},"qom-path":"/machine/peripheral/newer"});
+        for slots in [json!([unrelated]), json!([cpu, cpu])] {
+            let (mut client, mut responses, _commands) = connected_pair();
+            write_json(&mut responses, &json!({"return":{},"id":1}));
+            write_json(&mut responses, &json!({"return":slots,"id":2}));
+            let slot = HotpluggableCpu::decode(json!({"type":"cpu","props":{}})).unwrap();
+            assert!(matches!(
+                client.add_cpu_slot(slot, "new", Instant::now() + Duration::from_secs(2)),
+                Err(QmpError::Protocol {
+                    operation: "device_add",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
     fn qmp_frame_limit_includes_the_delimiter_and_preserves_the_next_frame() {
-        let (mut client, mut peer) = connected_pair();
+        let (mut client, mut peer, _commands) = connected_pair();
         let sender = thread::spawn(move || {
             let mut frame = b"{}".to_vec();
             frame.resize(MAX_QMP_FRAME_BYTES - 2, b' ');
@@ -613,9 +679,9 @@ mod tests {
     #[test]
     fn qmp_requires_a_complete_object_frame() {
         for payload in [b"{}".as_slice(), b"{}\n", b"[]\r\n"] {
-            let (mut client, mut peer) = connected_pair();
+            let (mut client, mut peer, _commands) = connected_pair();
             peer.write_all(payload).unwrap();
-            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            drop(peer);
             assert!(
                 client
                     .read_message(Instant::now() + Duration::from_secs(2), "test")
@@ -629,30 +695,33 @@ mod tests {
 
     #[test]
     fn pending_event_limit_applies_only_to_cpu_events() {
-        let (mut client, mut peer) = connected_pair();
-        for _ in 0..=MAX_PENDING_CPU_EVENTS {
-            write_json(&mut peer, &json!({"event":"RESET"}));
-        }
-        for _ in 0..MAX_PENDING_CPU_EVENTS {
+        let (mut client, mut peer, _commands) = connected_pair();
+        let sender = thread::spawn(move || {
+            for _ in 0..=MAX_PENDING_CPU_EVENTS {
+                write_json(&mut peer, &json!({"event":"RESET"}));
+            }
+            for _ in 0..MAX_PENDING_CPU_EVENTS {
+                write_json(&mut peer, &json!({"event":"DEVICE_DELETED"}));
+            }
+            write_json(&mut peer, &json!({"return":{}, "id":1}));
             write_json(&mut peer, &json!({"event":"DEVICE_DELETED"}));
-        }
-        write_json(&mut peer, &json!({"return":{}, "id":1}));
-        write_json(&mut peer, &json!({"event":"DEVICE_DELETED"}));
+        });
         let deadline = Instant::now() + Duration::from_secs(2);
         assert!(client.execute("first", Map::new(), deadline).is_ok());
         assert!(matches!(
             client.execute("second", Map::new(), deadline),
             Err(QmpError::Protocol { .. })
         ));
+        sender.join().unwrap();
     }
 
-    fn read_json(reader: &mut BufReader<TcpStream>) -> Value {
+    fn read_json(reader: &mut BufReader<PipeReader>) -> Value {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap()
     }
 
-    fn write_json(stream: &mut TcpStream, value: &Value) {
+    fn write_json(stream: &mut PipeWriter, value: &Value) {
         serde_json::to_writer(&mut *stream, value).unwrap();
         stream.write_all(b"\r\n").unwrap();
         stream.flush().unwrap();
@@ -660,15 +729,13 @@ mod tests {
 
     #[test]
     fn qmp_cpu_add_delete_transcript_preserves_slot_properties_and_waits_for_ack() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let address = listener.local_addr().unwrap();
+        let (client, mut stream, commands) = connected_pair();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
             write_json(
                 &mut stream,
                 &json!({"QMP":{"version":{"qemu":{"major":8,"minor":2,"micro":2},"package":""},"capabilities":[]}}),
             );
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut reader = BufReader::new(commands);
 
             let capabilities = read_json(&mut reader);
             assert_eq!(capabilities["execute"], "qmp_capabilities");
@@ -723,13 +790,14 @@ mod tests {
                 &mut stream,
                 &json!({"return":[
                     {"type":"qemu64-x86_64-cpu","props":{"socket-id":0,"core-id":0,"thread-id":0},"qom-path":"/machine/unattached/device[0]"},
+                    {"type":"qemu64-x86_64-cpu","props":{"socket-id":1,"core-id":0,"thread-id":0},"qom-path":"/machine/peripheral/other"},
                     {"type":"qemu64-x86_64-cpu","props":{"socket-id":1,"core-id":0,"thread-id":0},"qom-path":"/machine/peripheral/cpu-hotplug-2"}
                 ],"id":query_after_readd["id"]}),
             );
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut client = QmpClient::connect(address, deadline).unwrap();
+        let mut client = client.negotiate(deadline).unwrap();
         let cpu = client
             .add_available_cpu("cpu-hotplug-1", 0, deadline)
             .unwrap();
@@ -741,6 +809,10 @@ mod tests {
             DeviceDeleteOutcome::Deleted
         );
         let readded = client.readd_cpu(&cpu, "cpu-hotplug-2", deadline).unwrap();
+        assert_eq!(
+            readded.qom_path.as_ref(),
+            "/machine/peripheral/cpu-hotplug-2"
+        );
         assert_eq!(readded.properties, cpu.properties);
         assert_eq!(readded.driver, cpu.driver);
         server.join().unwrap();
@@ -748,15 +820,13 @@ mod tests {
 
     #[test]
     fn qmp_selects_available_cpu_by_sorted_topology_coordinate() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let address = listener.local_addr().unwrap();
+        let (client, mut stream, commands) = connected_pair();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
             write_json(
                 &mut stream,
                 &json!({"QMP":{"version":{"qemu":{"major":8,"minor":2,"micro":2},"package":""},"capabilities":[]}}),
             );
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut reader = BufReader::new(commands);
             let capabilities = read_json(&mut reader);
             write_json(&mut stream, &json!({"return":{},"id":capabilities["id"]}));
 
@@ -785,7 +855,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut client = QmpClient::connect(address, deadline).unwrap();
+        let mut client = client.negotiate(deadline).unwrap();
         let cpu = client
             .add_available_cpu("cpu-hotplug-sparse", 1, deadline)
             .unwrap();
@@ -795,15 +865,13 @@ mod tests {
 
     #[test]
     fn qmp_reports_guest_rejection_as_delete_outcome() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let address = listener.local_addr().unwrap();
+        let (client, mut stream, commands) = connected_pair();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
             write_json(
                 &mut stream,
                 &json!({"QMP":{"version":{"qemu":{"major":8,"minor":2,"micro":2},"package":""},"capabilities":[]}}),
             );
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut reader = BufReader::new(commands);
             let capabilities = read_json(&mut reader);
             write_json(&mut stream, &json!({"return":{},"id":capabilities["id"]}));
             let delete = read_json(&mut reader);
@@ -815,7 +883,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut client = QmpClient::connect(address, deadline).unwrap();
+        let mut client = client.negotiate(deadline).unwrap();
         let cpu = HotpluggedCpu {
             device_id: Box::from("cpu-hotplug-1"),
             qom_path: Box::from("/machine/peripheral/cpu-hotplug-1"),

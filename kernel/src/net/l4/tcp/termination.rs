@@ -162,7 +162,7 @@ pub(crate) fn close_listener_in(runtime: NetRuntimeHandle, socket_id: SocketId) 
                 if inner.tcp().is_some() {
                     let _ = inner.set_tcp_state(TcpSocketState::Closed);
                 }
-                inner.accept_waker.wake();
+                inner.accept_waker.request_wake();
                 queued
             })
         })

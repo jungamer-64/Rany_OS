@@ -9,12 +9,11 @@ use core::ops::{Deref, DerefMut};
 use core::task::Waker;
 
 use crate::net::l3::igmp::MAX_MULTICAST_GROUPS;
-use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l4::tcp::TcpStats;
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId, SocketResult};
+use crate::net::l4::udp::UdpMulticastGroup;
 use crate::net::runtime::manager::NetIfId;
 use crate::net::types::InterfaceScope;
-use crate::sync::atomic_waker::AtomicWaker;
 use kernel_api::resource::net::{PacketByteCount, PacketPayload, PacketPayloadFront};
 
 /// Application-visible state of a TCP socket.
@@ -76,6 +75,34 @@ pub(crate) enum RawSocketState {
     Closed,
 }
 
+/// The socket lock serializes checking readiness and registering a waiter.
+/// No executor callback (including clone and drop) may run under that lock.
+#[derive(Default)]
+pub(crate) struct SocketWaiter {
+    registered: Option<Waker>,
+    requested: bool,
+}
+
+impl SocketWaiter {
+    /// The caller clones before locking and drops the displaced waker after
+    /// unlocking. No wake is lost because the readiness check is serialized.
+    pub(crate) fn register(&mut self, replacement: &mut Option<Waker>) {
+        core::mem::swap(&mut self.registered, replacement);
+    }
+
+    pub(crate) fn request_wake(&mut self) {
+        self.requested = true;
+    }
+
+    pub(super) fn take_requested(&mut self) -> Option<Waker> {
+        if core::mem::take(&mut self.requested) {
+            self.registered.take()
+        } else {
+            None
+        }
+    }
+}
+
 pub(crate) struct SocketCommon {
     pub local_addr: Option<EndpointAddr>,
     pub remote_addr: Option<EndpointAddr>,
@@ -83,10 +110,10 @@ pub(crate) struct SocketCommon {
     pub recv_buffer_limit: usize,
     pub send_buffer_limit: usize,
     pub last_error: Option<EndpointError>,
-    pub recv_waker: AtomicWaker,
-    pub send_waker: AtomicWaker,
-    pub connect_waker: AtomicWaker,
-    pub accept_waker: AtomicWaker,
+    pub recv_waker: SocketWaiter,
+    pub send_waker: SocketWaiter,
+    pub connect_waker: SocketWaiter,
+    pub accept_waker: SocketWaiter,
     pub priority: u8,
 }
 
@@ -101,10 +128,10 @@ impl SocketCommon {
             recv_buffer_limit: Self::MAX_BUFFER_SIZE,
             send_buffer_limit: Self::MAX_BUFFER_SIZE,
             last_error: None,
-            recv_waker: AtomicWaker::new(),
-            send_waker: AtomicWaker::new(),
-            connect_waker: AtomicWaker::new(),
-            accept_waker: AtomicWaker::new(),
+            recv_waker: SocketWaiter::default(),
+            send_waker: SocketWaiter::default(),
+            connect_waker: SocketWaiter::default(),
+            accept_waker: SocketWaiter::default(),
             priority: 0,
         }
     }
@@ -118,6 +145,9 @@ enum TcpReceiveState {
 
 pub(crate) struct TcpSocketEntry {
     pub state: TcpSocketState,
+    // Set only by a local admission failure while draining a released
+    // socket, never by flow control or by an unacknowledged segment.
+    close_failure_since_ms: Option<u64>,
     pub accept_queue: VecDeque<SocketId>,
     pub accept_backlog: usize,
     pub recv_payload_queue: VecDeque<QueuedPayload>,
@@ -300,6 +330,7 @@ impl TcpSocketEntry {
     pub fn new(state: TcpSocketState) -> Self {
         Self {
             state,
+            close_failure_since_ms: None,
             accept_queue: VecDeque::with_capacity(Self::DEFAULT_BACKLOG),
             accept_backlog: Self::DEFAULT_BACKLOG,
             recv_payload_queue: VecDeque::new(),
@@ -333,12 +364,12 @@ pub(super) struct UdpWaiters {
 }
 
 impl UdpWaiters {
-    pub(super) fn cancel(&mut self, id: UdpWaiterId) {
+    pub(super) fn cancel(&mut self, id: UdpWaiterId) -> Option<Waker> {
         if self.first.as_ref().is_some_and(|(key, _)| *key == id) {
-            self.first = self.others.pop();
-        } else if let Some(index) = self.others.iter().position(|(key, _)| *key == id) {
-            self.others.swap_remove(index);
+            return core::mem::replace(&mut self.first, self.others.pop()).map(|(_, waker)| waker);
         }
+        let index = self.others.iter().position(|(key, _)| *key == id)?;
+        Some(self.others.swap_remove(index).1)
     }
 
     pub(super) fn wake(self) {
@@ -351,7 +382,7 @@ impl UdpWaiters {
 pub(crate) struct UdpSocketEntry {
     pub state: UdpSocketState,
     // Sole receive authority, read under this socket's lock on every CPU.
-    multicast: Vec<(NetIfId, Ipv4Address)>,
+    multicast: Vec<(NetIfId, UdpMulticastGroup)>,
     pub pending_packets: VecDeque<ReceivedDatagram>,
     pub(super) waiters: UdpWaiters,
     next_waiter: u64,
@@ -360,20 +391,23 @@ pub(crate) struct UdpSocketEntry {
 }
 
 impl UdpSocketEntry {
-    pub(super) fn register(&mut self, waker: &Waker) -> SocketResult<UdpWaiterId> {
+    pub(super) fn register(&mut self, waker: &mut Option<Waker>) -> SocketResult<UdpWaiterId> {
         let id = UdpWaiterId(self.next_waiter);
         self.next_waiter = self
             .next_waiter
             .checked_add(1)
             .ok_or(EndpointError::ResourceExhausted)?;
-        if self.waiters.first.is_none() {
-            self.waiters.first = Some((id, waker.clone()));
-        } else {
+        if self.waiters.first.is_some() {
             self.waiters
                 .others
                 .try_reserve(1)
                 .map_err(|_| EndpointError::ResourceExhausted)?;
-            self.waiters.others.push((id, waker.clone()));
+        }
+        let waker = waker.take().expect("UDP poll supplies one waker");
+        if self.waiters.first.is_none() {
+            self.waiters.first = Some((id, waker));
+        } else {
+            self.waiters.others.push((id, waker));
         }
         Ok(id)
     }
@@ -431,8 +465,6 @@ impl DerefMut for SocketState {
 }
 
 impl SocketState {
-    pub const DEFAULT_BACKLOG: usize = TcpSocketEntry::DEFAULT_BACKLOG;
-
     pub fn new_tcp(state: TcpSocketState) -> Self {
         Self {
             common: SocketCommon::new(),
@@ -557,7 +589,7 @@ impl SocketState {
     pub(crate) fn finish_tcp_receive(&mut self) {
         if let Some(tcp) = self.tcp_mut() {
             tcp.receive = TcpReceiveState::PeerFinished;
-            self.recv_waker.wake();
+            self.recv_waker.request_wake();
         }
     }
 
@@ -573,13 +605,18 @@ impl SocketState {
         matches!(self.udp_state(), Some(UdpSocketState::Bound))
     }
 
-    pub(crate) fn is_multicast_member(&self, if_id: NetIfId, group: Ipv4Address) -> bool {
+    pub(crate) fn is_multicast_member(
+        &self,
+        if_id: NetIfId,
+        group: impl Into<UdpMulticastGroup>,
+    ) -> bool {
         self.is_udp_bound()
             && self.scope.matches_if(if_id)
             && self.multicast_link(group) == Some(if_id)
     }
 
-    pub(crate) fn multicast_link(&self, group: Ipv4Address) -> Option<NetIfId> {
+    pub(crate) fn multicast_link(&self, group: impl Into<UdpMulticastGroup>) -> Option<NetIfId> {
+        let group = group.into();
         self.udp()?
             .multicast
             .iter()
@@ -591,7 +628,7 @@ impl SocketState {
     pub(crate) fn admit_multicast(
         &mut self,
         if_id: NetIfId,
-        group: Ipv4Address,
+        group: impl Into<UdpMulticastGroup>,
         admit: impl FnOnce() -> bool,
     ) -> bool {
         let Some(udp) = self.udp_mut() else {
@@ -603,11 +640,16 @@ impl SocketState {
         {
             return false;
         }
-        udp.multicast.push((if_id, group));
+        udp.multicast.push((if_id, group.into()));
         true
     }
 
-    pub(crate) fn revoke_multicast(&mut self, if_id: NetIfId, group: Ipv4Address) -> bool {
+    pub(crate) fn revoke_multicast(
+        &mut self,
+        if_id: NetIfId,
+        group: impl Into<UdpMulticastGroup>,
+    ) -> bool {
+        let group = group.into();
         let Some(udp) = self.udp_mut() else {
             return false;
         };
@@ -626,7 +668,11 @@ impl SocketState {
         let Some(udp) = self.udp_mut() else {
             return false;
         };
-        let subscribed = !udp.multicast.is_empty();
+        // Only IGMP memberships have a stack-side reverse index to reap.
+        let subscribed = udp
+            .multicast
+            .iter()
+            .any(|(_, group)| matches!(group, UdpMulticastGroup::V4(_)));
         udp.multicast.clear();
         subscribed
     }
@@ -648,7 +694,7 @@ impl SocketState {
             SocketEntry::Udp(udp) => {
                 udp.state = UdpSocketState::Closed;
                 udp.pending_packets.clear();
-                core::mem::take(&mut udp.waiters).wake();
+                // The registry drains waiters only after publishing Closed.
             }
             SocketEntry::Raw(raw) => {
                 raw.state = RawSocketState::Closed;
@@ -675,6 +721,33 @@ impl SocketState {
         }
     }
 
+    /// Bound local failures before data/FIN admission. Repeated failures
+    /// cannot postpone expiry. A successful admission restarts the budget.
+    pub(crate) fn record_close_failure(&mut self) {
+        if let Some(tcp) = self.tcp_mut()
+            && tcp.state == TcpSocketState::Closing
+        {
+            tcp.close_failure_since_ms
+                .get_or_insert_with(crate::time::get_uptime_ms);
+        }
+    }
+
+    pub(crate) fn clear_close_failure(&mut self) {
+        if let Some(tcp) = self.tcp_mut() {
+            tcp.close_failure_since_ms = None;
+        }
+    }
+
+    pub(crate) fn close_failure_expired(&self, now_ms: u64) -> bool {
+        const CLOSE_ADMISSION_TIMEOUT_MS: u64 = 60_000;
+        self.tcp().is_some_and(|tcp| {
+            tcp.state == TcpSocketState::Closing
+                && tcp
+                    .close_failure_since_ms
+                    .is_some_and(|since| now_ms.saturating_sub(since) >= CLOSE_ADMISSION_TIMEOUT_MS)
+        })
+    }
+
     /// Record that the TCB of this socket's connection ended. A handle-owned
     /// connection observes `error` and the closed state on its next operation;
     /// all waiters are woken.
@@ -694,9 +767,9 @@ impl SocketState {
             Some(TcpSocketState::Closed) => TcpConnectionEnd::HandleOwned,
         };
         self.mark_closed();
-        self.recv_waker.wake();
-        self.send_waker.wake();
-        self.connect_waker.wake();
+        self.recv_waker.request_wake();
+        self.send_waker.request_wake();
+        self.connect_waker.request_wake();
         end
     }
 
@@ -759,7 +832,7 @@ impl SocketState {
         Self::trim_empty_payloads(&mut tcp.recv_payload_queue);
 
         if payload.total_len() > 0 {
-            self.send_waker.wake();
+            self.send_waker.request_wake();
         }
 
         Some(payload)

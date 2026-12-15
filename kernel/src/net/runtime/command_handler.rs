@@ -36,7 +36,19 @@ impl RuntimeCommandHandler {
         Self
     }
 
+    /// Synchronous callers without a shared stack guard publish immediately.
     pub(crate) fn dispatch(
+        &self,
+        runtime: NetRuntimeHandle,
+        event: RuntimeCommand,
+        stack: Option<&mut NetworkStack>,
+    ) -> EventHandleResult {
+        self.dispatch_deferred(runtime, event, stack)
+            .publish_reply()
+    }
+
+    #[must_use]
+    pub(super) fn dispatch_deferred(
         &self,
         runtime: NetRuntimeHandle,
         event: RuntimeCommand,
@@ -163,13 +175,19 @@ pub(crate) fn drive_command_in(
     runtime: NetRuntimeHandle,
     command: RuntimeCommand,
 ) -> EventHandleResult {
+    if command.dispatch_without_stack_guard() {
+        // A rejected send/close may already be running in a stack callback.
+        return RuntimeCommandHandler::new().dispatch(runtime, command, None);
+    }
     let stack = crate::net::runtime::stack::stack_in(runtime).ok();
     let mut guard = stack.as_deref().and_then(|stack| stack.lock().ok());
-    RuntimeCommandHandler::new().dispatch(
+    let result = RuntimeCommandHandler::new().dispatch_deferred(
         runtime,
         command,
         guard.as_deref_mut().and_then(Option::as_mut),
-    )
+    );
+    drop(guard);
+    result.publish_reply()
 }
 
 /// ネットワークイベント処理の初期化

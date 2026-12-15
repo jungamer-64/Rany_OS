@@ -1706,14 +1706,57 @@ impl NetNamespace {
         }
     }
 
+    // Check before parsing URLs, allocating bodies, or resolving names. An
+    // elevated evaluator cannot stand in for a missing or unprivileged task.
+    fn require_http_access(
+        method: &str,
+        shell: &crate::security::CapabilitySet,
+    ) -> Result<(), ExoValue<'static>> {
+        let check = |caps: &crate::security::CapabilitySet| {
+            if !caps.has_capability(CAP_NET_ADMIN) {
+                return Err(ExoValue::Error(format!(
+                    "Permission denied: net.{method} requires CAP_NET_ADMIN"
+                )));
+            }
+            if method == "http_start" && !caps.has_capability(CAP_NET_BIND) {
+                return Err(ExoValue::Error(String::from(
+                    "Permission denied: net.http_start requires CAP_NET_BIND",
+                )));
+            }
+            Ok(())
+        };
+        check(shell)?;
+        let task = crate::cpu::CurrentCpu::acquire()
+            .and_then(|cpu| cpu.execution())
+            .ok_or_else(|| {
+                ExoValue::Error(format!(
+                    "Permission denied: net.{method} requires a running task"
+                ))
+            })?;
+        check(&task.caps)?;
+        // Admission snapshots outlive domain revocation or termination.
+        // Consult the same live authority that admitted this execution.
+        let live = crate::domain::domain_security_handle(task.domain).map_err(|_| {
+            ExoValue::Error(format!(
+                "Permission denied: net.{method} requires a live domain"
+            ))
+        })?;
+        check(&live.caps)?;
+        if method == "http_start" {
+            // Preserve the existing, separate service activation grant.
+            check(&manager().get_capabilities(task.domain.as_u64()))?;
+        }
+        Ok(())
+    }
+
     async fn http_exchange(
         request: crate::net::services::http::types::HttpRequest,
         timeout: Option<&ExoValue<'static>>,
+        caps: &crate::security::CapabilitySet,
     ) -> ExoValue<'static> {
         const PREVIEW_LIMIT: usize = 4096;
-        let mut client = crate::net::services::http::client::HttpClient::new(
-            crate::net::runtime::default_runtime(),
-        );
+        let runtime = crate::net::runtime::default_runtime();
+        let mut client = crate::net::services::http::client::HttpClient::new(runtime);
         match timeout {
             None => {}
             Some(ExoValue::Int(ms)) if *ms > 0 => client = client.with_timeout(*ms as u64),
@@ -1721,7 +1764,12 @@ impl NetNamespace {
                 return ExoValue::Error(String::from("timeout_ms must be a positive integer"));
             }
         }
-        let response = match client.send(request).await {
+        let result = if crate::net::services::http::server::is_local_uri(&request.uri) {
+            crate::net::services::http::server::local_exchange(runtime, request, caps)
+        } else {
+            client.send(request).await
+        };
+        let response = match result {
             Ok(response) => response,
             Err(e) => return ExoValue::Error(format!("HTTP request failed: {}", e)),
         };
@@ -1767,10 +1815,13 @@ impl NetNamespace {
         ExoValue::Map(map)
     }
 
-    /// HTTP(S) GET を実行する。HTTPS は内蔵 root store で検証する。
+    /// HTTP(S) GET を実行する（CAP_NET_ADMIN）。HTTPS は内蔵 root store で検証する。
     ///
     /// usage: net.http_get(url [, timeout_ms])
-    pub async fn http_get(args: &[ExoValue<'static>]) -> ExoValue<'static> {
+    async fn http_get(
+        args: &[ExoValue<'static>],
+        caps: &crate::security::CapabilitySet,
+    ) -> ExoValue<'static> {
         let url = match args.first() {
             Some(ExoValue::String(url)) => url.as_ref(),
             _ => return ExoValue::Error(String::from("usage: net.http_get(url [, timeout_ms])")),
@@ -1778,13 +1829,16 @@ impl NetNamespace {
         let Some(request) = crate::net::services::http::types::HttpRequest::get(url) else {
             return ExoValue::Error(String::from("invalid absolute http(s) URL"));
         };
-        Self::http_exchange(request, args.get(1)).await
+        Self::http_exchange(request, args.get(1), caps).await
     }
 
-    /// HTTP(S) POST を実行する。
+    /// HTTP(S) POST を実行する（CAP_NET_ADMIN）。
     ///
     /// usage: net.http_post(url, body [, content_type [, timeout_ms]])
-    pub async fn http_post(args: &[ExoValue<'static>]) -> ExoValue<'static> {
+    async fn http_post(
+        args: &[ExoValue<'static>],
+        caps: &crate::security::CapabilitySet,
+    ) -> ExoValue<'static> {
         let (Some(ExoValue::String(url)), Some(ExoValue::String(body))) =
             (args.first(), args.get(1))
         else {
@@ -1797,6 +1851,16 @@ impl NetNamespace {
             Some(ExoValue::String(value)) => value.as_ref(),
             Some(_) => return ExoValue::Error(String::from("content_type must be a string")),
         };
+        let Some(request) = crate::net::services::http::types::HttpRequest::post(url.as_ref())
+            .and_then(|request| request.header("Content-Type", content_type))
+        else {
+            return ExoValue::Error(String::from("invalid URL or Content-Type"));
+        };
+        if crate::net::services::http::server::is_local_uri(&request.uri)
+            && body.len() > crate::net::services::http::server::MAX_LOCAL_BODY_BYTES
+        {
+            return ExoValue::Error(String::from("local HTTP request body too large"));
+        }
         let Some(mut writer) = crate::net::payload::GeneratedPacketWriter::new(
             body.len(),
             kernel_api::resource::net::DEFAULT_PACKET_HEADROOM,
@@ -1809,38 +1873,29 @@ impl NetNamespace {
         else {
             return ExoValue::Error(String::from("request body allocation failed"));
         };
-        let Some(request) = crate::net::services::http::types::HttpRequest::post(url.as_ref())
-            .and_then(|request| request.header("Content-Type", content_type))
-            .and_then(|request| request.body_payload(payload))
-        else {
-            return ExoValue::Error(String::from("invalid URL or Content-Type"));
+        let Some(request) = request.body_payload(payload) else {
+            return ExoValue::Error(String::from("invalid HTTP body"));
         };
-        Self::http_exchange(request, args.get(3)).await
+        Self::http_exchange(request, args.get(3), caps).await
     }
 
-    /// host HTTP service（0.0.0.0:80）を起動する（CAP_NET_ADMIN + CAP_NET_BIND）
-    pub async fn http_start() -> ExoValue<'static> {
-        if let Err(e) = Self::require_net_admin("net.http_start") {
-            return e;
-        }
-        if !manager().has_capability(Self::current_domain_id(), CAP_NET_BIND) {
-            return ExoValue::Error(String::from(
-                "Permission denied: net.http_start requires CAP_NET_BIND",
-            ));
-        }
-        match crate::net::services::http::server::start_once(crate::net::runtime::default_runtime())
-        {
-            Ok(()) => ExoValue::Bool(true),
-            Err(e) => ExoValue::Error(format!("HTTP service could not be scheduled: {:?}", e)),
-        }
+    /// カーネル内の HTTP 診断を有効にする。TCP 待受は行わない。
+    fn http_start() -> ExoValue<'static> {
+        crate::net::services::http::server::start_once(crate::net::runtime::default_runtime());
+        ExoValue::Bool(true)
     }
 
-    /// host HTTP service の状態
-    pub async fn http_status() -> ExoValue<'static> {
+    /// カーネル内の HTTP 診断の状態
+    fn http_status() -> ExoValue<'static> {
         let stats =
             crate::net::services::http::server::stats_in(crate::net::runtime::default_runtime());
         let mut map = BTreeMap::new();
         map.insert(String::from("running"), ExoValue::Bool(stats.running));
+        map.insert(
+            String::from("endpoint"),
+            ExoValue::String(Cow::Borrowed("http://127.0.0.1:80")),
+        );
+        map.insert(String::from("tcp_listener"), ExoValue::Bool(false));
         map.insert(
             String::from("active_connections"),
             ExoValue::Int(i64::from(stats.active_connections)),
@@ -1978,9 +2033,17 @@ impl ShellNamespace for NetNamespace {
         &'a self,
         method: &'a str,
         _args: &'a [ExoValue<'static>],
-        _caps: &'a crate::security::CapabilitySet,
+        caps: &'a crate::security::CapabilitySet,
     ) -> BoxFuture<'a, ExoValue<'static>> {
         Box::pin(async move {
+            if matches!(
+                method,
+                "http_get" | "http_post" | "http_start" | "http_status"
+            ) {
+                if let Err(error) = Self::require_http_access(method, caps) {
+                    return error;
+                }
+            }
             match method {
                 "config" => Self::config(_args).await,
                 "stats" => Self::stats(_args).await,
@@ -2033,10 +2096,10 @@ impl ShellNamespace for NetNamespace {
                 "dns_stats" => Self::dns_stats().await,
                 "mdns_hosts" => Self::mdns_hosts().await,
                 // HTTP
-                "http_get" => Self::http_get(_args).await,
-                "http_post" => Self::http_post(_args).await,
-                "http_start" => Self::http_start().await,
-                "http_status" => Self::http_status().await,
+                "http_get" => Self::http_get(_args, caps).await,
+                "http_post" => Self::http_post(_args, caps).await,
+                "http_start" => Self::http_start(),
+                "http_status" => Self::http_status(),
                 // 時刻同期
                 "ntp_sync" => Self::ntp_sync(_args).await,
                 // 診断
@@ -2058,5 +2121,58 @@ impl ShellNamespace for NetNamespace {
                 )),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod http_access_tests {
+    use super::*;
+    use crate::security::CapabilitySet;
+    use core::task::{Context, Poll, Waker};
+
+    #[test]
+    fn local_post_limit_is_checked_before_packet_allocation() {
+        let bytes = crate::net::services::http::server::MAX_LOCAL_BODY_BYTES + 1;
+        let args = [
+            ExoValue::String(Cow::Borrowed("http://127.0.0.1:80/")),
+            ExoValue::String(Cow::Owned("a".repeat(bytes))),
+        ];
+        let caps = CapabilitySet::full();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut post = core::pin::pin!(NetNamespace::http_post(&args, &caps));
+        assert!(matches!(
+            core::future::Future::poll(post.as_mut(), &mut cx),
+            Poll::Ready(ExoValue::Error(message)) if message.contains("too large")
+        ));
+    }
+
+    #[cfg(not(target_os = "none"))]
+    #[test]
+    fn unrestricted_shell_still_needs_a_running_task() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let caps = CapabilitySet::full();
+        for method in ["http_get", "http_post", "http_start", "http_status"] {
+            assert!(matches!(
+                NetNamespace.call(method, &[], &caps).as_mut().poll(&mut cx),
+                Poll::Ready(ExoValue::Error(message)) if message.contains("running task")
+            ));
+        }
+    }
+
+    #[test]
+    fn restricted_shell_denies_http_before_parsing_or_io() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let bind_only = CapabilitySet::with_permitted(CAP_NET_BIND);
+        for method in ["http_get", "http_post", "http_start", "http_status"] {
+            assert!(matches!(
+                NetNamespace.call(method, &[], &bind_only).as_mut().poll(&mut cx),
+                Poll::Ready(ExoValue::Error(message)) if message.contains("CAP_NET_ADMIN")
+            ));
+        }
+        let admin_only = CapabilitySet::with_permitted(CAP_NET_ADMIN);
+        assert!(matches!(
+            NetNamespace.call("http_start", &[], &admin_only).as_mut().poll(&mut cx),
+            Poll::Ready(ExoValue::Error(message)) if message.contains("CAP_NET_BIND")
+        ));
     }
 }

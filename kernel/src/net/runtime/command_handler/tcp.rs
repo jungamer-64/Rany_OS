@@ -26,22 +26,20 @@ impl RuntimeCommandHandler {
         };
         let tcb_table = tcp_table_in(runtime);
 
-        let (local, remote) = match socket.with_inner(|inner| {
-            let Some(local) = inner.local_addr else {
-                return Err(EndpointError::NotConnected);
-            };
-            let Some(remote) = inner.remote_addr else {
-                return Err(EndpointError::NotConnected);
-            };
-            Ok((local, remote))
+        let (local, remote) = match socket.with_inner_mut(|inner| {
+            inner
+                .local_addr
+                .zip(inner.remote_addr)
+                .ok_or(EndpointError::NotConnected)
+                .inspect_err(|_| inner.record_close_failure())
         }) {
             Some(Ok(pair)) => pair,
             Some(Err(err)) => return EventHandleResult::ProtocolError(err),
             None => return EventHandleResult::SocketNotFound(fd),
         };
 
-        // A concurrent writer may append while this command owns the stack
-        // guard. Only the bytes observed at entry belong to this batch.
+        // A concurrent writer may append between socket guards. Only the
+        // bytes observed at entry belong to this batch.
         let mut remaining = socket
             .with_inner(|inner| inner.send_payload_bytes())
             .unwrap_or(0);
@@ -108,11 +106,11 @@ impl RuntimeCommandHandler {
                     remote,
                     seq,
                     || {
-                        let Some(payload) =
-                            inner.take_send_segment_window(len, max_payload_segments)
-                        else {
-                            return Ok(None);
-                        };
+                        // All lengths are positive under this same guard:
+                        // no window here means a local allocation/split failure.
+                        let payload = inner
+                            .take_send_segment_window(len, max_payload_segments)
+                            .ok_or(EndpointError::ResourceExhausted)?;
                         let data_len = payload.total_len() as u32;
                         match builder
                             .payload_packet(payload)
@@ -127,16 +125,19 @@ impl RuntimeCommandHandler {
                             }
                         }
                     },
-                )?;
+                )
+                .inspect_err(|_| inner.record_close_failure())?;
                 let Some(data_len) = admitted else {
                     return Ok(None);
                 };
                 // The retransmit queue owns these bytes now. The first
                 // transmission may fail without losing the segment.
                 if !tcb_table.mark_payload_sent(tcb.if_id, local, remote, data_len, probe) {
+                    inner.record_close_failure();
                     return Err(EndpointError::NotConnected);
                 }
-                inner.send_waker.wake();
+                inner.clear_close_failure();
+                inner.send_waker.request_wake();
                 Ok(Some((tcb.if_id, seq, data_len, probe)))
             });
             let (if_id, seq, data_len, probe) = match send_result {
@@ -213,10 +214,13 @@ impl RuntimeCommandHandler {
                         .map(|segment| Some((1, segment)))
                         .map_err(|(error, _)| error)
                 },
-            )?;
+            )
+            .inspect_err(|_| inner.record_close_failure())?;
             let Some(fin) = tcb_table.begin_close(tcb.if_id, local, remote) else {
+                inner.record_close_failure();
                 return Err(EndpointError::NotConnected);
             };
+            inner.clear_close_failure();
             Ok(Some((tcb.if_id, fin.seq)))
         });
         let (if_id, seq) = match result {

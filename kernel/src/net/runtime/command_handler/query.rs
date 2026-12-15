@@ -6,7 +6,7 @@
 use crate::net::l4::tcp::tcb::TcpConnectionState;
 use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::command::{RuntimeCommand, complete_command};
+use crate::net::runtime::command::RuntimeCommand;
 use crate::net::runtime::command_handler::common::finish_command;
 use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
 use crate::net::runtime::manager::NetIfId;
@@ -67,8 +67,7 @@ impl RuntimeCommandHandler {
                     )),
                 };
 
-                complete_command(reply, result);
-                EventHandleResult::Success
+                finish_command(reply, result)
             }
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::DhcpDiscover { reply },
@@ -102,8 +101,7 @@ impl RuntimeCommandHandler {
                     ))
                 };
 
-                complete_command(reply, result);
-                EventHandleResult::Success
+                finish_command(reply, result)
             }
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::DhcpLastDeclined { reply },
@@ -115,8 +113,7 @@ impl RuntimeCommandHandler {
                     ip = client.last_declined_ip().map(|address| *address.as_bytes());
                 }
 
-                complete_command(reply, ip);
-                EventHandleResult::Success
+                finish_command(reply, ip)
             }
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::DhcpLastReleased { reply },
@@ -128,8 +125,7 @@ impl RuntimeCommandHandler {
                     ip = client.last_released_ip().map(|address| *address.as_bytes());
                 }
 
-                complete_command(reply, ip);
-                EventHandleResult::Success
+                finish_command(reply, ip)
             }
             RuntimeCommand::Control(
                 crate::net::runtime::command::ControlCommand::GetTcpConnections { reply },
@@ -158,8 +154,7 @@ impl RuntimeCommandHandler {
                     })
                     .collect();
 
-                complete_command(reply, connections);
-                EventHandleResult::Success
+                finish_command(reply, connections)
             }
             _ => EventHandleResult::ProtocolError(EndpointError::InvalidStateTransition),
         }

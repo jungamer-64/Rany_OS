@@ -4,6 +4,7 @@
 
 use super::parser::{DnsQuestion, DnsReply};
 use super::*;
+use crate::net::l4::tcp::TcpConnection;
 use crate::net::l4::udp::UdpAddr;
 use crate::task::{self, TimeoutResult};
 
@@ -97,11 +98,68 @@ impl DnsClient {
         qtype: DnsQueryType,
         policy: &ResolverPolicy,
     ) -> Result<DnsResponseView, (DnsNameOwned, &'static str)> {
+        if !server.is_live(self.runtime)
+            || !self.policy_is_current(policy, crate::task::current_tick())
+        {
+            return Err((name, "DNS server no longer active"));
+        }
+        let query_id = match self.next_query_id() {
+            Ok(query_id) => query_id,
+            Err(err) => return Err((name, err)),
+        };
+        let payload = match self.build_tcp_query_payload_for_name_with_id(&name, qtype, query_id) {
+            Ok(payload) => payload,
+            Err(err) => return Err((name, err)),
+        };
+
+        // Keep the question outside the cancellable exchange so a timeout
+        // can return the original name to the next server without cloning.
+        let request = async move {
+            let dest = Self::endpoint_addr_for_server(server);
+            let mut connection = TcpConnection::dial_scoped_in(self.runtime, server.scope(), dest)
+                .await
+                .map_err(|_| "TCP connection failed")?;
+            connection
+                .send_payload(payload)
+                .await
+                .map_err(|_| "TCP write failed")?;
+            connection
+                .drain_tx()
+                .await
+                .map_err(|_| "TCP write drain failed")?;
+            Ok(connection)
+        };
+        let msg_data = match Self::tcp_exchange(request, DNS_RETRY_TIMEOUT_MS).await {
+            Ok(payload) => payload,
+            Err(err) => return Err((name, err)),
+        };
+
+        let question = DnsQuestion {
+            id: query_id,
+            name: &name,
+            kind: qtype,
+            policy,
+        };
+        match self.parse_reply(msg_data, &question) {
+            DnsReply::Answer(Ok(response)) => Ok(response),
+            DnsReply::Answer(Err(_)) => Err((name, "DNS answer rejected")),
+            DnsReply::Unrelated => Err((name, "DNS reply does not match the query")),
+            DnsReply::Truncated => Err((name, "Truncated DNS reply over TCP")),
+        }
+    }
+
+    /// One deadline covers the lazy dial/write/drain and both reads. Only a
+    /// complete frame closes gracefully. Cancelling the exchange drops the
+    /// owning TcpConnection, aborting even after a partial frame.
+    async fn tcp_exchange(
+        request: impl Future<Output = Result<TcpConnection, &'static str>>,
+        timeout_ms: u64,
+    ) -> Result<PacketPayload, &'static str> {
         async fn read_exact_payload(
-            connection: &mut crate::net::l4::tcp::TcpConnection,
-            stash: &mut Option<kernel_api::resource::net::PacketPayload>,
+            connection: &mut TcpConnection,
+            stash: &mut Option<PacketPayload>,
             len: usize,
-        ) -> Result<Option<kernel_api::resource::net::PacketPayload>, &'static str> {
+        ) -> Result<Option<PacketPayload>, &'static str> {
             // LOOP_PROOF: mode=condition; reason=Each iteration awaits a nonempty owned payload, advancing the requested byte prefix or ending on closure or allocation failure.;
             while stash.as_ref().map_or(0, |payload| payload.total_len()) < len {
                 let Some(payload) = connection
@@ -148,84 +206,34 @@ impl DnsClient {
             }
         }
 
-        let dest = Self::endpoint_addr_for_server(server);
-
-        if !server.is_live(self.runtime)
-            || !self.policy_is_current(policy, crate::task::current_tick())
-        {
-            return Err((name, "DNS server no longer active"));
-        }
-        let connection =
-            crate::net::l4::tcp::TcpConnection::dial_scoped_in(self.runtime, server.scope(), dest)
-                .await;
-        let mut connection = match connection {
-            Ok(connection) => connection,
-            Err(_) => return Err((name, "TCP connection failed")),
-        };
-
-        let query_id = match self.next_query_id() {
-            Ok(query_id) => query_id,
-            Err(err) => return Err((name, err)),
-        };
-        let payload = match self.build_tcp_query_payload_for_name_with_id(&name, qtype, query_id) {
-            Ok(payload) => payload,
-            Err(err) => return Err((name, err)),
-        };
-        if connection.send_payload(payload).await.is_err() {
-            return Err((name, "TCP write failed"));
-        }
-        if connection.drain_tx().await.is_err() {
-            return Err((name, "TCP write drain failed"));
-        }
-
-        let mut stash = None;
-
-        // Read 2-byte length prefix
-        let len_payload = match read_exact_payload(&mut connection, &mut stash, 2).await {
-            Ok(Some(payload)) => payload,
-            Ok(None) => {
-                return Err((
-                    name,
-                    "TCP read length prefix failed (connection closed or incomplete)",
-                ));
+        let exchange = async move {
+            let mut connection = request.await?;
+            let mut stash = None;
+            const BAD_PREFIX: &str =
+                "TCP read length prefix failed (connection closed or incomplete)";
+            let len_payload = read_exact_payload(&mut connection, &mut stash, 2)
+                .await?
+                .ok_or(BAD_PREFIX)?;
+            let len_buf = crate::net::payload::PacketPayloadView::new(&len_payload)
+                .read_array::<2>(0)
+                .ok_or("TCP length prefix parse failed")?;
+            let msg_len = u16::from_be_bytes(len_buf) as usize;
+            if msg_len == 0 {
+                return Err(BAD_PREFIX);
             }
-            Err(err) => return Err((name, err)),
+            let msg_data = read_exact_payload(&mut connection, &mut stash, msg_len)
+                .await?
+                .ok_or("TCP read incomplete message")?;
+            connection.close();
+            Ok(msg_data)
         };
-        let len_buf = crate::net::payload::PacketPayloadView::new(&len_payload).read_array::<2>(0);
-        let len_buf = match len_buf {
-            Some(len_buf) => len_buf,
-            None => return Err((name, "TCP length prefix parse failed")),
-        };
-        if len_buf == [0, 0] {
-            return Err((
-                name,
-                "TCP read length prefix failed (connection closed or incomplete)",
-            ));
-        }
-
-        let msg_len = u16::from_be_bytes(len_buf) as usize;
-        if msg_len > 65535 {
-            return Err((name, "TCP message too long"));
-        }
-
-        let msg_data = match read_exact_payload(&mut connection, &mut stash, msg_len).await {
-            Ok(Some(payload)) => payload,
-            Ok(None) => return Err((name, "TCP read incomplete message")),
-            Err(err) => return Err((name, err)),
-        };
-        connection.close();
-
-        let question = DnsQuestion {
-            id: query_id,
-            name: &name,
-            kind: qtype,
-            policy,
-        };
-        match self.parse_reply(msg_data, &question) {
-            DnsReply::Answer(Ok(response)) => Ok(response),
-            DnsReply::Answer(Err(_)) => Err((name, "DNS answer rejected")),
-            DnsReply::Unrelated => Err((name, "DNS reply does not match the query")),
-            DnsReply::Truncated => Err((name, "Truncated DNS reply over TCP")),
+        match task::with_timeout(exchange, timeout_ms).await {
+            TimeoutResult::Completed(result) => result,
+            TimeoutResult::TimedOut => Err("DNS TCP query timed out"),
+            TimeoutResult::TimerFailed(cause) => {
+                log::error!("DNS TCP query timer failed: {cause}");
+                Err("DNS query timer unavailable")
+            }
         }
     }
 
@@ -262,6 +270,79 @@ impl DnsClient {
             | DnsServerAddr::PrimaryV6 { address: ip, .. }
             | DnsServerAddr::AdvertisedV6 { address: ip, .. } => {
                 EndpointAddr::new_v6(ip.octets(), DNS_PORT)
+            }
+        }
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use crate::net::l4::socket::{Socket, TcpSocketState, lookup_socket_in};
+    use crate::net::l4::tcp::tcb::TcpControlBlock;
+    use crate::net::l4::test_support::packet_fixture_with_data;
+    use crate::net::l4::types::EndpointAddr;
+    use crate::net::runtime::context::tests::runtime_fixture;
+    use crate::net::runtime::manager::NetIfId;
+    use crate::net::runtime::transport::tcp_table_in;
+    use core::future::{pending, ready};
+    use core::task::{Context, Poll, Waker};
+
+    // The executor polls the exchange before its timer. A zero budget lets us
+    // force expiration on the first wait without changing the shared clock.
+    #[test]
+    fn tcp_fallback_times_out_and_aborts_an_unfinished_dial() {
+        let runtime = runtime_fixture();
+        let socket = Socket::new_tcp_in(runtime, TcpSocketState::Connecting);
+        let id = socket.socket_id();
+        let table = tcp_table_in(runtime);
+        table
+            .insert(TcpControlBlock::start_connect(
+                id,
+                EndpointAddr::new([192, 0, 2, 1], 50001),
+                EndpointAddr::new([192, 0, 2, 2], DNS_PORT),
+                1,
+                true,
+                NetIfId(1),
+            ))
+            .unwrap();
+        let dial = async move {
+            let connection = TcpConnection::from_socket(socket);
+            pending::<()>().await;
+            Ok(connection)
+        };
+        let mut exchange = core::pin::pin!(DnsClient::tcp_exchange(dial, 0));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            exchange.as_mut().poll(&mut cx),
+            Poll::Ready(Err("DNS TCP query timed out"))
+        ));
+        assert!(lookup_socket_in(runtime, id).is_none());
+        assert!(table.read_by_socket_id(id, |_| ()).is_none());
+    }
+
+    #[test]
+    fn tcp_fallback_aborts_stalled_prefix_and_body_but_accepts_complete_frames() {
+        let runtime = runtime_fixture();
+        for bytes in [b"".as_slice(), b"\0", b"\0\x02", b"\0\x02a", b"\0\x02ab"] {
+            let socket = Socket::new_tcp_in(runtime, TcpSocketState::Connected);
+            if !bytes.is_empty() {
+                let payload = PacketPayload::try_single(packet_fixture_with_data(bytes)).unwrap();
+                assert_eq!(socket.try_push_payload(payload).unwrap(), bytes.len());
+            }
+            let request = ready(Ok(TcpConnection::from_socket(socket)));
+            let mut exchange = core::pin::pin!(DnsClient::tcp_exchange(request, 0));
+            let mut cx = Context::from_waker(Waker::noop());
+            let Poll::Ready(result) = exchange.as_mut().poll(&mut cx) else {
+                panic!("a stalled DNS peer cannot outlive the deadline");
+            };
+            if bytes == b"\0\x02ab" {
+                let frame = result.unwrap();
+                let view = crate::net::payload::PacketPayloadView::new(&frame);
+                assert_eq!(view.read_array::<2>(0), Some(*b"ab"));
+            } else {
+                assert!(matches!(result, Err("DNS TCP query timed out")));
+                assert!(lookup_socket_in(runtime, socket.socket_id()).is_none());
             }
         }
     }
