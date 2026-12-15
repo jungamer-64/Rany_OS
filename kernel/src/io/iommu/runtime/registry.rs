@@ -23,11 +23,11 @@ pub fn get_iommu_driver() -> Option<&'static Arc<IommuBackend>> {
     IOMMU_DRIVER.get()
 }
 
-/// Check if IOMMU is enabled (driver registered and backend available)
+/// Return true if the published IOMMU backend reports that it is enabled.
 ///
-/// This checks the global driver pointer first.  If that is unavailable
-/// (e.g. due to spin-lock ordering issues during early boot), it falls
-/// back to querying the Intel-specific registry directly.
+/// If the backend is absent or reports that it is not enabled, return true
+/// if any registered Intel controller reports translation enabled. This does
+/// not confirm that all controllers have acknowledged translation enablement.
 pub fn is_iommu_enabled() -> bool {
     if let Some(d) = get_iommu_driver()
         && d.is_enabled()
