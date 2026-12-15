@@ -286,6 +286,9 @@ impl<'a> TxPacketSubmission<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NetPortStats {
+    /// Driver-reported cumulative TX packet count. Drivers may count at
+    /// submission admission or when a completion notification is accepted.
+    /// This is not a uniform completion count or a guarantee of delivery.
     pub tx_packets: u64,
     pub rx_packets: u64,
     pub tx_errors: u64,
