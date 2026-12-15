@@ -134,20 +134,20 @@ impl AmdIommuDriver {
         let hashbrown::hash_map::Entry::Vacant(slot) = domains.entry(domain_id) else {
             return Err(IommuError::HardwareError);
         };
-        let domain = DomainState::try_new(
-            domain_id,
-            numa_node,
-            false,
-            false,
-            self.max_addr_bits,
-            4,
-            domain_type,
-            self.page_table_pool.clone(),
-            PteFormat::Amd,
-        )?;
-        slot.insert(AmdDomainInfo {
-            domain: Arc::new(domain),
-        });
+        let domain = DomainState::try_new_owner(|| {
+            DomainState::try_new(
+                domain_id,
+                numa_node,
+                false,
+                false,
+                self.max_addr_bits,
+                4,
+                domain_type,
+                self.page_table_pool.clone(),
+                PteFormat::Amd,
+            )
+        })?;
+        slot.insert(AmdDomainInfo { domain });
         self.next_domain_id.store(raw_id + 1, Ordering::Relaxed);
         Ok(domain_id)
     }

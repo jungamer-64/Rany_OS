@@ -39,6 +39,20 @@ fn collect_shard_guards<T>(
 }
 
 impl IommuDomain {
+    /// Reserve owner metadata before constructing a domain with a page-table root.
+    pub(in crate::io::iommu) fn try_new_owner(
+        build: impl FnOnce() -> Result<Self, IommuError>,
+    ) -> Result<Arc<Self>, IommuError> {
+        let mut owner =
+            Arc::<Self>::try_new_uninit().map_err(|_| IommuError::MetadataAllocation)?;
+        let domain = build()?;
+        Arc::get_mut(&mut owner)
+            .expect("new domain owner")
+            .write(domain);
+        // SAFETY: the uniquely owned allocation now contains a complete domain.
+        Ok(unsafe { owner.assume_init() })
+    }
+
     /// Create a new domain
     ///
     /// # Arguments

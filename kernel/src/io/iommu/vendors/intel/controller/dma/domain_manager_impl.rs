@@ -115,25 +115,20 @@ impl IommuController {
         numa_node: Option<usize>,
         domain_type: IommuDomainType,
     ) -> Result<Arc<IommuDomain>, IommuError> {
-        let mut owner =
-            Arc::<IommuDomain>::try_new_uninit().map_err(|_| IommuError::MetadataAllocation)?;
-        let domain = IommuDomain::try_new(
-            id,
-            numa_node,
-            self.supports_2mb_pages(),
-            self.supports_1gb_pages(),
-            self.selected_addr_bits(),
-            self.selected_levels(),
-            domain_type,
-            self.page_table_pool.clone(),
-            PteFormat::Intel,
-        )?
-        .with_page_table_cache(self.page_table_cache());
-        Arc::get_mut(&mut owner)
-            .expect("new domain owner")
-            .write(domain);
-        // SAFETY: the uniquely owned allocation now contains a complete domain.
-        Ok(unsafe { owner.assume_init() })
+        IommuDomain::try_new_owner(|| {
+            IommuDomain::try_new(
+                id,
+                numa_node,
+                self.supports_2mb_pages(),
+                self.supports_1gb_pages(),
+                self.selected_addr_bits(),
+                self.selected_levels(),
+                domain_type,
+                self.page_table_pool.clone(),
+                PteFormat::Intel,
+            )
+            .map(|domain| domain.with_page_table_cache(self.page_table_cache()))
+        })
     }
 }
 
