@@ -37,7 +37,7 @@ pub(crate) fn init_hid_drivers() {
             info!(target: "init", "PS/2 Keyboard driver initialized via DriverRegistry");
         }
     }
-    info!(target: "init", "HID drivers initialized");
+    info!(target: "init", "Early HID startup pass completed");
 }
 
 /// ネットワークインフラストラクチャの早期初期化（Executor不要）
