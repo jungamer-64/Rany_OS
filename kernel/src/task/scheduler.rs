@@ -556,6 +556,9 @@ impl SchedulerState {
     }
 
     fn has_ready(&self, cpu: CpuId) -> bool {
+        if !self.online.contains(cpu) {
+            return false;
+        }
         core::iter::once(cpu)
             .chain(self.online.iter().filter(|&donor| donor != cpu))
             .any(|donor| {
@@ -635,6 +638,9 @@ impl SchedulerState {
     /// Interrupted polls remain owned by their original CPU and never enter a
     /// remote run queue. Local-node donors take precedence over other nodes.
     fn take_ready_or_steal(&mut self, cpu: CpuId) -> Option<ScheduledTask> {
+        if !self.online.contains(cpu) {
+            return None;
+        }
         if let Some(record) = self.take_ready(cpu) {
             return Some(record);
         }
