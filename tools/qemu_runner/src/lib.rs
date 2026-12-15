@@ -254,7 +254,7 @@ impl fmt::Display for RunError {
                 f,
                 "MM profile needs two balanced CPU nodes with all slots online and at least 2MiB RAM (got initial={initial_cpus}, max={max_cpus}, RAM={memory_mb}MiB)"
             ),
-            Self::QemuLaunch(err) => write!(f, "failed to launch qemu-system-x86_64: {err}"),
+            Self::QemuLaunch(err) => write!(f, "QEMU runner I/O error: {err}"),
             Self::SerialProbe(err, log) => write!(
                 f,
                 "COM1 exchange failed: {err} (serial log: {})",
