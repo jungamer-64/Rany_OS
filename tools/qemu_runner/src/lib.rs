@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use qmp::{DeviceDeleteOutcome, HotpluggedCpu, QmpClient};
 use serial_probe::{SerialExchange, SerialProbe};
 
+const DEFAULT_SMP: u16 = 2;
+
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     pub profile: String,
@@ -64,7 +66,7 @@ impl RunConfig {
             Some(CpuHotplugMode::Lifecycle) => (1, 2),
             Some(CpuHotplugMode::Sparse) => (1, 256),
             None if matches!(profile.as_str(), "mm" | "pr-required") => (4, 4),
-            None => (2, 2),
+            None => (DEFAULT_SMP, DEFAULT_SMP),
         };
         let cpu = if matches!(cpu_hotplug_mode(&profile), Some(CpuHotplugMode::Sparse)) {
             String::from("qemu64,+x2apic,+rdtscp,+rdrand")
@@ -489,6 +491,11 @@ fn fullboot_label(config: &RunConfig) -> String {
     }
     if config.profile == "scheduler" {
         label.push_str(&format!("__smp{}", config.smp));
+    } else if config.profile == "network"
+        && config.smp != DEFAULT_SMP
+        && validate_cpu_topology(config).is_ok()
+    {
+        label.push_str(&format!("-smp{}", config.smp));
     }
     if let Some(case) = &config.case_filter {
         label.push_str("__");
@@ -1894,6 +1901,25 @@ macro output
         let single = fullboot_label(&cfg);
         cfg.smp = 4;
         assert_ne!(single, fullboot_label(&cfg));
+    }
+
+    #[test]
+    fn network_label_distinguishes_valid_nondefault_smp() {
+        let mut config = RunConfig::for_profile("network");
+        let base = fullboot_label(&config);
+        assert!(matches!(base.as_str(), "network" | "network__release"));
+        for (smp, max_cpus, suffix) in [(1, 2, "-smp1"), (4, 4, "-smp4"), (0, 2, ""), (4, 2, "")] {
+            config.smp = smp;
+            config.max_cpus = max_cpus;
+            assert_eq!(fullboot_label(&config), format!("{base}{suffix}"));
+        }
+        config.smp = 4;
+        config.max_cpus = 4;
+        config.case_filter = Some("network.zero_copy_benchmark".into());
+        assert_eq!(
+            fullboot_label(&config),
+            format!("{base}-smp4__network_zero_copy_benchmark")
+        );
     }
 
     #[test]
