@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 #[derive(Debug)]
 pub enum BlockTransferOutcome {
     Returned {
+        /// On success, the number of payload bytes reported transferred.
         result: Result<usize, BlockTransferError>,
         buffer: crate::dma::CpuDmaLease,
     },
