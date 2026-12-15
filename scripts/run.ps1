@@ -467,7 +467,7 @@ function Create-Disk-Image {
 function Get-QemuAccelerator {
     # Force TCG if requested
     if ($Tcg) {
-        Write-Warn "[ACCEL] TCG (forced via -Tcg flag)"
+        Write-Warn "[ACCEL] TCG (forced via -Tcg flag)" | Out-Host
         return "tcg"
     }
     
@@ -477,11 +477,11 @@ function Get-QemuAccelerator {
     if ($IsWindows) {
         # Windows: prefer WHPX > HAXM > TCG
         if ($helpOut -match "whpx") {
-            Write-Done "[ACCEL] Windows Hypervisor Platform (WHPX)"
+            Write-Done "[ACCEL] Windows Hypervisor Platform (WHPX)" | Out-Host
             return "whpx"
         }
         elseif ($helpOut -match "hax") {
-            Write-Done "[ACCEL] HAXM"
+            Write-Done "[ACCEL] HAXM" | Out-Host
             return "hax"
         }
     }
@@ -490,20 +490,20 @@ function Get-QemuAccelerator {
         if ($helpOut -match "kvm") {
             # KVM requires /dev/kvm to be accessible
             if (Test-Path "/dev/kvm") {
-                Write-Done "[ACCEL] KVM (Linux hardware virtualization)"
+                Write-Done "[ACCEL] KVM (Linux hardware virtualization)" | Out-Host
                 return "kvm"
             }
             else {
-                Write-Warn "[ACCEL] KVM listed but /dev/kvm not accessible (missing permissions or VT-x disabled)"
+                Write-Warn "[ACCEL] KVM listed but /dev/kvm not accessible (missing permissions or VT-x disabled)" | Out-Host
             }
         }
         if ($helpOut -match "hvf") {
-            Write-Done "[ACCEL] Hypervisor.framework (macOS)"
+            Write-Done "[ACCEL] Hypervisor.framework (macOS)" | Out-Host
             return "hvf"
         }
     }
     
-    Write-Warn "No hardware acceleration detected. Using TCG (Slow)."
+    Write-Warn "No hardware acceleration detected. Using TCG (Slow)." | Out-Host
     return "tcg"
 }
 
