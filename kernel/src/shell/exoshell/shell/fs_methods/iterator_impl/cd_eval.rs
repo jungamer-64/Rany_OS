@@ -339,7 +339,6 @@ impl ExoShell {
 [Variables]
   let x = domain.list()     - Store result in variable
   $x                        - Reference variable
-  _                         - Last result
 
 [Control Flow]
   if <cond> { ... } else { ... }  - Conditional expression
