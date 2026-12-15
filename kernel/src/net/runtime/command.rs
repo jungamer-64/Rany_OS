@@ -736,6 +736,11 @@ pub(crate) enum CommandAdmissionState {
     Draining,
 }
 
+enum CommandSendRejection {
+    Closed,
+    Full,
+}
+
 struct ProducerAdmission<'a> {
     queue: &'a RuntimeCommandQueue,
 }
@@ -842,10 +847,20 @@ impl RuntimeCommandQueue {
 
     /// イベント送信（所有権を保持したまま失敗を返す版）
     fn send_owned(&self, command: RuntimeCommand) -> Result<(), RuntimeCommand> {
+        self.send_classified(command)
+            .map_err(|(_, command)| command)
+    }
+
+    fn send_classified(
+        &self,
+        command: RuntimeCommand,
+    ) -> Result<(), (CommandSendRejection, RuntimeCommand)> {
         let Some(_admission) = self.admit_producer() else {
-            return Err(command);
+            return Err((CommandSendRejection::Closed, command));
         };
-        self.queue.push(command)?;
+        self.queue
+            .push(command)
+            .map_err(|command| (CommandSendRejection::Full, command))?;
         self.consumer.wake();
         Ok(())
     }
@@ -1028,10 +1043,14 @@ pub(crate) fn broadcast_command_in(
             report.unavailable += 1;
             continue;
         };
-        if resources.command_queue.send(command_factory()) {
-            report.enqueued += 1;
-        } else {
-            report.saturated += 1;
+        match resources
+            .command_queue
+            .send_classified(command_factory())
+            .map_err(|(cause, _)| cause)
+        {
+            Ok(()) => report.enqueued += 1,
+            Err(CommandSendRejection::Closed) => report.unavailable += 1,
+            Err(CommandSendRejection::Full) => report.saturated += 1,
         }
     }
     report
@@ -1429,8 +1448,11 @@ mod tests {
             ))
             .expect_err("bounded queue must reject one command beyond capacity");
         assert!(matches!(
-            rejected,
-            RuntimeCommand::Control(ControlCommand::ProcessGlobalTimeouts)
+            queue.send_classified(rejected),
+            Err((
+                CommandSendRejection::Full,
+                RuntimeCommand::Control(ControlCommand::ProcessGlobalTimeouts)
+            ))
         ));
         for _ in 0..NETWORK_EVENT_QUEUE_CAPACITY {
             assert!(queue.recv().is_some());
@@ -1445,7 +1467,16 @@ mod tests {
         let active_producer = queue.admit_producer().expect("open producer admission");
         queue.begin_drain();
         let command = RuntimeCommand::Control(ControlCommand::ProcessLocalTimeouts);
-        assert!(queue.send_owned(command).is_err());
+        let rejected = queue
+            .send_owned(command)
+            .expect_err("draining queue must reject new producers");
+        assert!(matches!(
+            queue.send_classified(rejected),
+            Err((
+                CommandSendRejection::Closed,
+                RuntimeCommand::Control(ControlCommand::ProcessLocalTimeouts)
+            ))
+        ));
         assert!(!queue.is_quiescent());
         drop(active_producer);
         assert!(queue.is_quiescent());
