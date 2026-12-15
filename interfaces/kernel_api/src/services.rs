@@ -328,10 +328,17 @@ pub trait KernelServices: Send + Sync {
     fn fs_close(&self, handle: FileHandle) -> KapiResult<()>;
 
     // ========================================================================
-    // Direct NVMe Block I/O
+    // Direct block I/O (historical nvme_* names)
     // ========================================================================
 
-    /// Open a direct NVMe block handle and associate it with an optional token.
+    /// Open a direct block handle for a registered storage ID with usable geometry.
+    ///
+    /// On the native runtime, `start_block` is a logical block address and
+    /// `block_count` is the extent length in logical blocks. The handle records
+    /// `block_size` in bytes per logical block. A valid extent does not imply
+    /// support for every command or transfer size.
+    /// The standalone proxy does not support direct block operations.
+    ///
     /// If `token` is Some(id) the token must validate for `CAP_DMA` and the manager's
     /// in-flight counter will be incremented until `nvme_close_direct` is called.
     /// # Errors
@@ -345,7 +352,7 @@ pub trait KernelServices: Send + Sync {
         token: Option<u64>,
     ) -> KapiResult<DirectBlockHandle>;
 
-    /// Close a kernel-registered direct NVMe open.
+    /// Close a kernel-registered direct block open.
     /// # Errors
     ///
     /// Returns an error if the resource is invalid, still in use, or cannot be released.
@@ -383,10 +390,10 @@ pub trait KernelServices: Send + Sync {
         block_count: u64,
     ) -> Pin<Box<dyn Future<Output = KapiResult<()>> + Send>>;
 
-    /// Get block size for an NVMe namespace
+    /// Get the logical block size in bytes for a registered storage ID.
     ///
-    /// Returns the block size in bytes for the specified device (namespace).
-    /// Returns `None` if the device is not available or not an NVMe device.
+    /// On the native runtime, returns `None` if the ID is invalid or no usable
+    /// geometry is published. The standalone proxy always returns `None`.
     fn nvme_block_size(&self, device_id: u64) -> Option<u64>;
 
     /// Get maximum SGL (Scatter-Gather List) entries supported

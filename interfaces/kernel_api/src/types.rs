@@ -1106,7 +1106,7 @@ impl FileHandle {
     }
 }
 
-/// Direct block device handle (NVMe namespace)
+/// Direct block handle describing an extent in logical blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectBlockHandle {
     device_id: u64,
