@@ -71,9 +71,9 @@ Expected:
 
 - `driver_cell_probe` exists
 - `cell.list()` returns structured `Array<Map>`
-- `cell.info(<dcell_id>)` contains `driver_cell.state = Running`
-- `driver_cell.hot_swap_state = Idle`
-- `driver_cell.loader_cell_id` and `driver_cell.domain_id` are populated
+- `cell.info(<dcell_id>)` contains `driver_domain.state = Running`
+- `driver_domain.hot_swap_state = Idle`
+- `driver_domain.loader_cell_id` and `driver_domain.domain_id` are populated
 - `cell.graph()` returns `nodes/edges/stats`
 - `cell.inspect_artifact(...)` reports `abi_metadata_present=false` only when the Type ID section is absent. Malformed section tables or dependency records return an error.
 
