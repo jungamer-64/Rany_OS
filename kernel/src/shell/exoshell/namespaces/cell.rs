@@ -567,7 +567,7 @@ impl CellNamespace {
         Self::map_insert(
             &mut epoch_hint,
             "live_update_epoch",
-            Self::vint_u64(live_update::current_epoch()),
+            Self::vint_u64(current_epoch),
         );
 
         let mut out = BTreeMap::new();
@@ -859,11 +859,7 @@ impl CellNamespace {
 
         let mut out = BTreeMap::new();
         Self::map_insert(&mut out, "epoch", ExoValue::Map(epoch));
-        Self::map_insert(
-            &mut out,
-            "live_update_epoch",
-            Self::vint_u64(live_update::current_epoch()),
-        );
+        Self::map_insert(&mut out, "live_update_epoch", Self::vint_u64(current_epoch));
         Self::map_insert(
             &mut out,
             "validating_cells",
