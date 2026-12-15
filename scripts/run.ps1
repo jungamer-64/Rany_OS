@@ -417,7 +417,7 @@ function Sign-Kernel-Binary {
 # --- Image Creation ---
 
 function Create-Disk-Image {
-    Write-Step "沈" "Preparing Boot Image..."
+    Write-Step "[image]" "Preparing Boot Image..." | Out-Host
     
     $fatRoot = Join-Path $KERNEL_TARGET_DIR "fat_root"
     if (Test-Path $fatRoot) { Remove-Item $fatRoot -Recurse -Force }
@@ -439,7 +439,7 @@ function Create-Disk-Image {
         Copy-Item "$driversDir/*" $bootDriversDir -Recurse -ErrorAction SilentlyContinue
         $driverCount = (Get-ChildItem $bootDriversDir -File -Recurse | Measure-Object).Count
         if ($driverCount -gt 0) {
-            Write-Done "Deployed $driverCount driver artifact(s) to /drivers"
+            Write-Done "Deployed $driverCount driver artifact(s) to /drivers" | Out-Host
         }
     }
 
@@ -455,7 +455,7 @@ function Create-Disk-Image {
         Copy-Item "$cellsDir/*" $bootCellsDir -Recurse -ErrorAction SilentlyContinue
         $cellCount = (Get-ChildItem $bootCellsDir -File -Recurse | Measure-Object).Count
         if ($cellCount -gt 0) {
-            Write-Done "Deployed $cellCount Cell(s) to /cells"
+            Write-Done "Deployed $cellCount Cell(s) to /cells" | Out-Host
         }
     }
 
