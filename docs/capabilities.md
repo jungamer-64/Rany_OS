@@ -123,7 +123,7 @@ MVP では `shell.spawn()` により**限定的な子シェル表現 (ShellProxy
 
 ### task.*
 
-- `task.stats()` / `task.fuel()` / `task.preemption()` → `CAP_SYS_ADMIN` 必須
+- `task.stats()` / `task.fuel()` → `CAP_SYS_ADMIN` 必須
 - `task.tick()` / `task.yield()` → capability 不要
 
 ---

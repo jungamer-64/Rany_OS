@@ -516,7 +516,7 @@ ExoShell の公開 namespace は、呼び出し元ドメインの `CapabilitySet
 
 | Method | Required Capability | 備考 |
 | --- | --- | --- |
-| `task.stats()` / `task.fuel()` / `task.preemption()` | `CAP_SYS_ADMIN` | scheduler/診断情報 |
+| `task.stats()` / `task.fuel()` | `CAP_SYS_ADMIN` | scheduler/診断情報 |
 | `task.tick()` / `task.yield()` | なし | 運用互換で公開 |
 
 ### runtime / KAPI の補足

@@ -71,7 +71,7 @@
 ### 4. 観測面
 
 - ExoShell / KAPI の公開観測面は意図的に絞られている。
-- `task.stats()` / `task.fuel()` / `task.preemption()` は scheduler / fairness 診断の入口である。
+- `task.stats()` / `task.fuel()` は scheduler / fairness 診断の入口である。
 - `sys.monitor()` は heap / task / domain / network などの集約 snapshot を返す。
 - quota の内部 API そのものを一般公開 API に昇格させることは、この文書の目的ではない。
 

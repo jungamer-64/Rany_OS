@@ -91,9 +91,8 @@
 - `sys.trace()` はカーネルのトレースを取得する。`sys.trace("timer", true)` と `sys.trace("interrupt", true)` で採取点ごとに有効化し、`false` で停止する。両操作に `CAP_SYS_ADMIN` が必要。取得は記録を消費せず、容量による上書きと記録時の競合を欠落数に含める。
 - `sys.watchdog()`
 - `sys.power()`
-- `task.stats()`
+- `task.stats()` はスケジューラ統計（`forced_switches`、`interrupted_polls` など）を返す。
 - `task.fuel()`
-- `task.preemption()`
 
 これらの API は詳細な内部実装よりも、運用に必要な summary surface を返すことを優先する。
 

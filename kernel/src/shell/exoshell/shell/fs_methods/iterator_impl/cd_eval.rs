@@ -215,9 +215,8 @@ impl ExoShell {
     cell.unload(id_or_name)      - Unload DriverDomain
 
   task.* - Task / Async Executor
-    task.stats()          - Executor statistics (wake queue, timers, fuel)
+    task.stats()          - Executor statistics (wake queue, timers, fuel, preemption counters)
     task.fuel()           - Current fuel budget
-    task.preemption()     - Preemption counters
     task.tick()           - Current timer tick
     task.yield()          - Cooperatively yield current task
 
@@ -537,7 +536,7 @@ impl ExoShell {
                 "rollback",
                 "unload",
             ],
-            "task" => &["stats", "fuel", "preemption", "tick", "yield"],
+            "task" => &["stats", "fuel", "tick", "yield"],
             "log" => &[
                 "level",
                 "status",
