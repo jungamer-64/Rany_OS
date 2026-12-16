@@ -354,15 +354,21 @@ jobs:
           exit 1
         fi
     
-    - name: Verify drivers export ABI symbols
+    - name: Inventory ABI entry mentions in driver ffi.rs
       run: |
-        echo "=== Checking for ABI exports ==="
+        echo "=== Literal _exorust_driver_entry mentions in drivers/*/src/ffi.rs ==="
+        echo "Source text only; does not verify macro expansion, feature selection, or linked exports."
         for driver in drivers/*/src/ffi.rs; do
           if [ -f "$driver" ]; then
-            if grep -q '_exorust_driver_entry' "$driver"; then
-              echo "✅ $(dirname $(dirname $driver)): exports _exorust_driver_entry"
+            if grep -F -- '_exorust_driver_entry' "$driver" >/dev/null; then
+              printf '%s: literal present\n' "$driver"
             else
-              echo "⚠️  $(dirname $(dirname $driver)): no _exorust_driver_entry found"
+              status=$?
+              if [ "$status" -eq 1 ]; then
+                printf '%s: literal absent\n' "$driver"
+              else
+                exit "$status"
+              fi
             fi
           fi
         done
