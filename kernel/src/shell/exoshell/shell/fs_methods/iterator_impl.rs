@@ -457,6 +457,10 @@ impl ExoShell {
         field_or_closure: Option<&str>,
         desc: bool,
     ) -> ExoValue<'static> {
+        if Self::sort_ordered_float_scalars(&mut list, desc) {
+            return ExoValue::Array(list);
+        }
+
         let field = match field_or_closure {
             Some(arg) => {
                 let arg = arg.trim();
@@ -476,6 +480,26 @@ impl ExoShell {
         });
 
         ExoValue::Array(list)
+    }
+
+    /// Sort non-NaN Float scalars without changing the legacy field comparator.
+    fn sort_ordered_float_scalars(list: &mut [ExoValue<'_>], desc: bool) -> bool {
+        if !list
+            .iter()
+            .all(|value| matches!(value, ExoValue::Float(f) if !f.is_nan()))
+        {
+            return false;
+        }
+
+        list.sort_by(|a, b| {
+            let order = match (a, b) {
+                (ExoValue::Float(a), ExoValue::Float(b)) => a.partial_cmp(b),
+                _ => None,
+            }
+            .unwrap_or(core::cmp::Ordering::Equal);
+            if desc { order.reverse() } else { order }
+        });
+        true
     }
 
     /// フィールドで比較
@@ -585,5 +609,35 @@ impl ExoShell {
                 ));
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod float_sort_tests {
+    use super::{ExoShell, ExoValue};
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn array_sort_orders_only_homogeneous_ordered_float_scalars() {
+        use ExoValue::{Float, Int};
+
+        let mut values = [Float(5.0), Float(-0.0), Float(1.5), Float(0.0)];
+        assert!(ExoShell::sort_ordered_float_scalars(&mut values, false));
+        assert_eq!(values, [Float(-0.0), Float(0.0), Float(1.5), Float(5.0)]);
+        assert!(matches!(&values[0], Float(f) if f.is_sign_negative()));
+
+        assert!(ExoShell::sort_ordered_float_scalars(&mut values, true));
+        assert_eq!(values, [Float(5.0), Float(1.5), Float(-0.0), Float(0.0)]);
+        assert!(matches!(&values[2], Float(f) if f.is_sign_negative()));
+
+        let mut mixed = [Float(3.0), Int(2), Float(1.0)];
+        assert!(!ExoShell::sort_ordered_float_scalars(&mut mixed, false));
+        assert_eq!(mixed, [Float(3.0), Int(2), Float(1.0)]);
+
+        let mut unordered = [Float(3.0), Float(f64::NAN), Float(1.0)];
+        assert!(!ExoShell::sort_ordered_float_scalars(&mut unordered, true));
+        assert_eq!(unordered[0], Float(3.0));
+        assert!(matches!(&unordered[1], Float(f) if f.is_nan()));
+        assert_eq!(unordered[2], Float(1.0));
     }
 }
