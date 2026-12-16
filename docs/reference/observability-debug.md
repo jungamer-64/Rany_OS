@@ -59,7 +59,7 @@
   - timeout watch registration
   - heartbeat / periodic check
 - `watchdog_manager()`、`watch()`、`heartbeat()`、`periodic_check()` が現行入口である。
-- `sys.watchdog()` は運用観測面であり、`CAP_SYS_ADMIN` を要求する。
+- `sys.watchdog()` は `CAP_SYS_ADMIN` を要求し、累積カウンター `heartbeats`、`timeouts`、`checks`、`deadlocks_detected` を返す。監視の有効状態は返さないため、すべて 0 でも正常稼働の確認にはならない。
 
 ### 5. profiler
 
