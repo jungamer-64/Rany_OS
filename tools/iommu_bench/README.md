@@ -6,23 +6,19 @@
 
 ## 概要
 
-- 方針: host 側 microbench と full-boot QEMU 検証の入口をまとめる
+The host-side Criterion microbench source is retained for historical reference.
+It relies on the old `rany_os::io::iommu_cmdqueue` module and queue constructors,
+which the current kernel crate no longer exposes. The host microbench cannot run
+against the current checkout.
 
-Small Criterion-based microbench for `CommandQueue` throughput/latency.
-
-Usage examples:
-
-- Quick run (debug):
-  cargo run --manifest-path tools/iommu_bench/Cargo.toml
-
-- Full Criterion (release):
-  cargo run --manifest-path tools/iommu_bench/Cargo.toml --release -- criterion
-
-Benchmarks included:
+Historical benchmark cases:
 
 - cq_submit_sync_single_thread
 - cq_submit_sync_4_producers
 - cq_submit_async_single_thread
+
+See [Performance targets](../../docs/reference/performance-targets.md) for the
+separate kernel benchmark workflow.
 
 ## IOVA Bitmap Benchmarks
 
