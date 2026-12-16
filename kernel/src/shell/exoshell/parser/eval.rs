@@ -366,10 +366,10 @@ pub fn eval_binary_op<'a>(left: &ExoValue<'a>, op: BinaryOp, right: &ExoValue<'a
         // 比較演算
         BinaryOp::Eq => ExoValue::Bool(values_equal(left, right)),
         BinaryOp::Ne => ExoValue::Bool(!values_equal(left, right)),
-        BinaryOp::Lt => eval_comparison(left, right, |a, b| a < b),
-        BinaryOp::Le => eval_comparison(left, right, |a, b| a <= b),
-        BinaryOp::Gt => eval_comparison(left, right, |a, b| a > b),
-        BinaryOp::Ge => eval_comparison(left, right, |a, b| a >= b),
+        BinaryOp::Lt => eval_comparison(left, right, |a, b| a < b, |a, b| a < b),
+        BinaryOp::Le => eval_comparison(left, right, |a, b| a <= b, |a, b| a <= b),
+        BinaryOp::Gt => eval_comparison(left, right, |a, b| a > b, |a, b| a > b),
+        BinaryOp::Ge => eval_comparison(left, right, |a, b| a >= b, |a, b| a >= b),
 
         // 文字列比較
         BinaryOp::Contains => eval_string_op(left, right, |s, p| s.contains(p)),
@@ -432,15 +432,16 @@ fn values_equal(left: &ExoValue, right: &ExoValue) -> bool {
 }
 
 /// 数値比較
-fn eval_comparison<F>(left: &ExoValue, right: &ExoValue, f: F) -> ExoValue<'static>
+fn eval_comparison<Fi, Ff>(left: &ExoValue, right: &ExoValue, fi: Fi, ff: Ff) -> ExoValue<'static>
 where
-    F: Fn(f64, f64) -> bool,
+    Fi: Fn(i64, i64) -> bool,
+    Ff: Fn(f64, f64) -> bool,
 {
     match (left, right) {
-        (ExoValue::Int(a), ExoValue::Int(b)) => ExoValue::Bool(f(*a as f64, *b as f64)),
-        (ExoValue::Float(a), ExoValue::Float(b)) => ExoValue::Bool(f(*a, *b)),
-        (ExoValue::Int(a), ExoValue::Float(b)) => ExoValue::Bool(f(*a as f64, *b)),
-        (ExoValue::Float(a), ExoValue::Int(b)) => ExoValue::Bool(f(*a, *b as f64)),
+        (ExoValue::Int(a), ExoValue::Int(b)) => ExoValue::Bool(fi(*a, *b)),
+        (ExoValue::Float(a), ExoValue::Float(b)) => ExoValue::Bool(ff(*a, *b)),
+        (ExoValue::Int(a), ExoValue::Float(b)) => ExoValue::Bool(ff(*a as f64, *b)),
+        (ExoValue::Float(a), ExoValue::Int(b)) => ExoValue::Bool(ff(*a, *b as f64)),
         _ => ExoValue::Error(format!("Cannot compare values")),
     }
 }
@@ -529,6 +530,24 @@ pub fn eval_unary_op<'a>(op: UnaryOp, value: &ExoValue<'a>) -> ExoValue<'a> {
 mod tests {
     use super::super::expr_parser::parse_expression;
     use super::*;
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn relational_ops_preserve_exact_integer_ordering() {
+        use BinaryOp::{Ge, Gt, Le, Lt};
+        use ExoValue::{Bool, Float, Int};
+
+        let low = (1_i64 << 53) + 4;
+        let high = low + 1;
+        for (op, expected) in [(Lt, true), (Le, true), (Gt, false), (Ge, false)] {
+            assert_eq!(eval_binary_op(&Int(low), op, &Int(high)), Bool(expected));
+            assert_eq!(eval_binary_op(&Int(high), op, &Int(low)), Bool(!expected));
+        }
+        assert_eq!(eval_binary_op(&Int(2), Lt, &Int(3)), Bool(true));
+        assert_eq!(eval_binary_op(&Int(2), Lt, &Float(2.5)), Bool(true));
+        assert_eq!(eval_binary_op(&Float(2.5), Ge, &Int(2)), Bool(true));
+        assert_eq!(eval_binary_op(&Float(2.5), Gt, &Float(3.0)), Bool(false));
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
