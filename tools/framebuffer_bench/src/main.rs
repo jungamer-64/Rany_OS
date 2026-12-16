@@ -225,18 +225,15 @@ fn bench_draw_image_with_criterion(c: &mut Criterion) {
 }
 
 fn main() {
-    // If the user runs `cargo run`, accept optional argument "criterion" to run Criterion benches,
-    // otherwise fall back to a small custom micro-benchmark for quick numbers.
+    // The optional "criterion" argument is accepted for existing invocations.
+    // With or without it, run the same Criterion suite.
     let args: Vec<String> = env::args().collect(); // nosemgrep: codacy.tools-configs.rust.lang.security.args.args
     if args.iter().any(|a| a == "criterion") {
         let mut c = Criterion::default();
         bench_draw_image_with_criterion(&mut c);
         c.final_summary();
     } else {
-        // fallback: quick micro-bench using Criterion's simple bench to get a summary-like output
-        println!(
-            "Running quick Criterion benches (use `cargo run --release -- criterion` for full results)"
-        );
+        println!("Running Criterion benchmarks");
         let mut c = Criterion::default();
         bench_draw_image_with_criterion(&mut c);
         c.final_summary();

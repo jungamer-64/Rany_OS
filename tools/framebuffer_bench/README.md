@@ -8,28 +8,21 @@
 
 - 方針: workspace から切り離した専用 bench crate と baseline を使う
 
-This small crate provides quick and reproducible micro/criterion benchmarks for the framebuffer draw paths.
+This small crate provides Criterion microbenchmarks for the framebuffer draw paths.
 
-Note: this crate has been intentionally left out of the workspace members and contains a local
-`.cargo/config.toml` that clears `build-std` so it runs against the toolchain-provided `std`/`core`.
-This prevents workspace `build-std` settings from causing duplicate-lang-item (E0152) errors
-when running release/criterion benches.
+This crate is intentionally excluded from the main workspace and declares its own
+workspace in `Cargo.toml`.
 
-Quick runs (no Criterion statistics):
+Run the Criterion suite:
 
 ```powershell
-# quick run
-cargo run --manifest-path tools/framebuffer_bench/Cargo.toml --release
-```
-
-Full Criterion run (produces target/criterion output and statistical summaries):
-
-```powershell
-# run full Criterion benches
 cargo run --manifest-path tools/framebuffer_bench/Cargo.toml --release -- criterion
 ```
 
-The runner exercises draw_image with three formats: BGRA8888, BGR888 (24-bit) and RGBA8888.
+The `-- criterion` suffix is optional. Omitting it runs the same suite.
+
+The runner exercises `draw_image` with four formats: BGRA8888, BGR888 (24-bit),
+RGBA8888, and RGB565.
 
 The `scanout_host_*` measurements use an exclusively retained host RAM allocation
 to exercise the scanout store algorithm. They do not represent GPU-aperture
