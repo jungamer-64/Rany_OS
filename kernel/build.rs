@@ -10,7 +10,9 @@ fn main() {
         println!("cargo:rerun-if-changed=linker.ld");
     }
     if target.contains("windows-msvc") {
-        println!("cargo:rerun-if-env-changed=TARGET");
+        println!("cargo:rerun-if-env-changed=WindowsSdkDir");
+        println!("cargo:rerun-if-env-changed=WindowsSDKVersion");
+        println!("cargo:rerun-if-env-changed=VCToolsInstallDir");
 
         // If present, add explicit link-search paths for the Windows SDK UCRT and
         // the MSVC tools. This ensures `ucrt.lib` and `vcruntime.lib` are found
