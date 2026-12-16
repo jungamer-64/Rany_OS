@@ -641,7 +641,7 @@ define LAUNCH_QEMU
 		qemu_args="$$qemu_args -object memory-backend-ram,id=mem1,size=$${mem_node1}M"; \
 		qemu_args="$$qemu_args -numa node,nodeid=0,cpus=0-$$(( cores_node0 - 1 )),memdev=mem0"; \
 		qemu_args="$$qemu_args -numa node,nodeid=1,cpus=$${cores_node0}-$$(( $(SMP) - 1 )),memdev=mem1"; \
-		printf '   -> \033[32m[NUMA] 2-node topology: node0 %s cores %sMB, node1 %s cores %sMB\033[0m\n' \
+		printf '   -> \033[32m[NUMA] 2-node topology: node0 %s cores %s MiB, node1 %s cores %s MiB\033[0m\n' \
 			"$$cores_node0" "$$mem_node0" "$$(( $(SMP) - cores_node0 ))" "$$mem_node1"; \
 	fi; \
 	\
