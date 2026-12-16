@@ -492,6 +492,12 @@ ExoShell の公開 namespace は、呼び出し元ドメインの `CapabilitySet
 | `sys.cell(id)` | `CAP_SYS_PTRACE` | `Permission denied` |
 | `sys.monitor()` / `sys.thermal()` / `sys.watchdog()` / `sys.power()` | `CAP_SYS_ADMIN` | `Permission denied` |
 
+`domain.list()` / `domain.info(id)` の `memory`（`memory_kb`）と `sys.cells()` /
+`sys.cell(id)` の `memory_kb` は、ドメイン登録簿の互換カウンタを KiB（1,024 バイト）に
+換算して切り捨てた値です。`sys.cells()` / `sys.cell(id)` の `memory_bytes` は同じカウンタを
+バイト単位で返します。いずれも quota の課金量や常駐メモリ量（RSS）ではなく、0 でも
+メモリが未使用とは限りません。
+
 ### `cell.*` / `driver.*`
 
 | Method | Required Capability | 未権限時挙動 |
