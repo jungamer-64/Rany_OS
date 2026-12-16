@@ -116,10 +116,15 @@ impl SysNamespace {
         map.insert(s("used_kb"), ExoValue::Int(used_kb as i64));
         map.insert(
             s("available_kb"),
-            ExoValue::Int((free_kb + free_kb / 4) as i64),
+            ExoValue::Int(Self::estimated_available_kb(total_kb, free_kb) as i64),
         );
         map.insert(s("usage_percent"), ExoValue::Int(usage_percent as i64));
         ExoValue::Map(map)
+    }
+
+    /// Bounded display estimate, not measured reclaimable memory or an allocation guarantee.
+    fn estimated_available_kb(total_kb: u64, free_kb: u64) -> u64 {
+        free_kb.saturating_add(free_kb / 4).min(total_kb)
     }
 
     /// 時刻・アップタイム情報
@@ -944,5 +949,18 @@ impl ShellNamespace for SysNamespace {
                 )),
             }
         })
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+mod tests {
+    use super::SysNamespace;
+
+    #[test]
+    fn memory_available_estimate_is_bounded_by_total() {
+        assert_eq!(SysNamespace::estimated_available_kb(1024, 512), 640);
+        assert_eq!(SysNamespace::estimated_available_kb(1024, 896), 1024);
+        assert_eq!(SysNamespace::estimated_available_kb(1024, 1024), 1024);
+        assert_eq!(SysNamespace::estimated_available_kb(0, 0), 0);
     }
 }
