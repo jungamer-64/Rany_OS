@@ -365,11 +365,22 @@ impl ExoShell {
     ) -> ExoValue<'static> {
         match method {
             "sum" => {
-                let sum: i64 = list
+                if list.iter().any(|value| matches!(value, ExoValue::Float(_))) {
+                    let sum = list
+                        .iter()
+                        .filter_map(|value| match value {
+                            ExoValue::Int(n) => Some(*n as f64),
+                            ExoValue::Float(f) => Some(*f),
+                            _ => None,
+                        })
+                        .sum();
+                    return ExoValue::Float(sum);
+                }
+
+                let sum = list
                     .iter()
-                    .filter_map(|v| match v {
+                    .filter_map(|value| match value {
                         ExoValue::Int(n) => Some(*n),
-                        ExoValue::Float(f) => Some(*f as i64),
                         _ => None,
                     })
                     .sum();
@@ -511,6 +522,39 @@ impl ExoShell {
                 ExoValue::Bool(found)
             }
             _ => ExoValue::Nil,
+        }
+    }
+}
+
+#[cfg(test)]
+mod array_aggregate_tests {
+    use super::{ExoShell, ExoValue};
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn array_sum_preserves_fractional_values_and_integer_default() {
+        let mixed = alloc::vec![
+            ExoValue::Float(0.75),
+            ExoValue::Int(2),
+            ExoValue::Float(0.75),
+            ExoValue::Bool(true),
+        ];
+        assert_eq!(
+            ExoShell::apply_array_aggregate(mixed, "sum"),
+            ExoValue::Float(3.5)
+        );
+
+        let integers = alloc::vec![ExoValue::Int(2), ExoValue::Int(3), ExoValue::Nil];
+        assert_eq!(
+            ExoShell::apply_array_aggregate(integers, "sum"),
+            ExoValue::Int(5)
+        );
+
+        for values in [alloc::vec![], alloc::vec![ExoValue::Bool(true)]] {
+            assert_eq!(
+                ExoShell::apply_array_aggregate(values, "sum"),
+                ExoValue::Int(0)
+            );
         }
     }
 }
