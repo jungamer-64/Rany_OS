@@ -6,7 +6,7 @@ usage() {
 Build DriverCell probe fixture cells (v1/v2) and deploy them to /cells staging.
 
 Usage:
-  scripts/build_driver_cell_probe_fixtures.sh [--profile debug|release]
+  bash scripts/build_driver_cell_probe_fixtures.sh [--profile debug|release]
 
 Outputs:
   target/x86_64-exorust/<profile>/cells/driver_cell_probe_v1.cell

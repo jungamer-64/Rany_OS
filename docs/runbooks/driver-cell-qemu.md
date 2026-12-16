@@ -15,7 +15,7 @@ This runbook validates DriverCell-first `cell.*` commands and LiveUpdate behavio
 ## Build Fixtures
 
 ```bash
-scripts/build_runtime_boot_artifacts.sh --profile debug
+bash scripts/build_runtime_boot_artifacts.sh --profile debug
 ```
 
 Generated artifacts:

@@ -6,7 +6,7 @@ usage() {
 Build the runtime boot-artifact directory used by standalone PCI driver profiles.
 
 Usage:
-  scripts/build_runtime_boot_artifacts.sh [--profile debug|release]
+  bash scripts/build_runtime_boot_artifacts.sh [--profile debug|release]
 
 Outputs:
   target/x86_64-exorust/<profile>/boot_artifacts/drivers/*.cell
