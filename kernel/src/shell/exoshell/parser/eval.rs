@@ -336,6 +336,8 @@ fn apply_string_method<'a>(s: &str, method: &str, args: &[ExoValue<'a>]) -> ExoV
             ExoValue::Bool(s.ends_with(pattern))
         }
 
+        "upper" => ExoValue::String(Cow::Owned(s.to_uppercase())),
+        "lower" => ExoValue::String(Cow::Owned(s.to_lowercase())),
         "to_lower" | "lowercase" => ExoValue::String(Cow::Owned(s.to_ascii_lowercase())),
         "to_upper" | "uppercase" => ExoValue::String(Cow::Owned(s.to_ascii_uppercase())),
 
@@ -527,6 +529,28 @@ pub fn eval_unary_op<'a>(op: UnaryOp, value: &ExoValue<'a>) -> ExoValue<'a> {
 mod tests {
     use super::super::expr_parser::parse_expression;
     use super::*;
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn pure_string_case_methods_match_shell_unicode_and_preserve_legacy_aliases() {
+        for (input, method, expected) in [
+            ("straße", "upper", "STRASSE"),
+            ("CAFÉ", "lower", "café"),
+            ("CAFÉ", "to_lower", "cafÉ"),
+            ("CAFÉ", "lowercase", "cafÉ"),
+            ("café", "to_upper", "CAFé"),
+            ("café", "uppercase", "CAFé"),
+        ] {
+            assert_eq!(
+                apply_string_method(input, method, &[]).as_str(),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            apply_string_method("text", "reverse", &[]),
+            ExoValue::Error("String has no method 'reverse'".into())
+        );
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
