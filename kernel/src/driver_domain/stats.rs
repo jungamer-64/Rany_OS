@@ -16,9 +16,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// DriverCellの統計情報
 #[derive(Debug, Clone)]
 pub struct DriverDomainStats {
-    /// ロードにかかった時間（TSCティック）
+    /// ロードにかかった時間（ミリ秒）
     pub load_duration_ticks: u64,
-    /// ロード時刻（TSCティック）
+    /// ロード時刻（単調時計のミリ秒）
     pub load_timestamp: u64,
     /// 最後のstart時刻
     pub last_start_timestamp: u64,
@@ -34,9 +34,9 @@ pub struct DriverDomainStats {
     pub restart_count: u64,
     /// 累計ホットスワップ回数
     pub hot_swap_count: u64,
-    /// 累計稼働時間（TSCティック）
+    /// 累計稼働時間（ミリ秒）
     pub total_uptime_ticks: u64,
-    /// 最長連続稼働時間（TSCティック）
+    /// 最長連続稼働時間（ミリ秒）
     pub max_uptime_ticks: u64,
     /// 現在の連続稼働開始時刻（0=停止中）
     current_uptime_start: u64,
@@ -67,7 +67,7 @@ impl DriverDomainStats {
         self.load_timestamp = now;
     }
 
-    /// ロード時間を記録
+    /// ロード時間を記録（`start_tick` は `crate::task::current_tick()` で取得）
     pub fn record_load_duration(&mut self, start_tick: u64) {
         let now = crate::task::current_tick();
         self.load_duration_ticks = now.saturating_sub(start_tick);
@@ -127,7 +127,7 @@ impl DriverDomainStats {
         self.hot_swap_count += 1;
     }
 
-    /// 現在の稼働時間を取得（TSCティック、0=停止中）
+    /// 現在の稼働時間を取得（ミリ秒、0=停止中）
     pub fn current_uptime(&self) -> u64 {
         if self.current_uptime_start > 0 {
             crate::task::current_tick().saturating_sub(self.current_uptime_start)
@@ -149,7 +149,7 @@ impl DriverDomainStats {
         (uptime as f64 / total_time as f64) * 100.0
     }
 
-    /// MTBF（平均故障間隔）を取得（TSCティック）
+    /// MTBF（平均故障間隔）を取得（ミリ秒）
     ///
     /// 障害回数が0の場合はNoneを返す
     pub fn mean_time_between_failures(&self) -> Option<u64> {
