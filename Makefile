@@ -973,7 +973,7 @@ doc-open:
 # バイナリサイズを表示
 size: build
 	@echo "Kernel binary size:"
-	@size $(KERNEL_RAW) 2>/dev/null || echo "Binary not found"
+	@size "$(KERNEL_RAW)"
 
 # 依存関係ツリー
 deps:
