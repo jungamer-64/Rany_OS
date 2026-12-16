@@ -564,11 +564,17 @@ fn case_time_service_wall_clock_consumers() -> Result<(), BootCaseError> {
             ));
         }
 
-        let expected_boot =
-            crate::drivers::time::unix_timestamp().saturating_sub(task::current_tick() / 1000);
-        if crate::system_info::boot_time_secs() != expected_boot {
+        // With no concurrent wall-clock correction in this case, bracket only
+        // the advancing uptime and round the difference once.
+        let uptime_before_ms = task::current_tick();
+        let wall_ms = crate::drivers::time::unix_timestamp_ms();
+        let uptime_after_ms = task::current_tick();
+        let earliest_boot = wall_ms.saturating_sub(uptime_after_ms) / 1000;
+        let latest_boot = wall_ms.saturating_sub(uptime_before_ms) / 1000;
+        let boot_time = crate::system_info::boot_time_secs();
+        if !(earliest_boot..=latest_boot).contains(&boot_time) {
             return Err(BootCaseError::failed(
-                "system_info boot_time_secs no longer tracks the time service",
+                "system_info boot_time_secs was outside the time service boot-time estimate",
             ));
         }
 

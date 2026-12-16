@@ -55,6 +55,11 @@ pub fn unix_timestamp_ms() -> u64 {
 }
 
 #[inline]
+pub(crate) fn boot_timestamp_secs() -> u64 {
+    concrete_service().boot_timestamp_secs()
+}
+
+#[inline]
 pub fn adjust_wall_clock(delta_ns: i64) {
     concrete_service().adjust_wall_clock(delta_ns);
 }

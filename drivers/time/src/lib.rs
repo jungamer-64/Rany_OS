@@ -166,6 +166,12 @@ impl TimeManagement {
         let offset = i128::from(self.wall_clock_offset_ns.load(Ordering::Relaxed));
         clamp_i128_to_u64(uptime + offset)
     }
+
+    /// Estimated boot time in Unix seconds under the current wall-clock correction.
+    pub fn boot_timestamp_secs(&self) -> u64 {
+        let offset_ns = self.wall_clock_offset_ns.load(Ordering::Relaxed);
+        u64::try_from(offset_ns).unwrap_or(0) / NANOS_PER_SEC
+    }
 }
 
 impl Default for TimeManagement {
@@ -495,6 +501,26 @@ mod tests {
         assert_eq!(time.unix_timestamp_ms(), 10_003);
         time.adjust_wall_clock(-10_003_000_000);
         assert_eq!(time.unix_timestamp_ms(), 0);
+    }
+
+    #[test]
+    fn boot_timestamp_floors_wall_clock_offset_without_reading_ticks() {
+        let time = TimeManagement::new();
+        assert_eq!(time.boot_timestamp_secs(), 0);
+
+        time.wall_clock_offset_ns
+            .store(9_750_000_000, Ordering::Relaxed);
+        time.ticks.store(1_000, Ordering::Relaxed);
+        assert_eq!(time.boot_timestamp_secs(), 9);
+        time.ticks.store(1_250, Ordering::Relaxed);
+        assert_eq!(time.boot_timestamp_secs(), 9);
+
+        time.wall_clock_offset_ns
+            .store(10_000_000_000, Ordering::Relaxed);
+        assert_eq!(time.boot_timestamp_secs(), 10);
+        time.wall_clock_offset_ns
+            .store(-1_750_000_000, Ordering::Relaxed);
+        assert_eq!(time.boot_timestamp_secs(), 0);
     }
 
     #[test]

@@ -85,9 +85,9 @@ pub fn task_poll_count() -> u64 {
         .unwrap_or(0)
 }
 
-/// ブート時刻 (秒)
+/// 現在の壁時計補正に基づく推定ブート時刻 (Unix 秒)。
 pub fn boot_time_secs() -> u64 {
-    crate::drivers::time::unix_timestamp().saturating_sub(crate::task::current_tick() / 1000)
+    crate::drivers::time::boot_timestamp_secs()
 }
 
 /// ドメインスナップショット一覧
