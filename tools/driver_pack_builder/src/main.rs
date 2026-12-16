@@ -7,6 +7,7 @@ use kernel_api::abi::driver::{DRIVER_ABI_VERSION, KERNEL_API_ABI_VERSION};
 const DRIVER_PACK_MAGIC: [u8; 8] = *b"EXDRV\0\0\0";
 const DRIVER_PACK_VERSION: u32 = 1;
 const DRIVER_MANIFEST_VERSION: u32 = 1;
+const DRIVER_NAME_CAPACITY: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -30,7 +31,7 @@ struct DriverManifestV1 {
     flags: u32,
     name_len: u16,
     reserved0: u16,
-    name: [u8; 32],
+    name: [u8; DRIVER_NAME_CAPACITY],
     driver_version: u64,
     driver_abi_version: u32,
     kernel_api_min_version: u32,
@@ -180,6 +181,11 @@ fn parse_args() -> Config {
         std::process::exit(2);
     }
 
+    if cfg.name.len() > DRIVER_NAME_CAPACITY {
+        eprintln!("invalid --name: must be at most {DRIVER_NAME_CAPACITY} UTF-8 bytes");
+        std::process::exit(2);
+    }
+
     cfg
 }
 
@@ -194,10 +200,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = parse_args();
     let elf = fs::read(&cfg.input)?;
 
-    let mut name_bytes = [0u8; 32];
+    let mut name_bytes = [0u8; DRIVER_NAME_CAPACITY];
     let raw_name = cfg.name.as_bytes();
-    let name_len = raw_name.len().min(name_bytes.len());
-    name_bytes[..name_len].copy_from_slice(&raw_name[..name_len]);
+    let name_len = raw_name.len();
+    name_bytes[..name_len].copy_from_slice(raw_name);
 
     let header_size = std::mem::size_of::<DriverPackHeader>() as u32;
     let manifest_size = std::mem::size_of::<DriverManifestV1>() as u32;
