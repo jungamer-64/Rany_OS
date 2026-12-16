@@ -184,7 +184,7 @@ impl ExoShell {
 
   sys.* - System
     sys.info()            - System information
-    sys.memory()          - Memory usage
+    sys.memory()          - Managed physical memory (KiB); available_kb is an estimate, not an allocation guarantee
     sys.cpu()             - CPU snapshot; each CPU's numa_node is the raw firmware
                             proximity domain (nil if absent), not a normalized memory node ID
     sys.time()            - Time information
