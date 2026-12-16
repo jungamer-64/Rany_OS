@@ -11,15 +11,13 @@ use kernel_api::service::kernel::instance as kernel;
 
 /// Async sleep for specified milliseconds
 ///
-/// Non-blocking: other tasks continue running.
+/// Polls the kernel clock and yields between checks instead of registering a timer.
 ///
 /// # Example
 /// ```rust,ignore
 /// app_sdk::sleep(500).await;  // Wait 500ms
 /// ```
 pub async fn sleep(ms: u64) {
-    // Simple busy-wait implementation using kernel services
-    // In a real implementation, this would register with a timer queue
     let start = kernel().current_tick();
     let target = start + ms;
 
@@ -32,12 +30,17 @@ pub async fn sleep(ms: u64) {
     }
 }
 
-/// Yield CPU to other tasks
+/// Cooperatively yield once to the executor.
 pub async fn yield_now() {
-    // Simple yield implementation
+    let mut yielded = false;
     core::future::poll_fn(|cx| {
-        cx.waker().wake_by_ref();
-        core::task::Poll::Ready(())
+        if yielded {
+            core::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            core::task::Poll::Pending
+        }
     })
     .await;
 }
@@ -70,4 +73,46 @@ macro_rules! app_println {
     ($($arg:tt)*) => ({
         $crate::print(format_args!("{}\n", format_args!($($arg)*)));
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{sync::Arc, task::Wake};
+    use core::{
+        future::Future,
+        pin::pin,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Poll, Waker},
+    };
+
+    use super::yield_now;
+
+    struct WakeCounter(AtomicUsize);
+
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn yield_now_suspends_once_and_wakes_once_per_future() {
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut first = pin!(yield_now());
+        let mut second = pin!(yield_now());
+
+        assert_eq!(first.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        assert_eq!(second.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(counter.0.load(Ordering::Relaxed), 2);
+        assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(()));
+        assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(()));
+        assert_eq!(counter.0.load(Ordering::Relaxed), 2);
+    }
 }
