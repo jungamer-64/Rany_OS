@@ -39,8 +39,12 @@ impl BlockWalStorage {
             .get_device_ops(device)
             .ok_or(WalError::BackendUnavailable)?;
         let geometry = owner.block_geometry().ok_or(WalError::BackendUnavailable)?;
-        if !owner.is_ready() || block_count == 0 {
+        let ready = owner.is_ready();
+        if block_count == 0 {
             return Err(WalError::InvalidConfig);
+        }
+        if !ready {
+            return Err(WalError::BackendUnavailable);
         }
         let end = first_block
             .checked_add(block_count)
