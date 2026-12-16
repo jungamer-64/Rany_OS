@@ -52,7 +52,7 @@ If your driver needs to run as a standalone cell:
 - `target/x86_64-exorust/<profile>/boot_artifacts/drivers` is now the default runtime payload consumed by the QEMU profiles.
 - Built-in kernel drivers are fallback-only when staged matching returns `NoMatch`. A failed or uncertain staged start remains the function's authority and prohibits built-in reacquisition.
 
-This directory has a verification script that checks for unauthorized kernel dependencies as part of CI: `scripts/check-driver-deps.ps1`.
+Use `make check-driver-deps` (PowerShell) for a local manifest text check for bare `rany_kernel` and `kernel` assignment keys. GitHub Actions runs a separate driver isolation check.
 
 ## 関連文書
 

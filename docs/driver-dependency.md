@@ -41,7 +41,7 @@ Drivers are intended to be built separately from the kernel core and must not de
 
 ## CI による検証
 
-- The repository provides `scripts/check-driver-deps.ps1` which scans driver Cargo.toml files and enforces the rule.
+- For a local check, `make check-driver-deps` invokes `scripts/check-driver-deps.ps1`. It scans driver manifests for bare `rany_kernel` and `kernel` assignment keys; it does not resolve dependencies. CI runs a separate driver isolation check.
 - `scripts/check-kernel-api-surface.sh` also rejects legacy `alloc_dma(...)`, driver-side hardware programming via legacy DMA address getters, and ad-hoc PCI locator bit packing in `drivers/`.
 - Include this check in CI pipelines to prevent regressions.
 

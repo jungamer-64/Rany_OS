@@ -1,13 +1,13 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-    Check driver dependencies to ensure drivers don't depend on the kernel crate.
+    Check driver manifests for bare kernel assignment keys.
 .DESCRIPTION
-    This script scans all Cargo.toml files under drivers/* and validates that:
-    - Drivers do NOT depend on the 'kernel' crate
-    - Drivers SHOULD have a dependency on 'kernel_api' (optional warning)
+    Locally scans Cargo.toml files in immediate subdirectories of drivers/.
+    - Flags bare 'rany_kernel' and legacy 'kernel' assignment keys.
+    - Warns if the bare 'kernel_api' assignment key is missing.
 
-    Exits with non-zero code if violations are found.
+    Exits with non-zero code if a prohibited key is found. Does not resolve dependencies.
 #>
 
 $ErrorActionPreference = "Stop"
@@ -36,10 +36,9 @@ foreach ($driver in $drivers) {
 
     $content = Get-Content $cargoPath -Raw
 
-    # Check for kernel dependency in a dependency table entry (exact match)
-    # Use regex to avoid matching kernel_api
-    if ($content -match '(^|\n)\s*kernel\s*=') {
-        Write-Output "ERROR: [$($driver.Name)] Cargo.toml depends on 'kernel' crate. Drivers must not depend on kernel."
+    # Match bare assignment keys, not resolved packages; excludes kernel_api.
+    if ($content -match '(^|\n)\s*(?:rany_)?kernel\s*=') {
+        Write-Output "ERROR: [$($driver.Name)] Cargo.toml contains a prohibited kernel assignment key ('rany_kernel' or 'kernel')."
         $foundViolation = $true
     }
 
@@ -60,11 +59,11 @@ if ($foundWarnings.Count -gt 0) {
 
 if ($foundViolation) {
     Write-Output ""
-    Write-Output "One or more drivers depend on 'kernel' crate. Fix them by depending on 'kernel_api' instead."
+    Write-Output "One or more driver manifests contain a prohibited kernel assignment key. Depend on 'kernel_api' instead."
     Pop-Location | Out-Null
     exit 1
 }
 
-Write-Output "All drivers satisfy dependency policy."
+Write-Output "No bare 'rany_kernel' or 'kernel' assignment keys found in driver manifests."
 Pop-Location | Out-Null
 exit 0
