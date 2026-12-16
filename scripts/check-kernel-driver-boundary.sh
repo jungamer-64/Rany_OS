@@ -30,6 +30,12 @@ if matches=$(rg -n "${exclude[@]}" -- "$pattern" kernel/src); then
   echo "ERROR: direct *_driver crate references remain outside the kernel provider boundary allowlist:"
   echo "$matches"
   exit 1
+else
+  scan_status=$?
+  if [ "$scan_status" -ne 1 ]; then
+    echo "ERROR: kernel driver boundary scan failed (rg exit $scan_status)." >&2
+    exit "$scan_status"
+  fi
 fi
 
 echo "PASS: kernel driver boundary check passed."
