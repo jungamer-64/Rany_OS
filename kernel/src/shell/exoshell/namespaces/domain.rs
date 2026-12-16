@@ -68,6 +68,13 @@ impl DomainNamespace {
         ExoValue::Array(result)
     }
 
+    fn info_argument(args: &[ExoValue<'static>]) -> Result<u64, ExoValue<'static>> {
+        match args.first() {
+            Some(ExoValue::Int(id)) => Ok(*id as u64),
+            _ => Err(ExoValue::Error(String::from("Usage: domain.info(id)"))),
+        }
+    }
+
     /// 特定ドメインの情報
     pub fn info(id: u64, caps: &crate::security::CapabilitySet) -> ExoValue<'static> {
         if let Err(e) = Self::require_ptrace_for_info(id, caps) {
@@ -125,16 +132,10 @@ impl ShellNamespace for DomainNamespace {
         Box::pin(async move {
             match method {
                 "list" => Self::list(caps),
-                "info" => {
-                    let id = args
-                        .first()
-                        .and_then(|v| match v {
-                            ExoValue::Int(n) => Some(*n as u64),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    Self::info(id, caps)
-                }
+                "info" => match Self::info_argument(args) {
+                    Ok(id) => Self::info(id, caps),
+                    Err(error) => error,
+                },
                 "kill" => {
                     let id = args
                         .first()
@@ -151,5 +152,22 @@ impl ShellNamespace for DomainNamespace {
                 )),
             }
         })
+    }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn info_argument_requires_an_explicit_integer() {
+    let invalid: &[&[ExoValue<'static>]] = &[&[], &[ExoValue::Bool(false)]];
+    for args in invalid {
+        assert_eq!(
+            DomainNamespace::info_argument(args),
+            Err(ExoValue::Error(String::from("Usage: domain.info(id)")))
+        );
+    }
+
+    for id in [0, 42] {
+        let args = [ExoValue::Int(id), ExoValue::Nil];
+        assert_eq!(DomainNamespace::info_argument(&args), Ok(id as u64));
     }
 }
