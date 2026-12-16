@@ -205,7 +205,10 @@ mod tests {
             map_direct_control_error(FsError::NotSupported),
             KapiError::NotSupported
         );
-        assert_eq!(map_direct_control_error(FsError::IoError), KapiError::IoError);
+        assert_eq!(
+            map_direct_control_error(FsError::IoError),
+            KapiError::IoError
+        );
         assert_eq!(
             map_direct_control_error(FsError::InvalidArgument),
             KapiError::IoError
