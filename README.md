@@ -28,7 +28,7 @@ ExoRust は、Linux / POSIX 互換を前提にせず、Rust の所有権モデ�
 # カーネルのビルド（keys/kernel_pub.key を用意済みの場合）
 make build-kernel
 
-# host 純テスト
+# Linux のホスト純テスト（ワークスペースの既定メンバー）
 cargo test
 
 # full-boot QEMU required tier
@@ -36,6 +36,12 @@ cargo test -p qemu-tests fullboot_pr_required -- --exact --nocapture
 
 # multicore smoke run
 make smoke-multicore-vfio
+```
+
+Windows MSVC（x86_64）でカーネルライブラリだけをホストテストする場合は、リポジトリ指定の nightly で次を実行します。`std` を有効にし、テストは別プロセスで1件ずつ実行します。
+
+```powershell
+cargo --config unstable.panic-abort-tests=true test -p rany_kernel --lib --features std --target x86_64-pc-windows-msvc -- --test-threads=1
 ```
 
 詳細な boot 手順や検証条件は [docs/kernel-boot-sequence.md](docs/kernel-boot-sequence.md) と [bootloader/future-roadmap.md](bootloader/future-roadmap.md) を参照してください。
