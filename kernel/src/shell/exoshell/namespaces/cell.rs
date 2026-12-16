@@ -1005,7 +1005,7 @@ impl CellNamespace {
                     &mut map,
                     "message",
                     Self::vstr(format!(
-                        "DriverCell {} swapped: {} -> {}",
+                        "DriverCell {} activated: {} -> {}; entered validation",
                         id.as_u64(),
                         result.old_cell_id.as_u64(),
                         result.new_cell_id.as_u64()
