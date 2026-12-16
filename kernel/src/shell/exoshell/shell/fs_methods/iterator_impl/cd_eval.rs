@@ -572,18 +572,20 @@ impl ExoShell {
         }
     }
 
-    /// ファイルパス補完
-    pub(super) fn complete_filepath(&self, input: &str) -> Option<Vec<String>> {
-        let quote_pos = input.rfind(|c| c == '"' || c == '\'')?;
-        let quote_char = input.chars().nth(quote_pos)?;
-
-        let after_quote = &input[quote_pos + 1..];
+    fn split_quoted_filepath(input: &str) -> Option<(&str, &str)> {
+        let (quote_pos, quote_char) = input
+            .char_indices()
+            .rfind(|&(_, c)| c == '"' || c == '\'')?;
+        let (prefix_before_quote, after_quote) = input.split_at(quote_pos + 1);
         if after_quote.contains(quote_char) {
             return None;
         }
+        Some((prefix_before_quote, after_quote))
+    }
 
-        let path_prefix = after_quote;
-        let prefix_before_quote = &input[..quote_pos + 1];
+    /// ファイルパス補完
+    pub(super) fn complete_filepath(&self, input: &str) -> Option<Vec<String>> {
+        let (prefix_before_quote, path_prefix) = Self::split_quoted_filepath(input)?;
 
         let (dir_path, name_prefix) = Self::split_path_prefix(path_prefix, self.cwd.as_str());
 
@@ -644,5 +646,28 @@ impl ExoShell {
     /// 履歴を設定（同期用）
     pub fn set_history(&mut self, history: Vec<String>) {
         self.history = history;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExoShell;
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn quoted_filepath_uses_last_quote_byte_index() {
+        assert_eq!(
+            ExoShell::split_quoted_filepath("echo \"資料\" './fi"),
+            Some(("echo \"資料\" '", "./fi"))
+        );
+        assert_eq!(
+            ExoShell::split_quoted_filepath("echo 'é🙂' \"/文"),
+            Some(("echo 'é🙂' \"", "/文"))
+        );
+        assert_eq!(
+            ExoShell::split_quoted_filepath("echo \\\"./fi"),
+            Some(("echo \\\"", "./fi"))
+        );
+        assert_eq!(ExoShell::split_quoted_filepath("echo 資料"), None);
     }
 }
