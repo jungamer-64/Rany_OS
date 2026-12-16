@@ -291,22 +291,34 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
-    - name: Count lines of code
+    - name: Count kernel Rust files and source lines
+      shell: bash
       run: |
-        echo "=== Source Files ==="
-        find src -name '*.rs' | wc -l
-        echo "=== Lines of Code ==="
-        find src -name '*.rs' -exec cat {} \; | wc -l
-    
-    - name: Count unsafe blocks
+        set -eo pipefail
+        files=$(find kernel/src -type f -name '*.rs' -printf '.' | wc -c)
+        lines=$(find kernel/src -type f -name '*.rs' -exec cat {} + | wc -l)
+        echo "=== Kernel Rust source files ==="
+        echo "$files"
+        echo "=== Kernel Rust source lines (wc -l) ==="
+        echo "$lines"
+
+    - name: Count kernel Rust lines containing 'unsafe'
+      shell: bash
       run: |
-        echo "=== Unsafe Blocks ==="
-        grep -r "unsafe" src --include="*.rs" | wc -l || echo "0"
-    
-    - name: Check for TODO/FIXME
+        set -eo pipefail
+        lines=$({ grep -r --include='*.rs' 'unsafe' kernel/src || test "$?" -eq 1; } | wc -l)
+        echo "=== Kernel Rust lines containing 'unsafe' ==="
+        echo "$lines"
+
+    - name: Check kernel Rust sources for TODO/FIXME
+      shell: bash
       run: |
-        echo "=== TODOs ==="
-        grep -rn "TODO\|FIXME" src --include="*.rs" || echo "None found"
+        echo "=== Kernel Rust TODO/FIXME matches ==="
+        grep -rnE --include='*.rs' 'TODO|FIXME' kernel/src || {
+          status=$?
+          if [ "$status" -ne 1 ]; then exit "$status"; fi
+          echo "None found"
+        }
 
   # ============================================================================
   # Driver Isolation Check
