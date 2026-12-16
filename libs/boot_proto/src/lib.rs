@@ -803,13 +803,13 @@ impl Default for UefiRuntimeInfo {
 pub struct RuntimeMemoryRegion {
     /// Physical address of the region.
     pub phys_addr: u64,
-    /// Virtual address (to be set by kernel).
+    /// HHDM virtual address computed by the bootloader; not proof of an installed mapping.
     pub virt_addr: u64,
     /// Size in pages (4KB each).
     pub page_count: u64,
     /// Memory type (from UEFI).
     pub memory_type: u32,
-    /// Memory attributes.
+    /// Low 32 bits of the original UEFI memory descriptor's attribute flags.
     pub attributes: u32,
 }
 
