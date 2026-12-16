@@ -241,8 +241,8 @@ impl ExoShell {
     ) -> ExoValue<'static> {
         match method {
             "len" | "count" => ExoValue::Int(list.len() as i64),
-            "first" | "head" => list.first().cloned().unwrap_or(ExoValue::Nil),
-            "last" | "tail" => list.last().cloned().unwrap_or(ExoValue::Nil),
+            "first" | "head" => list.into_iter().next().unwrap_or(ExoValue::Nil),
+            "last" | "tail" => list.into_iter().next_back().unwrap_or(ExoValue::Nil),
             "reverse" => ExoValue::Array(list.into_iter().rev().collect()),
             "sum" | "avg" | "average" | "min" | "max" => Self::apply_array_aggregate(list, method),
             "take" | "limit" | "skip" | "offset" => {
@@ -288,8 +288,8 @@ impl ExoShell {
             }
             "zip" => {
                 let args = self.evaluate_args(args).await;
-                let other = match args.first() {
-                    Some(ExoValue::Array(arr)) => arr.clone(),
+                let other = match args.into_iter().next() {
+                    Some(ExoValue::Array(arr)) => arr,
                     _ => return ExoValue::Error(String::from("zip requires an array argument")),
                 };
                 let zipped: Vec<ExoValue<'static>> = list
