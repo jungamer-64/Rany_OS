@@ -66,6 +66,20 @@ pub(crate) fn interface_config_snapshot(
     })
 }
 
+fn add_stack_stats(snapshot: &mut InterfaceStatsSnapshot, stats: &stack::NetworkStats) {
+    use core::sync::atomic::Ordering::Relaxed;
+
+    snapshot.rx_packets += stats.rx_packets.load(Relaxed);
+    snapshot.tx_packets += stats.tx_packets.load(Relaxed);
+    snapshot.rx_bytes += stats.rx_bytes.load(Relaxed);
+    snapshot.tx_bytes += stats.tx_bytes.load(Relaxed);
+    snapshot.rx_errors += stats.rx_errors.load(Relaxed);
+    snapshot.tx_errors = snapshot
+        .tx_errors
+        .saturating_add(stats.tx_errors.load(Relaxed));
+    snapshot.rx_dropped += stats.rx_dropped.load(Relaxed);
+}
+
 pub(crate) fn interface_stats_snapshot_with_stack_in(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
@@ -90,18 +104,7 @@ pub(crate) fn interface_stats_snapshot_with_stack_in(
             && Some(resources.cpu_id) == current_cpu
         {
             if let Some(stats) = stack.interface_stats(if_id) {
-                stack_snapshot.rx_packets +=
-                    stats.rx_packets.load(core::sync::atomic::Ordering::Relaxed);
-                stack_snapshot.tx_packets +=
-                    stats.tx_packets.load(core::sync::atomic::Ordering::Relaxed);
-                stack_snapshot.rx_bytes +=
-                    stats.rx_bytes.load(core::sync::atomic::Ordering::Relaxed);
-                stack_snapshot.tx_bytes +=
-                    stats.tx_bytes.load(core::sync::atomic::Ordering::Relaxed);
-                stack_snapshot.rx_errors +=
-                    stats.rx_errors.load(core::sync::atomic::Ordering::Relaxed);
-                stack_snapshot.rx_dropped +=
-                    stats.rx_dropped.load(core::sync::atomic::Ordering::Relaxed);
+                add_stack_stats(&mut stack_snapshot, stats);
                 found_any = true;
             }
             continue;
@@ -111,15 +114,7 @@ pub(crate) fn interface_stats_snapshot_with_stack_in(
             && let Some(stack) = guard.as_ref()
             && let Some(stats) = stack.interface_stats(if_id)
         {
-            stack_snapshot.rx_packets +=
-                stats.rx_packets.load(core::sync::atomic::Ordering::Relaxed);
-            stack_snapshot.tx_packets +=
-                stats.tx_packets.load(core::sync::atomic::Ordering::Relaxed);
-            stack_snapshot.rx_bytes += stats.rx_bytes.load(core::sync::atomic::Ordering::Relaxed);
-            stack_snapshot.tx_bytes += stats.tx_bytes.load(core::sync::atomic::Ordering::Relaxed);
-            stack_snapshot.rx_errors += stats.rx_errors.load(core::sync::atomic::Ordering::Relaxed);
-            stack_snapshot.rx_dropped +=
-                stats.rx_dropped.load(core::sync::atomic::Ordering::Relaxed);
+            add_stack_stats(&mut stack_snapshot, stats);
             found_any = true;
         }
     }
@@ -348,6 +343,32 @@ pub async fn list_interfaces_in(runtime: NetRuntimeHandle) -> alloc::vec::Vec<In
         Ok(()) => command_future.await,
         Err(_) => list_interfaces_from_runtime_in(runtime),
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn interface_stats_accumulate_tx_errors_across_stacks() {
+    let first = stack::NetworkStats::default();
+    let second = stack::NetworkStats::default();
+    first.record_tx_error();
+    second.record_tx_error();
+    second.record_tx_error();
+
+    let mut snapshot = InterfaceStatsSnapshot {
+        if_id: 7,
+        rx_packets: 0,
+        tx_packets: 0,
+        rx_bytes: 0,
+        tx_bytes: 0,
+        rx_errors: 0,
+        tx_errors: 0,
+        rx_dropped: 0,
+    };
+    add_stack_stats(&mut snapshot, &first);
+    assert_eq!(snapshot.tx_errors, 1);
+    add_stack_stats(&mut snapshot, &second);
+    assert_eq!(snapshot.tx_errors, 3);
+    assert_eq!(snapshot.rx_errors, 0);
 }
 
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
