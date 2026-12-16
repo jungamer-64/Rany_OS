@@ -10,7 +10,7 @@
 .PARAMETER GdbDebug
     Enable GDB stub on port 1234 and freeze CPU at startup.
 .PARAMETER Memory
-    Memory size in MB (default: 512).
+    Memory size in MiB (default: 512).
 .PARAMETER Smp
     Number of CPU cores (default: 4).
 .PARAMETER Clean
@@ -592,7 +592,7 @@ function Start-Qemu {
             "-numa", "node,nodeid=0,cpus=0-$($coresNode0-1),memdev=mem0",
             "-numa", "node,nodeid=1,cpus=$($coresNode0)-$($Smp-1),memdev=mem1"
         )
-        Write-Done "[NUMA] 2-node topology: node0 $coresNode0 cores ${memNode0}MB, node1 $($Smp - $coresNode0) cores ${memNode1}MB"
+        Write-Done "[NUMA] 2-node topology: node0 $coresNode0 cores ${memNode0} MiB, node1 $($Smp - $coresNode0) cores ${memNode1} MiB"
     }
     
     # [ExoRust] VirtIO Network with mandatory translated IOMMU support
