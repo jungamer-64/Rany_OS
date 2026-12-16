@@ -150,12 +150,19 @@ pub(super) fn write_blocks_dma(
     })
 }
 
+fn map_direct_control_error(cause: crate::fs::FsError) -> KapiError {
+    match cause {
+        crate::fs::FsError::NotSupported => KapiError::NotSupported,
+        _ => KapiError::IoError,
+    }
+}
+
 pub(super) fn flush_direct(
     handle: DirectBlockHandle,
 ) -> Pin<Box<dyn Future<Output = KapiResult<()>> + Send>> {
     Box::pin(async move {
         let direct = resolve_direct_handle(handle)?;
-        direct.flush().await.map_err(|_| KapiError::IoError)
+        direct.flush().await.map_err(map_direct_control_error)
     })
 }
 
@@ -169,7 +176,7 @@ pub(super) fn discard_direct(
         direct
             .discard(block_offset, block_count)
             .await
-            .map_err(|_| KapiError::IoError)
+            .map_err(map_direct_control_error)
     })
 }
 
@@ -184,4 +191,24 @@ pub(super) fn block_size(device_id: u64) -> Option<u64> {
 pub(super) fn sgl_max_entries(_device_id: u64) -> Option<usize> {
     // This device path describes transfers with PRPs, without an SGL grant.
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KapiError, map_direct_control_error};
+    use crate::fs::FsError;
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn direct_control_preserves_only_not_supported() {
+        assert_eq!(
+            map_direct_control_error(FsError::NotSupported),
+            KapiError::NotSupported
+        );
+        assert_eq!(map_direct_control_error(FsError::IoError), KapiError::IoError);
+        assert_eq!(
+            map_direct_control_error(FsError::InvalidArgument),
+            KapiError::IoError
+        );
+    }
 }
