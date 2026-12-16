@@ -31,9 +31,9 @@
 .PARAMETER Lint
     Run cargo fmt and clippy checks before building.
 .PARAMETER Numa
-    Enable NUMA topology simulation (default: enabled, 2 nodes).
+    Automatically add two NUMA nodes when -Smp is at least 2 (enabled by default).
 .PARAMETER NoNuma
-    Disable NUMA topology simulation.
+    Skip automatic NUMA setup; -QemuExtraArgs are still passed through.
 .PARAMETER Network
     Enable VirtIO network device with IOMMU support (hostfwd: udp 5555->80).
 .PARAMETER Networks
