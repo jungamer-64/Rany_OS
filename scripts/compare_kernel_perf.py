@@ -31,11 +31,15 @@ CASE_CHOICES = ALL_CASES + ADDITIONAL_CASES
 
 def read_metrics(output, serial):
     metrics = {}
+    workload_statuses = {}
     repeated = {}
     for line in serial.splitlines():
         if "[kernel-perf]" in line:
             fields = dict(re.findall(r"(\w+)=([^\s]+)", line.split("[kernel-perf]", 1)[1]))
-            if "status" not in fields:
+            if "status" in fields:
+                if "workload" in fields:
+                    workload_statuses[fields["workload"]] = fields["status"]
+            else:
                 name = fields.pop("workload")
                 values = {key: int(value) for key, value in fields.items()}
                 if values["total_cycles"]:
@@ -57,7 +61,7 @@ def read_metrics(output, serial):
     boot = re.search(r"\[boot-perf\] wall_us=(\d+)", output)
     if boot:
         metrics["boot_complete"] = {"wall_us": int(boot[1])}
-    return metrics
+    return metrics, workload_statuses
 
 
 @contextmanager
@@ -128,13 +132,16 @@ def collect(root, case, log_base, runner=None):
         raise RuntimeError(f"{case_id}: runner did not report its serial log")
     serial = Path(serial_path[1]).read_text(encoding="utf-8", errors="replace")
     log_base.with_suffix(".serial.log").write_text(serial, encoding="utf-8")
-    metrics = read_metrics(output, serial)
+    metrics, workload_statuses = read_metrics(output, serial)
     if not metrics:
         raise RuntimeError(f"{case_id}: no performance results in {log_base.with_suffix('.serial.log')}")
     elf = root / "target" / "x86_64-exorust" / "release" / "exorust_kernel"
     with elf.open("rb") as image:
         digest = hashlib.file_digest(image, "sha256").hexdigest()
-    return {"elf_sha256": digest, "elf_bytes": elf.stat().st_size, "metrics": metrics}
+    result = {"elf_sha256": digest, "elf_bytes": elf.stat().st_size, "metrics": metrics}
+    if workload_statuses:
+        result["workload_statuses"] = workload_statuses
+    return result
 
 
 def compare(pairs, noise):
