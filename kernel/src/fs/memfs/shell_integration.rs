@@ -355,7 +355,8 @@ pub fn read_file_content(path: &str, cwd: &str) -> FsResult<Vec<u8>> {
     }
 
     let mut buf = alloc::vec![0u8; attr.size as usize];
-    let _ = inode.read(0, &mut buf)?;
+    let bytes_read = inode.read(0, &mut buf)?;
+    buf.truncate(bytes_read);
     Ok(buf)
 }
 
