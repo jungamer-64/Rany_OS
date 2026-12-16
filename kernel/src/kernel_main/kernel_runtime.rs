@@ -822,13 +822,13 @@ async fn network_bootstrap_task() {
     };
 
     if ping_targets.is_empty() {
-        warn!(target: "net_boot", "No gateway available (DHCP not bound); skipping connectivity check");
+        warn!(target: "net_boot", "Skipping connectivity check: no gateway target selected");
         log_network_port_snapshot("no-gateway");
         let (port_count, rx_packets, tx_packets, tx_errors, rx_errors) =
             aggregate_port_runtime_stats();
         info!(
             target: "net_boot",
-            "Network bootstrap complete (no DHCP): ports={} rx={} tx={} tx_err={} rx_err={}",
+            "Network bootstrap complete (gateway check skipped): ports={} rx={} tx={} tx_err={} rx_err={}",
             port_count,
             rx_packets,
             tx_packets,
