@@ -142,6 +142,5 @@ echo "[driver_cell_probe_fixtures] building staged PCI probe pack"
     --pci-subclass 0x03 \
     --pci-prog-if 0x00)
 echo "[driver_cell_probe_fixtures] wrote $DEPLOY_DIR/driver_cell_probe_pci.cell"
-echo "[driver_cell_probe_fixtures] run.sh will auto-deploy:"
-echo "  - $DEPLOY_DIR/* -> /cells/*"
+printf '[driver_cell_probe_fixtures] Fixture staging directory: %s\n' "$DEPLOY_DIR"
 echo "[driver_cell_probe_fixtures] build target spec: $CELL_TARGET_SPEC"
