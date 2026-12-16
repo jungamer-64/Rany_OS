@@ -84,6 +84,7 @@ OVMF_VARS_LOCAL := $(BUILD_DIR)/OVMF_VARS.fd
 
 # --- Cargo 共通ビルドフラグ ---
 CARGO_BUILD_STD := -Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem
+KERNEL_VERIFY_FEATURE_ARGS = $(if $(strip $(FEATURES)),--features "$(FEATURES)")
 
 # カンマリテラル (QEMU引数内で使用)
 comma := ,
@@ -924,7 +925,7 @@ lint:
 	fi
 	@printf '   -> \033[32m%s\033[0m\n' "Running Clippy on kernel..."
 	@$(CARGO) clippy -p $(KERNEL_CRATE) --target $(TARGET_KERNEL).json \
-		-Z json-target-spec $(CARGO_BUILD_STD) -- -D warnings
+		-Z json-target-spec $(CARGO_BUILD_STD) $(KERNEL_VERIFY_FEATURE_ARGS) -- -D warnings
 	@printf '   -> \033[32m%s\033[0m\n' "Running Clippy on loader..."
 	@$(CARGO) clippy -p $(LOADER_CRATE) --target $(TARGET_LOADER) \
 		$(CARGO_BUILD_STD) -- -D warnings
@@ -934,13 +935,13 @@ lint:
 check:
 	@echo "Checking code..."
 	$(CARGO) check -p $(KERNEL_CRATE) --target $(TARGET_KERNEL).json \
-		-Z json-target-spec $(CARGO_BUILD_STD)
+		-Z json-target-spec $(CARGO_BUILD_STD) $(KERNEL_VERIFY_FEATURE_ARGS)
 
 # Clippy (カーネルのみ)
 clippy:
 	@echo "Running clippy..."
 	$(CARGO) clippy -p $(KERNEL_CRATE) --target $(TARGET_KERNEL).json \
-		-Z json-target-spec $(CARGO_BUILD_STD) -- -D warnings
+		-Z json-target-spec $(CARGO_BUILD_STD) $(KERNEL_VERIFY_FEATURE_ARGS) -- -D warnings
 
 # コードフォーマット
 fmt:
