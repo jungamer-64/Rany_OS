@@ -144,17 +144,28 @@ impl ExoShell {
                 }
             }
             "sqrt" => {
-                // sqrt without libm is hard in no_std core.
-                // Using a very simple Newton-Raphson for basic shell needs if f > 0
                 if f < 0.0 {
                     ExoValue::Error(String::from("Cannot take sqrt of negative number"))
                 } else if f == 0.0 {
                     ExoValue::Float(0.0)
                 } else {
-                    let mut x = f;
-                    let mut y = 1.0;
+                    let (mut x, mut y) = if f.is_finite() {
+                        let bits = f.to_bits();
+                        let biased_exponent = (bits >> 52) as i32;
+                        let exponent = if biased_exponent == 0 {
+                            // For a subnormal, bit 0 has weight 2^-1074.
+                            63 - bits.leading_zeros() as i32 - 1074
+                        } else {
+                            biased_exponent - 1023
+                        };
+                        // The seed is at most sqrt(f) and more than half of it.
+                        let seed_exponent = exponent.div_euclid(2) + 1023;
+                        let seed = f64::from_bits((seed_exponent as u64) << 52);
+                        (seed, f / seed)
+                    } else {
+                        (f, 1.0)
+                    };
                     for _ in 0..10 {
-                        // 10 iterations is enough for shell display
                         x = (x + y) / 2.0;
                         y = f / x;
                     }
@@ -542,6 +553,30 @@ impl ExoShell {
                 ExoValue::Bool(found)
             }
             _ => ExoValue::Nil,
+        }
+    }
+}
+
+#[cfg(test)]
+mod float_method_tests {
+    use super::{ExoShell, ExoValue};
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn float_sqrt_converges_from_tiny_to_large_positive_values() {
+        let min_subnormal = f64::from_bits(1);
+        let min_subnormal_root = f64::from_bits((1023_u64 - 537) << 52);
+        for (value, expected) in [(4.0, 2.0), (0.25, 0.5), (min_subnormal, min_subnormal_root)] {
+            assert_eq!(
+                ExoShell::apply_float_method(value, "sqrt", &[]),
+                ExoValue::Float(expected)
+            );
+        }
+        for (value, expected) in [(100_000_000.0, 10_000.0), (1e300, 1e150)] {
+            let ExoValue::Float(actual) = ExoShell::apply_float_method(value, "sqrt", &[]) else {
+                panic!("positive square root should return Float");
+            };
+            assert!((actual / expected - 1.0).abs() <= 1e-12);
         }
     }
 }
