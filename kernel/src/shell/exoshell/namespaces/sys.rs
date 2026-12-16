@@ -655,6 +655,14 @@ impl SysNamespace {
         }
     }
 
+    fn terminated_domain_count(domains: &kernel_api::shell::DomainMonitorInfo) -> usize {
+        // One registry sample partitions total into running, stopped and terminated.
+        domains
+            .total
+            .saturating_sub(domains.running)
+            .saturating_sub(domains.stopped)
+    }
+
     /// システムモニター情報
     pub fn monitor(caps: &CapabilitySet) -> ExoValue<'static> {
         if let Err(e) = Self::require_sys_admin(caps, "sys.monitor") {
@@ -698,6 +706,10 @@ impl SysNamespace {
         dom.insert(
             String::from("stopped"),
             ExoValue::Int(info.domains.stopped as i64),
+        );
+        dom.insert(
+            String::from("terminated"),
+            ExoValue::Int(Self::terminated_domain_count(&info.domains) as i64),
         );
         map.insert(String::from("domains"), ExoValue::Map(dom));
 
@@ -962,5 +974,18 @@ mod tests {
         assert_eq!(SysNamespace::estimated_available_kb(1024, 896), 1024);
         assert_eq!(SysNamespace::estimated_available_kb(1024, 1024), 1024);
         assert_eq!(SysNamespace::estimated_available_kb(0, 0), 0);
+    }
+
+    #[test]
+    fn monitor_terminated_domains_come_from_the_domain_partition() {
+        let mut domains = kernel_api::shell::DomainMonitorInfo {
+            total: 5,
+            running: 2,
+            stopped: 1,
+        };
+        assert_eq!(SysNamespace::terminated_domain_count(&domains), 2);
+
+        domains.total = 3;
+        assert_eq!(SysNamespace::terminated_domain_count(&domains), 0);
     }
 }
