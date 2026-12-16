@@ -28,6 +28,12 @@ fn map_pixel_format(format: crate::graphics::PixelFormat) -> KapiPixelFormat {
     }
 }
 
+fn printable_ascii_byte(value: Option<char>) -> u8 {
+    value
+        .filter(|&ch| ch.is_ascii_graphic() || ch == ' ')
+        .map_or(0, |ch| ch as u8)
+}
+
 fn current_framebuffer_info() -> Option<KapiFramebufferInfo> {
     #[cfg(not(any(test, feature = "bench")))]
     {
@@ -169,7 +175,7 @@ impl GuiServices for KernelServiceHost {
             // `to_char()` returns an `Option<char>`. Convert to an ASCII
             // `u8` (0 if not printable) to match the `char_value` field in
             // the kernel API `KeyEvent` (which stores ASCII bytes).
-            let char_value = hid_event.to_char().map(|c| c as u8).unwrap_or(0u8);
+            let char_value = printable_ascii_byte(hid_event.to_char());
 
             let kapi_event = KapiKeyEvent {
                 scancode: hid_event.raw_scancode,
@@ -277,6 +283,23 @@ impl NetDeviceServices for KernelServiceHost {
         }
 
         net_devices_snapshot()
+    }
+}
+
+#[cfg(test)]
+mod printable_key_tests {
+    use super::printable_ascii_byte;
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn key_character_is_printable_ascii_or_zero() {
+        assert_eq!(printable_ascii_byte(Some('a')), b'a');
+        assert_eq!(printable_ascii_byte(Some(' ')), b' ');
+        assert_eq!(printable_ascii_byte(Some('\n')), 0);
+        assert_eq!(printable_ascii_byte(Some('\x03')), 0);
+        assert_eq!(printable_ascii_byte(Some('\x7f')), 0);
+        assert_eq!(printable_ascii_byte(Some('Ł')), 0);
+        assert_eq!(printable_ascii_byte(None), 0);
     }
 }
 
