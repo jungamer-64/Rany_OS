@@ -327,10 +327,11 @@ impl ExoShell {
                         _ => None,
                     })
                     .unwrap_or(2);
-                let chunks: Vec<ExoValue<'static>> = list
-                    .chunks(chunk_size)
-                    .map(|chunk| ExoValue::Array(chunk.to_vec()))
-                    .collect();
+                let mut items = list.into_iter();
+                let mut chunks = Vec::with_capacity(items.len().div_ceil(chunk_size));
+                while !items.as_slice().is_empty() {
+                    chunks.push(ExoValue::Array(items.by_ref().take(chunk_size).collect()));
+                }
                 ExoValue::Array(chunks)
             }
             "reduce" | "fold" => {
