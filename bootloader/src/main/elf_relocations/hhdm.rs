@@ -77,7 +77,7 @@ pub(crate) fn map_hhdm_and_identity(
     let mut current = first_region;
     let mut pages_1gb = 0u32;
     let mut pages_2mb = 0u32;
-    let mut pages_4kb = 0u32;
+    let mut pages_4kb = (first_region / page_table::PAGE_SIZE) as u32;
 
     // LOOP_PROOF: mode=condition; reason=Loop termination is governed by the while condition and exits when it becomes false.;
     while current < map_limit {
