@@ -93,7 +93,7 @@ jobs:
             echo "codacy_cli_analyze not installed; skipping. See docs/ for instructions to enable it.";
           fi
 
-      - name: cargo audit (optional)
+      - name: Run cargo audit
         run: |
           if ! command -v cargo-audit >/dev/null 2>&1; then
             cargo install cargo-audit --locked
