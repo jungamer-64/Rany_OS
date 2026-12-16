@@ -319,7 +319,7 @@ impl ExoShell {
   .abs()           - Absolute value
   .ceil()          - Ceiling
   .floor()         - Floor
-  .round(n?)       - Round (optional: n decimal places)
+  .round()         - Round to a whole number (decimal precision is not supported)
   .sqrt()          - Square root
   .to_int()        - Truncate to Int
   .to_string()     - Convert to String
