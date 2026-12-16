@@ -500,6 +500,8 @@ ExoShell の公開 namespace は、呼び出し元ドメインの `CapabilitySet
 | `cell.graph()` / `cell.inspect_artifact(path)` / `cell.epoch_status()` | `CAP_FOWNER` | `Permission denied` |
 | `driver.list()` / `driver.stats()` / `driver.status(id)` | `CAP_FOWNER` | `Permission denied` |
 
+`cell.inspect_artifact(path)` は生の ELF（`.raw.cell` や ELF のままの `.cell`）の Type ID 依存を調べます。同じ `.cell` 拡張子でも EXDRV ドライバーパックは対象外です。
+
 ### `net.*`
 
 | Method | Required Capability | 備考 |
