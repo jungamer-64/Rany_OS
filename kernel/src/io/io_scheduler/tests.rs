@@ -100,6 +100,27 @@ fn test_io_mode_stats() {
 
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+fn io_mode_ignores_unmeasured_latency_but_accepts_measured_zero() {
+    let controller = DeviceIoModeController::new(DeviceId::Custom(1), ModeThresholds::default());
+
+    for now in [100, 200, 300] {
+        assert_eq!(controller.evaluate_mode(now), None);
+        assert_eq!(controller.current_mode(), IoMode::Interrupt);
+    }
+
+    for now in [400, 500] {
+        controller.record_completion(0);
+        assert_eq!(controller.evaluate_mode(now), None);
+        assert_eq!(controller.current_mode(), IoMode::Interrupt);
+    }
+
+    controller.record_completion(0);
+    assert_eq!(controller.evaluate_mode(600), Some(IoMode::Polling));
+    assert_eq!(controller.current_mode(), IoMode::Polling);
+}
+
+#[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+#[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 fn test_scheduler_submit() {
     let scheduler = registered_scheduler();
     let device = DeviceId::Nvme {

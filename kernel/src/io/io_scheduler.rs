@@ -593,6 +593,11 @@ impl DeviceIoModeController {
             return None;
         }
 
+        // No measurements is not a measured latency of zero.
+        if self.stats.total_count() == 0 {
+            return None;
+        }
+
         let current = self.current_mode();
         let iops = self.stats.iops();
         let avg_latency = self.stats.avg_latency_us();
