@@ -41,7 +41,7 @@ Accepted ADR を優先してください。
 - `rx_event_to_udp_wake` は、通常のワーカーが稼働し、UDP 受信タスクが空キューで待機している状態で、テスト用ポートのイベント投入からデータグラム受信までを測定する。フレームの準備とサンプル間の待機は計測区間の外に置く。単独実行時は背景トラフィックを避けるため起動用 NIC を接続しない。
 - TCG 上の cycle throughput は変更間の比較値であり、実 NIC throughput の代用ではない。
 - QEMU VirtIO の RX/TX/recycle case は ownership と integration の gate であり、その測定値だけから実 NIC の `>= 10Gbps` 達成を主張しない。
-- MM の比較は同一 release 構成で warm/cold alloc/free、連続領域、range 更新、CPU 間解放を分ける。各ケースは warmup 10,000 回、測定 100,000 回を5反復し、p50/p99、throughput、保持量、IPI 数を build hash と対応付ける。QEMU の値は比較・整合性の証拠であり、ローカル allocator の `< 50ns` 達成を主張するには実機の測定を必要とする。
+- MM の比較は同一 release 構成で warm/cold alloc/free、連続領域、range 更新、CPU 間解放を分ける。p50/p99、throughput、保持量、IPI 数を build hash と対応付ける。現行の計測では、ヒープ・4 KiB フレーム・連続領域の割当・解放にはウォームアップ 10,000 回と測定 100,000 回、マッピング・属性更新・別 CPU での返却にはウォームアップ 128 回と測定 2,048 回を使う。ほかにオンラインの CPU がなければ、別 CPU での返却は未計測で、ゼロとして集計しない。QEMU の値は比較・整合性の証拠であり、ローカル allocator の `< 50ns` 達成を主張するには実機の測定を必要とする。
 
 ### 3. Graphics / device-specific benches
 
