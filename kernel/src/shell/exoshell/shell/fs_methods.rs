@@ -292,6 +292,7 @@ impl ExoShell {
                     let key = match self.get_field_value(&item, &field) {
                         ExoValue::String(s) => s.into_owned(),
                         ExoValue::Int(n) => alloc::format!("{}", n),
+                        ExoValue::Float(f) => Self::array_group_float_key(f),
                         other => alloc::format!("{}", other),
                     };
                     groups.entry(key).or_insert_with(Vec::new).push(item);
@@ -356,6 +357,16 @@ impl ExoShell {
                 "Array does not have method '{}'\nValid methods: len, first, last, reverse, take, skip, filter, map, sort, sum, avg, min, max, join, find, any, all, contains, flatten, unique, enumerate, zip, group_by, chunks, reduce, is_empty",
                 method
             )),
+        }
+    }
+
+    fn array_group_float_key(value: f64) -> String {
+        // Keep the displayed key where possible without merging distinct values.
+        let rounded = alloc::format!("{value:.2}");
+        if !value.is_finite() || rounded.parse::<f64>().is_ok_and(|parsed| parsed == value) {
+            rounded
+        } else {
+            alloc::format!("{value}")
         }
     }
 
@@ -534,6 +545,24 @@ impl ExoShell {
 #[cfg(test)]
 mod array_aggregate_tests {
     use super::{ExoShell, ExoValue};
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn array_group_by_float_key_preserves_distinct_values_and_exact_legacy_keys() {
+        let first = ExoShell::array_group_float_key(1.001);
+        let second = ExoShell::array_group_float_key(1.002);
+        assert_ne!(first, second);
+        assert_eq!(first.parse::<f64>().ok(), Some(1.001));
+        assert_eq!(second.parse::<f64>().ok(), Some(1.002));
+        assert_eq!(ExoShell::array_group_float_key(1.5), "1.50");
+
+        for value in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                ExoShell::array_group_float_key(value),
+                alloc::format!("{}", ExoValue::Float(value))
+            );
+        }
+    }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
