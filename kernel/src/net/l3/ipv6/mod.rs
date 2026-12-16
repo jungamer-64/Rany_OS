@@ -296,13 +296,9 @@ fn write_ipv6_compressed(
     // LOOP_PROOF: mode=bounded; reason=Formatting advances i by one word or a nonempty compression span within eight words;
     while i < 8 {
         if i == best_start && best_len > 0 {
-            if i == 0 {
-                write!(f, "::")?;
-            } else {
-                write!(f, ":")?;
-            }
+            write!(f, "::")?;
             i += best_len;
-            first = i >= 8;
+            first = true;
             continue;
         }
         write_ipv6_word(f, words[i], first)?;
@@ -935,4 +931,23 @@ fn ipv6_pmtu_relearns_an_expired_path_and_replaces_its_eviction_key() {
     cache.update(path, 1300, u64::MAX);
     assert_eq!(cache.get(&path, u64::MAX), 1300);
     assert_eq!(cache.entries[&path].next_probe, u64::MAX);
+}
+
+#[cfg(test)]
+#[test]
+fn ipv6_display_uses_exactly_one_double_colon_for_zero_runs() {
+    let trailing = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut middle = trailing;
+    middle[15] = 1;
+    let single = [0, 1, 0, 2, 0, 3, 0, 0, 0, 5, 0, 6, 0, 7, 0, 8];
+
+    for (address, expected) in [
+        (Ipv6Address::LOOPBACK, "::1"),
+        (Ipv6Address::new(trailing), "2001:db8::"),
+        (Ipv6Address::new(middle), "2001:db8::1"),
+        (Ipv6Address::UNSPECIFIED, "::"),
+        (Ipv6Address::new(single), "1:2:3:0:5:6:7:8"),
+    ] {
+        assert_eq!(alloc::format!("{address}"), expected);
+    }
 }
