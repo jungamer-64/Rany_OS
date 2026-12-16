@@ -16,7 +16,12 @@ check_no_match() {
   local pattern="$2"
   shift 2
   local matches
-  matches="$(rg -n -e "$pattern" "$@" || true)"
+  local scan_status=0
+  matches="$(rg -n -e "$pattern" "$@")" || scan_status=$?
+  if [ "$scan_status" -gt 1 ]; then
+    echo "ERROR: scan failed while checking ${label} (rg exit $scan_status)." >&2
+    failed=1
+  fi
   if [ -n "$matches" ]; then
     echo "ERROR: Found forbidden ${label}:"
     echo "$matches"
