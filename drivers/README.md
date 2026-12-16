@@ -18,15 +18,15 @@
 - If you need to perform privileged kernel operations, extend the `kernel_api` trait and implement support in the kernel's `KernelServices` implementation.
 - If a driver exposes `standalone`, that feature should mean "standalone cell build" end-to-end: export the ABI entry symbol and enable `kernel_api/cell_runtime`.
 
-Example `Cargo.toml` for a driver:
+Example for `drivers/<name>/Cargo.toml`:
 
 ```toml
 [package]
 name = "some_driver"
 
 [dependencies]
-kernel_api = { path = "../interfaces/kernel_api" }
-hal = { path = "../hal" }
+kernel_api = { path = "../../interfaces/kernel_api" }
+hal = { path = "../../hal" }
 ```
 
 If your driver needs to allocate DMA memory:
