@@ -73,7 +73,7 @@
 | --- | --- | --- |
 | `sys.watchdog()` | Canonical requirement | health / timeout summary |
 | `sys.monitor()` | Canonical requirement | domain / task / memory / network snapshot |
-| `driver.status(id)` / `driver.stats()` | Canonical requirement | driver-domain fault / restart 状態の観測面 |
+| `driver.status(handle_id)` / `driver.stats()` | Canonical requirement | ドライバレジストリのハンドル状態・集計。ドライバドメインの障害・再起動回数（`driver_domain.stats.fault_count` / `driver_domain.stats.restart_count`）は `cell.info(domain_id_or_name)` で確認。 |
 | `cell.epoch_status()` | Canonical requirement | live update と drain 状態の観測面 |
 
 ## 非目標
