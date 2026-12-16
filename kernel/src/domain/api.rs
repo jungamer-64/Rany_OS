@@ -105,7 +105,7 @@ pub(super) fn reclaim_domain_resources(
         || cleanup.dma.pending_handles > 0
     {
         log::info!(
-            "[DOMAIN] Reclaimed {} SAS resources and {} DMA handles ({} bytes); quarantined {} ({} bytes); pending return {} ({} bytes) from {}",
+            "[DOMAIN] Reclaimed {} SAS resources and {} DMA handles ({} logical bytes); quarantined {} ({} logical bytes); pending return {} ({} logical bytes) from {}",
             count,
             cleanup.dma.released_handles,
             cleanup.dma.released_bytes,
