@@ -40,7 +40,7 @@ If your driver needs to run as a standalone cell:
 - Gate `kernel_api::register_cell_runtime!();` behind `#[cfg(feature = "standalone")]` at crate root.
 - Wire `standalone = ["export_driver_entry", "kernel_api/cell_runtime"]` in `Cargo.toml`.
 - Build the cell image as a `cdylib`, then package it with `tools/driver_pack_builder`.
-- For the shared wrapper flow used by `NVMe/xHCI/MLX5/VirtIO`, use `scripts/build_standalone_driver_packs.sh --profile debug|release`. It emits raw wrapper cells plus staged PCI driver packs under `target/x86_64-exorust/<profile>/standalone_drivers/`.
+- For the shared wrapper flow used by `NVMe/xHCI/MLX5/VirtIO`, use `scripts/build_standalone_driver_packs.sh --profile debug` (or choose the release profile with `--profile release`). It emits raw wrapper cells plus staged PCI driver packs under `target/x86_64-exorust/<profile>/standalone_drivers/`.
 - For the runtime profiles used by QEMU (`storage`, `driver_domain`, `network`, `iommu`), use `bash scripts/build_runtime_boot_artifacts.sh --profile debug` (or choose the release profile with `--profile release`). It merges the staged PCI driver packs with the driver-domain probe fixtures into:
   - `target/x86_64-exorust/<profile>/boot_artifacts/drivers/*.cell`
   - `target/x86_64-exorust/<profile>/boot_artifacts/cells/*.cell`
