@@ -774,7 +774,7 @@ pub struct UefiRuntimeInfo {
     /// Must be set via SetVirtualAddressMap before using runtime services.
     pub runtime_services_virt: u64,
 
-    /// Number of runtime memory regions that need virtual address mapping.
+    /// Number of retained descriptors stored at the start of `runtime_mmap`.
     pub runtime_mmap_count: u32,
 
     /// Flags indicating available runtime services.

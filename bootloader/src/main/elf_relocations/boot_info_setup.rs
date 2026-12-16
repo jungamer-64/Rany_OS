@@ -137,7 +137,7 @@ pub(crate) fn populate_boot_info_detections(
     // UEFI Runtime Services
     boot_info.uefi_runtime = uefi_runtime::collect_runtime_info(hhdm_start);
     info!(
-        "UEFI Runtime: {} region(s), capabilities 0x{:x}",
+        "UEFI Runtime: {} retained descriptor(s), capabilities 0x{:x}",
         boot_info.uefi_runtime.runtime_mmap_count, boot_info.uefi_runtime.capabilities
     );
 
