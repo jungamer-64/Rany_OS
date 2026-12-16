@@ -186,7 +186,7 @@ impl ExoShell {
     sys.info()            - System information
     sys.memory()          - Memory usage
     sys.time()            - Time information
-    sys.monitor()         - System monitoring (CPU/Memory/Network)
+    sys.monitor()         - Memory, domain and task summary; network not measured (CAP_SYS_ADMIN)
     sys.trace()           - Snapshot timer and interrupt events (CAP_SYS_ADMIN)
     sys.trace(name, bool) - Enable or disable timer or interrupt tracing (CAP_SYS_ADMIN)
     sys.thermal()         - Temperature/throttling status
