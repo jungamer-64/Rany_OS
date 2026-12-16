@@ -156,6 +156,11 @@ impl ExoShell {
         }
     }
 
+    fn string_find_char_index(s: &str, needle: &str) -> i64 {
+        s.find(needle)
+            .map_or(-1, |byte_index| s[..byte_index].chars().count() as i64)
+    }
+
     /// String に対するメソッド
     pub(super) fn apply_string_method(
         &self,
@@ -344,10 +349,7 @@ impl ExoShell {
                         _ => None,
                     })
                     .unwrap_or_default();
-                match s.find(&sub) {
-                    Some(idx) => ExoValue::Int(idx as i64),
-                    None => ExoValue::Int(-1),
-                }
+                ExoValue::Int(Self::string_find_char_index(&s, &sub))
             }
             "count" => {
                 let sub = args
@@ -609,6 +611,21 @@ impl ExoShell {
                 ));
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod string_index_tests {
+    use super::ExoShell;
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn string_find_returns_character_indices_and_preserves_empty_or_missing_results() {
+        assert_eq!(ExoShell::string_find_char_index("éb", "b"), 1);
+        assert_eq!(ExoShell::string_find_char_index("é猫β", "猫β"), 1);
+        assert_eq!(ExoShell::string_find_char_index("abc", "c"), 2);
+        assert_eq!(ExoShell::string_find_char_index("éb", ""), 0);
+        assert_eq!(ExoShell::string_find_char_index("éb", "z"), -1);
     }
 }
 

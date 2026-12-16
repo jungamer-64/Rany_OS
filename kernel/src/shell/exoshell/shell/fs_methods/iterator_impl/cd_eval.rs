@@ -284,7 +284,7 @@ impl ExoShell {
   .substring(s, e) - Substring by char indices
   .pad_left(n)     - Pad left to width n
   .pad_right(n)    - Pad right to width n
-  .find(s)         - Index of substring (-1 if not found)
+  .find(s)         - Character index of substring, not byte offset (-1 if not found)
   .count(s)        - Count occurrences
   .to_int()        - Parse as integer
   .to_float()      - Parse as float
