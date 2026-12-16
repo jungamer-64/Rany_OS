@@ -40,10 +40,12 @@ jobs:
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
+          # Cache target's children, not target itself: archived directories recurse.
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
+            target/*
+            !target/qemu-logs
           key: ${{ runner.os }}-qemu-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-qemu-
@@ -97,7 +99,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
+            target/*
+            !target/qemu-logs
           key: ${{ runner.os }}-qemu-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-qemu-
@@ -167,7 +170,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
+            target/*
+            !target/qemu-logs
           key: ${{ runner.os }}-qemu-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-qemu-
@@ -227,7 +231,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
+            target/*
+            !target/qemu-logs
           key: ${{ runner.os }}-qemu-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-qemu-
@@ -276,7 +281,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
+            target/*
+            !target/qemu-logs
           key: ${{ runner.os }}-qemu-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-qemu-
@@ -338,7 +344,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
+            target/*
+            !target/qemu-logs
           key: ${{ runner.os }}-qemu-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-qemu-
