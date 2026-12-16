@@ -179,7 +179,7 @@ impl ExoShell {
                             /logs also needs CAP_SYS_ADMIN; /stats, /executors, /info,
                             and /memory also need CAP_SYS_PTRACE
     net.http_status()     - Local diagnostic endpoint and counters (CAP_NET_ADMIN)
-    net.snapshot()        - Full network diagnostic snapshot
+    net.snapshot()        - Bridge counters, per-interface packet counts, and recent event count (up to 64); see net.events() for rows
     net.events(limit?)    - Recent network events (default: 20)
 
   sys.* - System
