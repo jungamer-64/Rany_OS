@@ -62,6 +62,10 @@ impl ExoShell {
                 let exp = args
                     .first()
                     .and_then(|v| match v {
+                        ExoValue::Int(e) if *e > i64::from(u32::MAX) => {
+                            // For |base| >= 2 the result already saturates; preserve parity.
+                            Some(u32::MAX - u32::from(*e % 2 == 0))
+                        }
                         ExoValue::Int(e) => Some(*e as u32),
                         _ => None,
                     })
@@ -539,6 +543,38 @@ impl ExoShell {
             }
             _ => ExoValue::Nil,
         }
+    }
+}
+
+#[cfg(test)]
+mod int_method_tests {
+    use super::{ExoShell, ExoValue};
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn int_pow_saturates_wide_positive_exponents_without_losing_parity() {
+        let wide = i64::from(u32::MAX) + 1;
+        for (base, exponent, expected) in [
+            (2, wide, i64::MAX),
+            (-2, wide, i64::MAX),
+            (-2, wide + 1, i64::MIN),
+            (0, wide, 0),
+            (1, wide, 1),
+            (-1, wide, 1),
+            (-1, wide + 1, -1),
+            (2, 3, 8),
+            (-1, -1, -1),
+        ] {
+            assert_eq!(
+                ExoShell::apply_int_method(base, "pow", &[ExoValue::Int(exponent)]),
+                ExoValue::Int(expected)
+            );
+        }
+        assert_eq!(ExoShell::apply_int_method(3, "pow", &[]), ExoValue::Int(9));
+        assert_eq!(
+            ExoShell::apply_int_method(3, "pow", &[ExoValue::Bool(true)]),
+            ExoValue::Int(9)
+        );
     }
 }
 
