@@ -98,8 +98,8 @@ cell.info(<dcell_id>)
 
 Expected:
 
-- `driver_cell.hot_swap_state = Validating`
-- `driver_cell.validation_deadline_tick` is populated
+- `driver_domain.hot_swap_state = Validating`
+- `driver_domain.validation_deadline_tick` is populated
 
 1. Manual rollback during validation
 
@@ -110,9 +110,9 @@ cell.info(<dcell_id>)
 
 Expected:
 
-- `driver_cell.hot_swap_state = Idle`
-- `driver_cell.validation_deadline_tick = nil`
-- `driver_cell.loader_cell_id` returns to previous value
+- `driver_domain.hot_swap_state = Idle`
+- `driver_domain.validation_deadline_tick = nil`
+- `driver_domain.loader_cell_id` returns to previous value
 
 1. Manual commit during validation
 
@@ -124,8 +124,8 @@ cell.info(<dcell_id>)
 
 Expected:
 
-- `driver_cell.hot_swap_state = Idle`
-- `driver_cell.validation_deadline_tick = nil`
+- `driver_domain.hot_swap_state = Idle`
+- `driver_domain.validation_deadline_tick = nil`
 
 1. Auto-commit after grace window (default ~60s)
 
@@ -143,8 +143,8 @@ cell.info(<dcell_id>)
 
 Expected:
 
-- `driver_cell.hot_swap_state = Idle`
-- `driver_cell.validation_deadline_tick = nil`
+- `driver_domain.hot_swap_state = Idle`
+- `driver_domain.validation_deadline_tick = nil`
 - no new health failure recorded
 
 1. Auto-rollback via injected panic (requires `qemu-test-export`)
@@ -158,8 +158,8 @@ cell.info(<dcell_id>)
 Expected:
 
 - rollback path runs during validation
-- `driver_cell.hot_swap_state = Idle`
-- `driver_cell.stats.restart_count` does not increase for this case
+- `driver_domain.hot_swap_state = Idle`
+- `driver_domain.stats.restart_count` does not increase for this case
 
 1. Optional: ABI mismatch rejection path
 
@@ -174,7 +174,7 @@ Expected:
 
 - swap request is rejected with validation failure reason
 - active loader cell remains unchanged
-- `driver_cell.hot_swap_state` returns to `Idle` without commit
+- `driver_domain.hot_swap_state` returns to `Idle` without commit
 
 1. Idle panic -> restart -> unload integrity
 
@@ -186,7 +186,7 @@ cell.unload(<dcell_id>)
 
 Expected:
 
-- `driver_cell.stats.restart_count` increases
+- `driver_domain.stats.restart_count` increases
 - cell returns to `Running`
 - unload succeeds (loader registry remains consistent)
 
