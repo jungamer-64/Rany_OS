@@ -246,18 +246,18 @@ impl ExoShell {
                 let from = args
                     .first()
                     .and_then(|v| match v {
-                        ExoValue::String(s) => Some(s.as_ref().to_string()),
+                        ExoValue::String(s) => Some(s.as_ref()),
                         _ => None,
                     })
                     .unwrap_or_default();
                 let to = args
                     .get(1)
                     .and_then(|v| match v {
-                        ExoValue::String(s) => Some(s.as_ref().to_string()),
+                        ExoValue::String(s) => Some(s.as_ref()),
                         _ => None,
                     })
                     .unwrap_or_default();
-                ExoValue::String(Cow::Owned(s.replace(&from, &to)))
+                ExoValue::String(Cow::Owned(s.replace(from, to)))
             }
             "repeat" => {
                 let n = args
@@ -345,21 +345,21 @@ impl ExoShell {
                 let sub = args
                     .first()
                     .and_then(|v| match v {
-                        ExoValue::String(s) => Some(s.as_ref().to_string()),
+                        ExoValue::String(s) => Some(s.as_ref()),
                         _ => None,
                     })
                     .unwrap_or_default();
-                ExoValue::Int(Self::string_find_char_index(&s, &sub))
+                ExoValue::Int(Self::string_find_char_index(&s, sub))
             }
             "count" => {
                 let sub = args
                     .first()
                     .and_then(|v| match v {
-                        ExoValue::String(s) => Some(s.as_ref().to_string()),
+                        ExoValue::String(s) => Some(s.as_ref()),
                         _ => None,
                     })
                     .unwrap_or_default();
-                ExoValue::Int(s.matches(&sub).count() as i64)
+                ExoValue::Int(s.matches(sub).count() as i64)
             }
             "to_int" | "parse_int" => match s.trim().parse::<i64>() {
                 Ok(n) => ExoValue::Int(n),
