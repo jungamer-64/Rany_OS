@@ -10,11 +10,15 @@ use rany_os::graphics::framebuffer::Framebuffer;
 use rany_os::graphics::image::Image;
 use rany_os::graphics::{Color, FramebufferInfo, PixelFormat};
 
-fn setup_fb(info: &FramebufferInfo) -> (Framebuffer, Image) {
+fn setup_ram_fb(info: &FramebufferInfo) -> Framebuffer {
     let layout = FramebufferLayout::new(info.width, info.height, info.stride, info.format)
         .expect("benchmark geometry");
+    fixtures::ram_framebuffer(layout)
+}
+
+fn setup_fb(info: &FramebufferInfo) -> (Framebuffer, Image) {
     (
-        fixtures::ram_framebuffer(layout),
+        setup_ram_fb(info),
         Image::filled(
             info.width,
             info.height,
@@ -70,7 +74,7 @@ fn bench_draw_image_with_criterion(c: &mut Criterion) {
     });
 
     // Draw-line micro-benchmark: many short/long lines across the framebuffer
-    let (mut fb_lines, _img) = setup_fb(&info_bgra);
+    let mut fb_lines = setup_ram_fb(&info_bgra);
     // Precompute deterministic list of lines
     let mut lines = Vec::new();
     for i in 0..1000u32 {
@@ -165,7 +169,7 @@ fn bench_draw_image_with_criterion(c: &mut Criterion) {
         bpp: 32,
     };
     // Note: Allocates ~132MB
-    let (mut fb_8k, _img) = setup_fb(&info_8k);
+    let mut fb_8k = setup_ram_fb(&info_8k);
     let rect_8k = rany_os::graphics::Rect::new(0, 0, width_8k, height_8k);
 
     c.bench_function("large_buffer_fill_8k", |b| {
