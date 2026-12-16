@@ -64,10 +64,10 @@ jobs:
           echo "EOF" >> $GITHUB_OUTPUT
           if [ "$rc" -ne 0 ]; then exit 1; fi
 
-      - name: Fail on regression
+      - name: Fail on unsuccessful benchmark comparison
         if: steps.compare.outcome == 'failure'
         run: |
-          echo "Regression detected by compare_bench.py; failing job"
+          echo "Benchmark comparison failed; see the comparison step log."
           exit 1
 
   comment:
