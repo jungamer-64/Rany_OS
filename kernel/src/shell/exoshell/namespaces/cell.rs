@@ -402,54 +402,49 @@ impl CellNamespace {
         }
     }
 
-    fn health_status_map(id: DriverDomainId) -> ExoValue<'static> {
-        match hot_swap::health_status(id) {
-            Ok(h) => {
-                let mut map = BTreeMap::new();
-                Self::map_insert(
-                    &mut map,
-                    "driver_domain_id",
-                    Self::vint_u64(h.driver_domain_id.as_u64()),
-                );
-                Self::map_insert(&mut map, "state", Self::vstr(format!("{}", h.state)));
-                Self::map_insert(
-                    &mut map,
-                    "hot_swap_state",
-                    Self::vstr(format!("{}", h.hot_swap_state)),
-                );
-                Self::map_insert(
-                    &mut map,
-                    "loader_cell_id",
-                    Self::opt_u64(h.loader_cell_id.map(|c| c.as_u64())),
-                );
-                Self::map_insert(&mut map, "health_failed", ExoValue::Bool(h.health_failed));
-                Self::map_insert(
-                    &mut map,
-                    "validation_deadline_tick",
-                    Self::opt_u64(h.validation_deadline_tick),
-                );
-                Self::map_insert(
-                    &mut map,
-                    "last_health_failure",
-                    Self::opt_string(h.last_health_failure),
-                );
-                ExoValue::Map(map)
-            }
-            Err(e) => {
-                let mut map = BTreeMap::new();
-                Self::map_insert(&mut map, "error", Self::vstr(format!("{}", e)));
-                ExoValue::Map(map)
-            }
-        }
+    fn health_status_map(
+        snap: &DriverDomainSnapshot,
+        pending: Option<live_update::PendingUpdateStatus>,
+    ) -> ExoValue<'static> {
+        let mut map = BTreeMap::new();
+        Self::map_insert(
+            &mut map,
+            "driver_domain_id",
+            Self::vint_u64(snap.id.as_u64()),
+        );
+        Self::map_insert(&mut map, "state", Self::vstr(format!("{}", snap.state)));
+        Self::map_insert(
+            &mut map,
+            "hot_swap_state",
+            Self::vstr(format!("{}", snap.hot_swap_state)),
+        );
+        Self::map_insert(
+            &mut map,
+            "loader_cell_id",
+            Self::opt_u64(snap.cell_id.map(|c| c.as_u64())),
+        );
+        Self::map_insert(
+            &mut map,
+            "health_failed",
+            ExoValue::Bool(pending.is_some_and(|status| status.health_failed)),
+        );
+        Self::map_insert(
+            &mut map,
+            "validation_deadline_tick",
+            Self::opt_u64(snap.validation_deadline_tick),
+        );
+        Self::map_insert(
+            &mut map,
+            "last_health_failure",
+            Self::opt_string(snap.last_health_failure.clone()),
+        );
+        ExoValue::Map(map)
     }
 
-    fn pending_live_update_map(loader_cell_id: Option<crate::loader::CellId>) -> ExoValue<'static> {
-        let Some(cid) = loader_cell_id else {
-            return ExoValue::Nil;
-        };
-        let Some(p) =
-            crate::loader::live_update::live_update_manager().pending_status(cid.as_u64())
-        else {
+    fn pending_live_update_map(
+        pending: Option<live_update::PendingUpdateStatus>,
+    ) -> ExoValue<'static> {
+        let Some(p) = pending else {
             return ExoValue::Nil;
         };
         let mut map = BTreeMap::new();
@@ -538,12 +533,19 @@ impl CellNamespace {
             crate::loader::with_registry(|r| r.get(cid).map(Self::loader_cell_entry_to_map))
         });
 
+        let pending = snap
+            .cell_id
+            .and_then(|cid| live_update::live_update_manager().pending_status(cid.as_u64()));
         let mut live_update = BTreeMap::new();
-        Self::map_insert(&mut live_update, "health", Self::health_status_map(id));
+        Self::map_insert(
+            &mut live_update,
+            "health",
+            Self::health_status_map(&snap, pending),
+        );
         Self::map_insert(
             &mut live_update,
             "pending",
-            Self::pending_live_update_map(snap.cell_id),
+            Self::pending_live_update_map(pending),
         );
 
         let current_epoch = live_update::current_epoch();
