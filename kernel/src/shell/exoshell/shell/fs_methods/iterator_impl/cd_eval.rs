@@ -91,7 +91,7 @@ impl ExoShell {
   exit            - Exit ExoShell
   clear           - Clear screen
   echo <args...>  - Print arguments separated by spaces
-  history [n]     - Show command history (optional: last n entries)
+  history         - Show all history; history(n) shows the last n entries
   env             - Show all environment variables
   type <expr>     - Show the type of a value
   whoami          - Show current user/domain/privilege info

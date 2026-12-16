@@ -148,7 +148,7 @@ impl ShellCommand for HistoryCommand {
         Ok(ExoValue::Array(entries))
     }
     fn help(&self) -> &str {
-        "Show command history. Usage: history [limit]"
+        "Show all history with history, or the last n entries with history(n)."
     }
 }
 
