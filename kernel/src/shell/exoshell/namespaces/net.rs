@@ -90,6 +90,10 @@ impl NetNamespace {
                     ))),
                 );
                 map.insert(
+                    String::from("gateway"),
+                    Self::configured_ipv4_gateway_value(cfg.gateway),
+                );
+                map.insert(
                     String::from("mac"),
                     ExoValue::String(Cow::Owned(format!(
                         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -99,6 +103,14 @@ impl NetNamespace {
                 ExoValue::Map(map)
             }
             None => ExoValue::Error(String::from("Network not configured")),
+        }
+    }
+
+    /// Project the configured gateway, not the next hop selected by routing.
+    fn configured_ipv4_gateway_value(gateway: [u8; 4]) -> ExoValue<'static> {
+        match gateway {
+            [0, 0, 0, 0] => ExoValue::Nil,
+            [a, b, c, d] => ExoValue::String(Cow::Owned(format!("{a}.{b}.{c}.{d}"))),
         }
     }
 
@@ -2121,6 +2133,19 @@ impl ShellNamespace for NetNamespace {
             }
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ipv4_config_gateway_displays_configured_address_or_nil() {
+    assert_eq!(
+        NetNamespace::configured_ipv4_gateway_value([192, 0, 2, 1]),
+        ExoValue::String(Cow::Borrowed("192.0.2.1"))
+    );
+    assert_eq!(
+        NetNamespace::configured_ipv4_gateway_value([0; 4]),
+        ExoValue::Nil
+    );
 }
 
 #[cfg(test)]
