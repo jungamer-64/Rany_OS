@@ -20,7 +20,7 @@ use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 
 use super::{BoxFuture, ShellNamespace};
 use crate::shell::exoshell::types::ExoValue;
@@ -106,9 +106,9 @@ impl LogNamespace {
 
     /// シェルからのログ出力ヘルパー
     pub fn emit_log(level: &str, args: &[ExoValue<'static>]) -> ExoValue<'static> {
-        let message = match args.first() {
-            Some(ExoValue::String(s)) => s.as_ref().to_string(),
-            Some(other) => format!("{}", other),
+        let message: Cow<'_, str> = match args.first() {
+            Some(ExoValue::String(s)) => Cow::Borrowed(s.as_ref()),
+            Some(other) => Cow::Owned(format!("{}", other)),
             None => return ExoValue::Error(String::from("Usage: log.info(\"message\")")),
         };
 
