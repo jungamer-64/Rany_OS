@@ -13,7 +13,7 @@
 //! sys.cpu_online(id)  → updated CPU snapshot
 //! sys.cpu_offline(id) → updated CPU snapshot
 //! sys.uptime()     → { ticks, seconds, hours, minutes }
-//! sys.stat()       → { timer_ticks, context_switches, ... }
+//! sys.stat()       → { timer_ticks, task_polls, boot_time, domains, cpu_count }
 //! sys.kernel()     → { hostname, ostype, version }
 //! sys.cells()      → [{ id, name, state, tasks, ... }, ...]
 //! sys.cell(id)     → { id, name, state, tasks, ... }
