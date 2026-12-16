@@ -504,7 +504,7 @@ impl AmdIommuDriver {
 
         match self.device_bindings.lock() {
             Ok(bindings) => {
-                log::info!("[IOMMU][AMD-Vi] device_mappings={}", bindings.len());
+                log::info!("[IOMMU][AMD-Vi] device_binding_records={}", bindings.len());
             }
             Err(_) => {
                 log::warn!("[IOMMU][AMD-Vi] device_bindings lock poisoned");
