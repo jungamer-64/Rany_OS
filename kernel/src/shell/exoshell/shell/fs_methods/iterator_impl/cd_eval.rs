@@ -232,8 +232,8 @@ impl ExoShell {
     log.error("msg")      - Emit ERROR log
 
 [Method Chaining]
-  domain.list().filter("memory > 1024").map("name")
-  domain.list().filter("memory > 1024").sort("tasks", "desc")
+  domain.list().filter(memory > 1024).map("name")
+  domain.list().filter(memory > 1024).sort("tasks", "desc")
 
 [Array Methods]
   .filter(cond)    - Filter elements
