@@ -17,7 +17,7 @@ impl ExoShell {
             ExoValue::Array(list) => self.apply_array_method(list, method, args).await,
             ExoValue::Map(map) => {
                 let evaluated_args = self.evaluate_args(args).await;
-                self.apply_map_method(map, method, &evaluated_args)
+                self.apply_map_method(map, method, evaluated_args)
             }
             ExoValue::Bytes(bytes) => {
                 let evaluated_args = self.evaluate_args(args).await;

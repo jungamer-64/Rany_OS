@@ -60,7 +60,7 @@ impl ExoShell {
         &self,
         map: BTreeMap<String, ExoValue<'static>>,
         method: &str,
-        args: &[ExoValue<'static>],
+        args: Vec<ExoValue<'static>>,
     ) -> ExoValue<'static> {
         match method {
             "get" => {
@@ -109,9 +109,9 @@ impl ExoShell {
             }
             "merge" => {
                 let mut merged = map;
-                if let Some(ExoValue::Map(other)) = args.first() {
+                if let Some(ExoValue::Map(other)) = args.into_iter().next() {
                     for (k, v) in other {
-                        merged.insert(k.clone(), v.clone());
+                        merged.insert(k, v);
                     }
                 }
                 ExoValue::Map(merged)
