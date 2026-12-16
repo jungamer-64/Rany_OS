@@ -254,7 +254,7 @@ impl fmt::Display for RunError {
                 memory_mb,
             } => write!(
                 f,
-                "MM profile needs two balanced CPU nodes with all slots online and at least 2MiB RAM (got initial={initial_cpus}, max={max_cpus}, RAM={memory_mb}MiB)"
+                "The 'mm' and 'pr-required' profiles require an even number of at least 4 initial CPUs, max CPUs equal to initial CPUs, and at least 2 MiB RAM (got initial={initial_cpus}, max={max_cpus}, RAM={memory_mb} MiB)"
             ),
             Self::QemuLaunch(err) => write!(f, "QEMU runner I/O error: {err}"),
             Self::SerialProbe(err, log) => write!(
