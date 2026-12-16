@@ -1,7 +1,7 @@
 // ============================================================================
 // src/mm/bitmap.rs - Hierarchical Bitmap Allocator
 //
-// 3-Level hierarchical bitmap for O(1) free-slot search using tzcnt/popcnt.
+// 3-level hierarchical bitmap with hinted free-slot search and per-word bit scans.
 // Can be used for both IOVA allocation and physical frame allocation.
 //
 // Architecture:
@@ -34,7 +34,7 @@ const UNITS_PER_L2_BIT: usize = BITS_PER_WORD * BITS_PER_WORD;
 // HierarchicalBitmap - Core 3-Level Bitmap
 // ============================================================================
 
-/// 3-Level Hierarchical Bitmap for O(1) free-slot allocation
+/// 3-level hierarchical bitmap for free-slot allocation.
 ///
 /// This structure maintains a bitmap with three levels of summary:
 /// - **Level 0 (detail)**: 1 bit per unit (free=1, allocated=0)
@@ -42,7 +42,7 @@ const UNITS_PER_L2_BIT: usize = BITS_PER_WORD * BITS_PER_WORD;
 /// - **Level 2 (summary_l2)**: 1 bit per 4096 units (1 if any free in L1 word)
 ///
 /// # Performance
-/// - `allocate_one()`: O(1) using tzcnt to find first free bit
+/// - `allocate_one()`: may scan every L2 word; trailing-zero counts select bits within candidate words.
 /// - `mark_allocated()`: O(1) with atomic compare-exchange
 /// - `mark_free()`: O(1) with atomic operations
 ///
@@ -154,7 +154,7 @@ impl HierarchicalBitmap {
         }
     }
 
-    /// Allocate a single unit using O(1) tzcnt search
+    /// Allocate one unit by searching from the L2 hint.
     ///
     /// Returns the index of the allocated unit, or `None` if no free units.
     pub fn allocate_one(&self) -> Option<usize> {
