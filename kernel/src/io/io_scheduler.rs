@@ -782,9 +782,9 @@ pub struct IoSchedulerStats {
     pub total_completed: AtomicU64,
     /// 総エラー数
     pub total_errors: AtomicU64,
-    /// 現在キュー長
+    /// Admitted requests not yet accounted as terminal, including dispatched requests.
     pub current_queue_depth: AtomicU64,
-    /// 最大キュー長
+    /// Highest value of that outstanding count observed at admission.
     pub max_queue_depth: AtomicU64,
     /// Events routed to the wrong scheduler or no longer pending. Their
     /// returned leases stay with the scheduler's finalization owner.
