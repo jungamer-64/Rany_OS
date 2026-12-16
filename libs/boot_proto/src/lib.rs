@@ -965,9 +965,9 @@ pub mod shim_mok_flags {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SmbiosInfo {
-    /// SMBIOS 3.x table address (0 = not found)
+    /// SMBIOS 3.x entry point address (0 = not found)
     pub smbios3_addr: u64,
-    /// SMBIOS 2.x table address (0 = not found)
+    /// SMBIOS 2.x entry point address (0 = not found)
     pub smbios_addr: u64,
     /// SMBIOS major version
     pub major_version: u8,

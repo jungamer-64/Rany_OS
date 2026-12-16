@@ -18,9 +18,9 @@ pub const SMBIOS_TABLE_GUID: uefi::Guid = guid!("eb9d2d31-2d88-11d3-9a16-0090273
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SmbiosInfo {
-    /// SMBIOS 3.x テーブルアドレス（0 = 未検出）
+    /// SMBIOS 3.x エントリポイントのアドレス（0 = 未検出）
     pub smbios3_addr: u64,
-    /// SMBIOS 2.x テーブルアドレス（0 = 未検出）
+    /// SMBIOS 2.x エントリポイントのアドレス（0 = 未検出）
     pub smbios_addr: u64,
     /// SMBIOSメジャーバージョン
     pub major_version: u8,
@@ -304,10 +304,10 @@ pub fn log_smbios_info(info: &SmbiosInfo) {
     serial_println!("[SMBIOS] Detection results:");
 
     if info.flags & smbios_flags::SMBIOS3_AVAILABLE != 0 {
-        serial_println!("  SMBIOS 3.x: 0x{:016X}", info.smbios3_addr);
+        serial_println!("  SMBIOS 3.x entry point: 0x{:016X}", info.smbios3_addr);
     }
     if info.flags & smbios_flags::SMBIOS2_AVAILABLE != 0 {
-        serial_println!("  SMBIOS 2.x: 0x{:016X}", info.smbios_addr);
+        serial_println!("  SMBIOS 2.x entry point: 0x{:016X}", info.smbios_addr);
     }
 
     if info.major_version > 0 {
