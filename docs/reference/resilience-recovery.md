@@ -72,7 +72,7 @@
 | Surface | Level | Notes |
 | --- | --- | --- |
 | `sys.watchdog()` | Canonical requirement | health / timeout summary |
-| `sys.monitor()` | Canonical requirement | domain / task / memory / network snapshot |
+| `sys.monitor()` | Canonical requirement | `CAP_SYS_ADMIN` を要求し、memory / domain / task の概要を返す。`network` の 0 は未計測の初期値。インターフェース別の統計は `net.stats(if_id)`（`CAP_NET_ADMIN` 必須）で確認。 |
 | `driver.status(handle_id)` / `driver.stats()` | Canonical requirement | ドライバレジストリのハンドル状態・集計。ドライバドメインの障害・再起動回数（`driver_domain.stats.fault_count` / `driver_domain.stats.restart_count`）は `cell.info(domain_id_or_name)` で確認。 |
 | `cell.epoch_status()` | Canonical requirement | live update と drain 状態の観測面 |
 

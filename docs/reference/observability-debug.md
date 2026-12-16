@@ -46,8 +46,8 @@
 
 - 実装:
   [../../kernel/src/monitor/mod.rs](../../kernel/src/monitor/mod.rs)
-- `snapshot()` により CPU / memory / domain / network / task / I/O の集約状態を返す。
-- `sys.monitor()` はこの集約面の運用入口であり、`CAP_SYS_ADMIN` を要求する。
+- `snapshot()` は memory / domain / task の状態を集約する。CPU は簡易推定で、network と I/O は未計測の初期値を返す。
+- `sys.monitor()` は `CAP_SYS_ADMIN` を要求し、memory / domain / task の状態を返す。`network` の各値は未計測のため 0 であり、通信がなかったことを示す値ではない。インターフェース別の統計は `net.stats(if_id)`（`CAP_NET_ADMIN` 必須）で確認する。
 
 ### 4. watchdog / health monitoring
 

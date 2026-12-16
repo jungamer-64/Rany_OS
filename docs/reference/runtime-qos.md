@@ -72,7 +72,7 @@
 
 - ExoShell / KAPI の公開観測面は意図的に絞られている。
 - `task.stats()` / `task.fuel()` は scheduler / fairness 診断の入口である。
-- `sys.monitor()` は heap / task / domain / network などの集約 snapshot を返す。
+- `sys.monitor()`（`CAP_SYS_ADMIN` 必須）は heap / task / domain の集約 snapshot を返す。`network` の各値は未計測のため 0。インターフェース別の統計は `net.stats(if_id)`（`CAP_NET_ADMIN` 必須）で確認する。
 - quota の内部 API そのものを一般公開 API に昇格させることは、この文書の目的ではない。
 
 ## 非目標
