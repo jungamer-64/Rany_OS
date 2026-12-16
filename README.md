@@ -25,8 +25,8 @@ ExoRust は、Linux / POSIX 互換を前提にせず、Rust の所有権モデ�
 ## ビルドと検証
 
 ```bash
-# カーネルのビルド
-cargo build --target x86_64-exorust.json
+# カーネルのビルド（keys/kernel_pub.key を用意済みの場合）
+make build-kernel
 
 # host 純テスト
 cargo test

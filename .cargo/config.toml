@@ -1,8 +1,8 @@
 # Build-std is intentionally disabled in the workspace default config to avoid
 # duplicate-lang-item (E0152) errors when running host tests.
-# Use `config.build-std.toml` or pass `-Z 'build-std=...'` on the command line when
-# you need to build a local copy of core/alloc/compiler_builtins for cross-target
-# builds (e.g. kernel cross-builds). The separate file is `.cargo/config.build-std.toml`.
+# To build a local copy of core/alloc/compiler_builtins for a custom target,
+# pass `-Z build-std=...` explicitly on the command line (as in
+# the Makefile's `build-kernel` target).
 
 [unstable]
 panic-abort-tests = true
