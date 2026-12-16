@@ -138,23 +138,41 @@ def collect(root, case, log_base, runner=None):
 
 
 def compare(pairs, noise):
-    left, right = pairs[0]
+    samples = [
+        ({"group": group, "pair": index, "side": side}, run["metrics"])
+        for group, runs, sides in (("compare", pairs, ("a", "b")), ("noise", noise, ("a1", "a2")))
+        for index, pair in enumerate(runs, 1)
+        for side, run in zip(sides, pair)
+    ]
+    # Keep first-baseline order for shared fields, but include keys seen on any side.
+    keys = dict.fromkeys(
+        (name, field)
+        for _, metrics in samples
+        for name, fields in metrics.items()
+        for field in fields
+    )
     summary = {}
-    for name in left["metrics"]:
-        fields = {}
-        for field in left["metrics"][name]:
-            values = [(a["metrics"][name][field], b["metrics"][name][field]) for a, b in pairs]
-            noise_values = [
-                abs(b["metrics"][name][field] - a["metrics"][name][field]) for a, b in noise
-            ]
-            fields[field] = {
-                "baseline": statistics.median(a for a, _ in values),
-                "candidate": statistics.median(b for _, b in values),
-                "paired_deltas": [b - a for a, b in values],
-                "same_build_median_abs_delta": statistics.median(noise_values) if noise_values else None,
-            }
-        summary[name] = fields
-    return summary
+    omitted = {}
+    for name, field in keys:
+        missing = [
+            sample
+            for sample, metrics in samples
+            if type(metrics.get(name, {}).get(field)) not in (int, float)
+        ]
+        if missing:
+            omitted.setdefault(name, {})[field] = missing
+            continue
+        values = [(a["metrics"][name][field], b["metrics"][name][field]) for a, b in pairs]
+        noise_values = [
+            abs(b["metrics"][name][field] - a["metrics"][name][field]) for a, b in noise
+        ]
+        summary.setdefault(name, {})[field] = {
+            "baseline": statistics.median(a for a, _ in values),
+            "candidate": statistics.median(b for _, b in values),
+            "paired_deltas": [b - a for a, b in values],
+            "same_build_median_abs_delta": statistics.median(noise_values) if noise_values else None,
+        }
+    return summary, omitted
 
 
 def main():
@@ -217,7 +235,10 @@ def compare_cases(selected, args, roots, output, report, runners):
             raise RuntimeError(f"{label}: baseline changed between runs")
         if len({b["elf_sha256"] for _, b in pairs}) != 1:
             raise RuntimeError(f"{label}: candidate changed between runs")
-        report[label] = {"noise": noise, "pairs": pairs, "summary": compare(pairs, noise)}
+        summary, omitted = compare(pairs, noise)
+        report[label] = {"noise": noise, "pairs": pairs, "summary": summary}
+        if omitted:
+            report[label]["omitted_metrics"] = omitted
         (output / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
