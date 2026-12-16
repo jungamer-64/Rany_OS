@@ -76,13 +76,13 @@ impl ExoShell {
             }
             "keys" => {
                 let keys: Vec<ExoValue<'static>> = map
-                    .keys()
-                    .map(|k| ExoValue::String(Cow::Owned(k.clone())))
+                    .into_keys()
+                    .map(|k| ExoValue::String(Cow::Owned(k)))
                     .collect();
                 ExoValue::Array(keys)
             }
             "values" => {
-                let values: Vec<ExoValue<'static>> = map.values().cloned().collect();
+                let values: Vec<ExoValue<'static>> = map.into_values().collect();
                 ExoValue::Array(values)
             }
             "entries" | "items" => {
