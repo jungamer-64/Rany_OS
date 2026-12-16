@@ -80,7 +80,7 @@ python scripts/compare_kernel_perf.py --baseline /path/to/baseline --candidate /
 
 `--suite scheduler` はスケジューラの 1・4 vCPU に絞る。既定では基準ビルド同士を 2 組測定後、変更前後を交互の順序で 5 組測定する。
 出力する `summary.json` はカーネル ELF の SHA-256、ペアごとの差、中央値を含む。
-`retained_bytes_delta` はサンプルの前後に PMM が保持するページの差分で、別タスクの活動も含む。
+`retained_bytes_delta` は、共有 PMM の空き 4 KiB フレーム数を測定前後で読み取り、（測定前 − 測定後）× 4096 で求める符号付きバイト数。正は空きの減少、負は増加を表す。別タスクの活動も含むため、対象ワークロードだけの変化とは限らない。
 `tlb_ipis` は同区間の TLB shootdown IPI を送信側で数えた値。
 別 CPU での返却は 32 ページ単位で測る。p50/p99 はバッチ全体の値で、処理量は返却ページ数で算出する。
 
