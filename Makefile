@@ -147,9 +147,10 @@ build-signer:
 	fi; \
 	if [ "$$needs_build" = true ]; then \
 		printf '\033[36m%s\033[0m\n' "Building Kernel Signer Tool..."; \
-		cd $(SIGNER_TOOL_DIR) && $(CARGO) build --release --target $(HOST_TARGET) \
+		cd "$(SIGNER_TOOL_DIR)" || exit $$?; \
+		$(CARGO) build --release --target "$(HOST_TARGET)" \
 			-Z build-std= $(CARGO_QUIET) 2>/dev/null || \
-		cd $(SIGNER_TOOL_DIR) && $(CARGO) build --release $(CARGO_QUIET); \
+		$(CARGO) build --release --target "$(HOST_TARGET)" $(CARGO_QUIET) || exit $$?; \
 		printf '   -> \033[32m%s\033[0m\n' "Signer tool built."; \
 	fi
 
