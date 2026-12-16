@@ -1,4 +1,5 @@
 use super::*;
+use core::cmp::Ordering;
 
 mod iterator_impl;
 impl ExoShell {
@@ -401,26 +402,30 @@ impl ExoShell {
                     ExoValue::Float(nums.iter().sum::<f64>() / nums.len() as f64)
                 }
             }
-            "min" => list
-                .iter()
-                .filter_map(|v| match v {
-                    ExoValue::Int(n) => Some(*n),
-                    _ => None,
-                })
-                .min()
-                .map(ExoValue::Int)
-                .unwrap_or(ExoValue::Nil),
-            "max" => list
-                .iter()
-                .filter_map(|v| match v {
-                    ExoValue::Int(n) => Some(*n),
-                    _ => None,
-                })
-                .max()
-                .map(ExoValue::Int)
-                .unwrap_or(ExoValue::Nil),
+            "min" => Self::array_numeric_extremum(list, Ordering::Less),
+            "max" => Self::array_numeric_extremum(list, Ordering::Greater),
             _ => ExoValue::Nil,
         }
+    }
+
+    fn array_numeric_extremum(list: Vec<ExoValue<'static>>, prefer: Ordering) -> ExoValue<'static> {
+        list.into_iter()
+            .filter(|value| match value {
+                ExoValue::Int(_) => true,
+                ExoValue::Float(number) => !number.is_nan(),
+                _ => false,
+            })
+            .reduce(|best, value| {
+                let order = match (&value, &best) {
+                    (ExoValue::Int(a), ExoValue::Int(b)) => Some(a.cmp(b)),
+                    (ExoValue::Float(a), ExoValue::Float(b)) => a.partial_cmp(b),
+                    (ExoValue::Int(a), ExoValue::Float(b)) => (*a as f64).partial_cmp(b),
+                    (ExoValue::Float(a), ExoValue::Int(b)) => a.partial_cmp(&(*b as f64)),
+                    _ => None,
+                };
+                if order == Some(prefer) { value } else { best }
+            })
+            .unwrap_or(ExoValue::Nil)
     }
 
     /// 配列のスライスメソッド（take, skip）
@@ -555,6 +560,41 @@ mod array_aggregate_tests {
                 ExoShell::apply_array_aggregate(values, "sum"),
                 ExoValue::Int(0)
             );
+        }
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn array_extrema_return_the_original_numeric_elements() {
+        use ExoValue::{Bool, Float, Int, Nil};
+
+        let large = 1_i64 << 53;
+        let cases = [
+            (
+                alloc::vec![Float(1.5), Float(0.25)],
+                Float(0.25),
+                Float(1.5),
+            ),
+            (
+                alloc::vec![Int(2), Float(f64::NAN), Bool(true), Float(0.5)],
+                Float(0.5),
+                Int(2),
+            ),
+            (alloc::vec![Float(1.0), Int(1)], Float(1.0), Float(1.0)),
+            (
+                alloc::vec![Int(large + 1), Int(large)],
+                Int(large),
+                Int(large + 1),
+            ),
+            (alloc::vec![Bool(false), Float(f64::NAN)], Nil, Nil),
+            (alloc::vec![], Nil, Nil),
+        ];
+        for (values, minimum, maximum) in cases {
+            assert_eq!(
+                ExoShell::apply_array_aggregate(values.clone(), "min"),
+                minimum
+            );
+            assert_eq!(ExoShell::apply_array_aggregate(values, "max"), maximum);
         }
     }
 }
