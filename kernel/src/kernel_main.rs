@@ -270,7 +270,7 @@ fn install_bsp_stack_guard() {
     let stack_top = stack_base + STACK_SIZE;
     info!(
         target: "init",
-        "BSP stack guard page: [{:#x}..{:#x}) unmapped, usable stack: [{:#x}..{:#x}) ({} KiB)",
+        "BSP stack layout: guard-page target [{:#x}..{:#x}), planned usable stack: [{:#x}..{:#x}) ({} KiB)",
         stack_base,
         guard_end,
         guard_end,
