@@ -76,6 +76,15 @@ exact = false
 serial = false
 
 [[package]]
+name = "app_sdk"
+tier = "pr-required"
+root_default = false
+run_ignored = false
+test_filter = "sdk::tests::yield_now_suspends_once_and_wakes_once_per_future"
+exact = true
+serial = false
+
+[[package]]
 name = "boot_config"
 tier = "pr-required"
 root_default = true
