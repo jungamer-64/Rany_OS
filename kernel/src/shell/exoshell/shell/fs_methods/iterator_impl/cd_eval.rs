@@ -185,6 +185,8 @@ impl ExoShell {
   sys.* - System
     sys.info()            - System information
     sys.memory()          - Memory usage
+    sys.cpu()             - CPU snapshot; each CPU's numa_node is the raw firmware
+                            proximity domain (nil if absent), not a normalized memory node ID
     sys.time()            - Time information
     sys.monitor()         - Memory, domain and task summary; network not measured (CAP_SYS_ADMIN)
     sys.trace()           - Snapshot timer and interrupt events (CAP_SYS_ADMIN)
