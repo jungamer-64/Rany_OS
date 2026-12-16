@@ -87,8 +87,8 @@ configure_host_linker_wrapper() {
     fi
     [[ -n "$libgcc_src" ]] || return 1
 
-    mkdir -p "$link_dir"
-    ln -sf "$libgcc_src" "$link_dir/libgcc_s.so"
+    mkdir -p "$link_dir" || return 1
+    ln -sf "$libgcc_src" "$link_dir/libgcc_s.so" || return 1
 
     export EXORUST_HOST_LINK_LIB_DIR="$link_dir"
     export EXORUST_HOST_RUST_LLD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
