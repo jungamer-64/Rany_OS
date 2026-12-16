@@ -215,7 +215,7 @@ image: build
 	@cp $(LOADER_EFI) $(FAT_ROOT)/EFI/BOOT/BOOTX64.EFI
 	@cp $(KERNEL_SIGNED) $(FAT_ROOT)/rany_os
 	@if [ -n "$(CMDLINE)" ]; then \
-		printf '%s\n' "$(CMDLINE)" > $(FAT_ROOT)/exoloader.cmdline; \
+		printf '%s\n' "$(CMDLINE)" > "$(FAT_ROOT)/exoloader.cmdline" || exit $$?; \
 		printf '   -> \033[32m%s\033[0m\n' "Injected exoloader.cmdline"; \
 	fi
 	@if [ -d "$(BUILD_DIR)/boot_artifacts/drivers" ]; then \
