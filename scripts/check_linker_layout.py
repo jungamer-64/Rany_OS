@@ -5,7 +5,8 @@ Check ELF sections and program headers for overlapping file offsets.
 Usage:
     python scripts/check_linker_layout.py [path/to/binary]
 
-If no path is provided, searches target/*/debug and target/*/release for the first ELF executable.
+Without a path, check target/x86_64-exorust/{debug,release}/exorust_kernel,
+preferring debug. Pass an explicit path for other build outputs.
 Returns exit code 0 on success (no overlaps), non-zero on failure.
 """
 import argparse
@@ -35,33 +36,13 @@ def _is_elf_file(path: str) -> bool:
         return False
 
 
-def _collect_elf_candidates() -> list:
-    """Walk *target/* and return paths to every ELF file found."""
-    candidates = []
-    for root, _dirs, files in os.walk('target'):
-        for f in files:
-            path = os.path.join(root, f)
-            if _is_elf_file(path):
-                candidates.append(path)
-    return candidates
-
-
-_KERNEL_KEYWORDS = ('exorust', 'rany', 'kernel')
-
-
-def _pick_preferred(candidates: list) -> str:
-    """Pick the preferred ELF from *candidates*, favouring debug kernel builds."""
-    for p in candidates:
-        name = os.path.basename(p).lower()
-        if any(kw in name for kw in _KERNEL_KEYWORDS):
-            if '/debug/' in p.replace('\\', '/'):
-                return p
-    return candidates[0] if candidates else ''
-
-
 def find_candidate_binary() -> str:
-    candidates = _collect_elf_candidates()
-    return _pick_preferred(candidates)
+    """Look for a kernel ELF in the standard build directories."""
+    for profile in ('debug', 'release'):
+        path = os.path.join('target', 'x86_64-exorust', profile, 'exorust_kernel')
+        if _is_elf_file(path):
+            return path
+    return ''
 
 
 def ranges_overlap(a: Tuple[int, int], b: Tuple[int, int]) -> bool:
@@ -147,7 +128,10 @@ def _resolve_binary(binary_arg: str) -> str:
     """Resolve the ELF binary path, exiting on failure."""
     path = binary_arg or find_candidate_binary()
     if not path:
-        print('Error: no binary provided and none found in target/*/debug or target/*/release')
+        print(
+            'Error: no kernel ELF found at target/x86_64-exorust/{debug,release}/exorust_kernel. '
+            'Pass an explicit path for other build outputs.'
+        )
         sys.exit(2)
     if not os.path.exists(path):
         print(f'Error: binary not found: {path}')
