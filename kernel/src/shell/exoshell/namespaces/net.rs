@@ -326,16 +326,21 @@ impl NetNamespace {
         }
     }
 
+    fn format_dhcp_remaining(remaining: Option<u32>) -> String {
+        match remaining {
+            Some(u32::MAX) => String::from("infinite"),
+            Some(seconds) => format!("{}s", seconds),
+            None => String::from("nil"),
+        }
+    }
+
     /// DhcpRuntimeState を ExoValue に変換（共通ヘルパー）
     fn format_dhcp_state(state: crate::net::api::dhcp::DhcpRuntimeState) -> ExoValue<'static> {
         let v4_ip = match state.v4_assigned_ip {
             Some(ip) => format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
             None => String::from("nil"),
         };
-        let v4_lease = match state.v4_lease_remaining {
-            Some(v) => format!("{}s", v),
-            None => String::from("nil"),
-        };
+        let v4_lease = Self::format_dhcp_remaining(state.v4_lease_remaining);
         let v4_last_declined = match state.v4_last_declined {
             Some(ip) => format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
             None => String::from("nil"),
@@ -348,14 +353,8 @@ impl NetNamespace {
             Some(ip) => Self::format_ipv6(ip),
             None => String::from("nil"),
         };
-        let v6_pref = match state.v6_preferred_remaining {
-            Some(v) => format!("{}s", v),
-            None => String::from("nil"),
-        };
-        let v6_valid = match state.v6_valid_remaining {
-            Some(v) => format!("{}s", v),
-            None => String::from("nil"),
-        };
+        let v6_pref = Self::format_dhcp_remaining(state.v6_preferred_remaining);
+        let v6_valid = Self::format_dhcp_remaining(state.v6_valid_remaining);
 
         ExoValue::String(Cow::Owned(format!(
             "v4_state={} v4_ip={} v4_lease={} v4_last_declined={} v4_last_released={} v6_state={} v6_ip={} v6_preferred={} v6_valid={}",
@@ -2174,5 +2173,53 @@ mod http_access_tests {
             NetNamespace.call("http_start", &[], &admin_only).as_mut().poll(&mut cx),
             Poll::Ready(ExoValue::Error(message)) if message.contains("CAP_NET_BIND")
         ));
+    }
+}
+
+#[cfg(all(test, not(target_os = "none")))]
+mod dhcp_state_tests {
+    use super::{ExoValue, NetNamespace, String};
+    use crate::net::api::dhcp::DhcpRuntimeState;
+
+    #[test]
+    fn dhcp_state_displays_infinite_and_finite_lifetimes() {
+        for (v4_lease, v6_preferred, v6_valid, expected) in [
+            (
+                Some(u32::MAX),
+                Some(u32::MAX),
+                Some(u32::MAX),
+                concat!(
+                    "v4_state=Bound v4_ip=nil v4_lease=infinite v4_last_declined=nil ",
+                    "v4_last_released=nil v6_state=Bound v6_ip=nil ",
+                    "v6_preferred=infinite v6_valid=infinite",
+                ),
+            ),
+            (
+                Some(0),
+                Some(u32::MAX - 1),
+                None,
+                concat!(
+                    "v4_state=Bound v4_ip=nil v4_lease=0s v4_last_declined=nil ",
+                    "v4_last_released=nil v6_state=Bound v6_ip=nil ",
+                    "v6_preferred=4294967294s v6_valid=nil",
+                ),
+            ),
+        ] {
+            let state = DhcpRuntimeState {
+                v4_state: String::from("Bound"),
+                v4_assigned_ip: None,
+                v4_lease_remaining: v4_lease,
+                v4_last_declined: None,
+                v4_last_released: None,
+                v6_state: String::from("Bound"),
+                v6_assigned_ip: None,
+                v6_preferred_remaining: v6_preferred,
+                v6_valid_remaining: v6_valid,
+            };
+            let ExoValue::String(actual) = NetNamespace::format_dhcp_state(state) else {
+                panic!("expected DHCP state text");
+            };
+            assert_eq!(&*actual, expected);
+        }
     }
 }
