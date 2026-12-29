@@ -9,6 +9,7 @@ use crate::net::l3::ipv6::Ipv6Address;
 use crate::net::l4::udp::UdpPorts;
 use crate::net::payload::alloc_packet_with_headroom_in;
 use crate::net::runtime::NetRuntimeHandle;
+use crate::net::runtime::command::{RawIpv6Transport, RawSendCommand, enqueue_raw_send_in};
 use crate::net::runtime::manager::{self, DhcpV6Assignment, DhcpV6LeaseStatus, NetIfId};
 use crate::sync::PoisonLock;
 use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};
@@ -213,26 +214,6 @@ impl DhcpV6Client {
         crate::net::runtime::manager::assigned_ipv6_link_local_in(self.runtime, self.if_id)
     }
 
-    /// 非同期イベントキュー経由でUDPv6パケットを送信（ロック競合回避）
-    fn enqueue_v6_send(
-        &self,
-        link_epoch: u64,
-        src: Ipv6Address,
-        dst: Ipv6Address,
-        payload: kernel_api::resource::net::PacketPayload,
-    ) -> bool {
-        crate::net::runtime::command::enqueue_udp_v6_on_link_in(
-            self.runtime,
-            self.if_id,
-            link_epoch,
-            src,
-            dst,
-            UdpPorts::new(DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT),
-            payload,
-            64,
-        )
-    }
-
     /// DUID-LL を生成（type=3, hwtype=1 + MAC）
     fn make_duid_ll(mac: &crate::net::l2::ethernet::MacAddress) -> [u8; 10] {
         let mut duid = [0u8; 10];
@@ -351,9 +332,21 @@ impl DhcpV6Client {
             .ok_or("Failed to allocate DHCPv6 payload")?;
         packet.data_mut().copy_from_slice(&bytes[..len]);
         let payload = PacketPayload::try_single(packet).map_err(|_| "Invalid DHCPv6 payload")?;
-        self.enqueue_v6_send(exchange.link_epoch, src, dst, payload)
-            .then_some(())
-            .ok_or("DHCPv6 send queue rejected the message")
+        enqueue_raw_send_in(
+            self.runtime,
+            RawSendCommand::Ipv6 {
+                if_id: self.if_id,
+                dst: dst.octets(),
+                transport: RawIpv6Transport::Udp {
+                    link_epoch: exchange.link_epoch,
+                    src: src.octets(),
+                    ports: UdpPorts::new(DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT),
+                    ttl: 64,
+                    payload,
+                },
+            },
+        )
+        .map_err(|_| "DHCPv6 send queue rejected the message")
     }
 
     pub(crate) fn receive(
@@ -1393,6 +1386,26 @@ pub(crate) mod tests {
         assign_link_local(&client);
         let now = crate::task::current_tick() + 1000;
         client.check_timeout(now).expect("SOLICIT admission");
+        let queued_solicit =
+            {
+                use crate::net::runtime::command::{
+                    RuntimeCommand, TransportCommand, command_resources_for_cpu_in,
+                };
+                let cpu = crate::cpu::CurrentCpu::acquire().expect("SOLICIT CPU");
+                let resources = command_resources_for_cpu_in(client.runtime, cpu.id())
+                    .expect("DHCPv6 command queue");
+                // Link setup can enqueue topology notifications before the datagram.
+                core::iter::from_fn(|| resources.command_queue.recv())
+                .find(|command| matches!(
+                    command,
+                    RuntimeCommand::Transport(TransportCommand::RawSend(RawSendCommand::Ipv6 {
+                        if_id,
+                        transport: RawIpv6Transport::Udp { .. },
+                        ..
+                    })) if *if_id == client.if_id
+                ))
+                .expect("admitted SOLICIT")
+            };
         let solicit_xid = match &*phase(&client) {
             Phase::Soliciting(exchange) => exchange.xid,
             _ => panic!("SOLICIT exchange"),
@@ -1444,6 +1457,19 @@ pub(crate) mod tests {
             .expect("NoBinding completes DECLINE");
         client.check_timeout(now + 2002).expect("resume SOLICIT");
         assert_eq!(client.snapshot().0, DhcpV6State::SolicitSent);
+
+        // The same source address can be assigned again on a different link.
+        use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
+        manager::set_interface_link_state_in(client.runtime, client.if_id, LinkState::Down)
+            .unwrap();
+        assign_link_local(&client);
+        let mut stack = crate::net::runtime::stack::NetworkStack::new_in(client.runtime);
+        assert!(matches!(
+            RuntimeCommandHandler::new().dispatch(client.runtime, queued_solicit, Some(&mut stack)),
+            EventHandleResult::ProtocolError(
+                crate::net::l4::types::EndpointError::NetworkUnreachable
+            )
+        ));
     }
 
     #[cfg(all(feature = "qemu-test-export", not(target_os = "none")))]

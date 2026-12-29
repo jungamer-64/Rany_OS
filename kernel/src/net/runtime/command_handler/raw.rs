@@ -66,10 +66,11 @@ impl RuntimeCommandHandler {
                 }
             }
             RawSendCommand::Ipv6 {
-                scope,
+                if_id,
                 dst,
                 transport,
             } => {
+                let scope = crate::net::types::InterfaceScope::Pinned(if_id);
                 let dst = Ipv6Address::new(dst);
                 match transport {
                     RawIpv6Transport::Udp {
@@ -79,11 +80,6 @@ impl RuntimeCommandHandler {
                         ttl,
                         payload,
                     } => {
-                        let crate::net::types::InterfaceScope::Pinned(if_id) = scope else {
-                            return EventHandleResult::ProtocolError(
-                                EndpointError::InvalidArgument,
-                            );
-                        };
                         if crate::net::runtime::manager::operational_link_epoch_in(runtime, if_id)
                             != Some(link_epoch)
                         {

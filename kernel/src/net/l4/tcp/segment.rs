@@ -435,7 +435,7 @@ pub(crate) fn send_tcp_segment_payload_in(
         }
     } else if endpoint_is_native_v6_pair(local, remote) {
         RawSendCommand::Ipv6 {
-            scope: InterfaceScope::Pinned(if_id),
+            if_id,
             dst: remote.as_ipv6(),
             transport: RawIpv6Transport::Tcp {
                 src: local.as_ipv6(),

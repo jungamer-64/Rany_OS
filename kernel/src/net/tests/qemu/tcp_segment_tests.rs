@@ -286,7 +286,7 @@ pub fn tcp_segment_ipv6_queue_admission_smoke() -> bool {
         crate::net::runtime::command::RuntimeCommand::Transport(
             crate::net::runtime::command::TransportCommand::RawSend(
                 crate::net::runtime::command::RawSendCommand::Ipv6 {
-                    scope,
+                    if_id,
                     dst,
                     transport:
                         crate::net::runtime::command::RawIpv6Transport::Tcp {
@@ -296,10 +296,7 @@ pub fn tcp_segment_ipv6_queue_admission_smoke() -> bool {
                 },
             ),
         ) => {
-            assert_eq!(
-                scope,
-                crate::net::types::InterfaceScope::Pinned(crate::net::runtime::manager::NetIfId(1),)
-            );
+            assert_eq!(if_id, crate::net::runtime::manager::NetIfId(1));
             assert_eq!(src, crate::net::l3::ipv6::Ipv6Address::LOOPBACK.octets());
             assert_eq!(dst, crate::net::l3::ipv6::Ipv6Address::LOOPBACK.octets());
             assert_eq!(payload.total_len(), 20);
