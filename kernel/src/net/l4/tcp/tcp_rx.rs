@@ -1929,13 +1929,18 @@ fn notify_socket_urgent(runtime: NetRuntimeHandle, socket_id: SocketId) {
 pub(crate) fn tcp_passive_queue_connection_lifetime_smoke() -> bool {
     active_and_simultaneous_open_publish_the_connecting_socket();
     passive_open_reset_releases_only_the_handshake();
-    use crate::net::l4::socket::TcpSocketState;
-    use core::task::{Poll, Waker};
+    use crate::net::l4::socket::SocketRegistry;
+    use crate::net::types::InterfaceScope;
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
 
     let runtime = crate::net::runtime::create_runtime().expect("passive open runtime");
     let if_id = NetIfId(8);
     let local = EndpointAddr::new([192, 0, 2, 1], 80);
-    let listener = Socket::new_tcp_in(runtime, TcpSocketState::Listening);
+    let listener = SocketRegistry::listen(runtime, local, InterfaceScope::Pinned(if_id), 1)
+        .expect("passive listener");
+    let mut acceptor = super::TcpAcceptor::from_socket(listener);
+    let mut cx = Context::from_waker(Waker::noop());
     let table = tcp_table_in(runtime);
     for remote_port in [52000, 52001] {
         let remote = EndpointAddr::new([192, 0, 2, 2], remote_port);
@@ -1976,13 +1981,21 @@ pub(crate) fn tcp_passive_queue_connection_lifetime_smoke() -> bool {
                 TcpTermination::Reset
             ));
             assert!(lookup_socket_in(runtime, child).is_none());
-            assert!(listener.poll_accept(Waker::noop()).is_pending());
+            assert!(
+                core::pin::pin!(acceptor.next_connection())
+                    .as_mut()
+                    .poll(&mut cx)
+                    .is_pending()
+            );
         } else {
-            let Poll::Ready(Ok((accepted, peer))) = listener.poll_accept(Waker::noop()) else {
+            let Poll::Ready(Ok((accepted, peer))) = core::pin::pin!(acceptor.next_connection())
+                .as_mut()
+                .poll(&mut cx)
+            else {
                 panic!("live pending child must be accepted");
             };
             assert_eq!(peer, remote);
-            assert_eq!(accepted.socket_id(), child);
+            assert!(lookup_socket_in(runtime, child).is_some());
             assert!(terminate_connection_in(
                 runtime,
                 if_id,
@@ -1990,14 +2003,18 @@ pub(crate) fn tcp_passive_queue_connection_lifetime_smoke() -> bool {
                 remote,
                 TcpTermination::Reset
             ));
-            assert_eq!(
-                accepted.with_inner(|state| state.last_error),
-                Some(Some(EndpointError::ConnectionReset))
-            );
-            assert!(unregister_socket_in(runtime, child).is_some());
+            assert!(matches!(
+                core::pin::pin!(accepted.recv_payload())
+                    .as_mut()
+                    .poll(&mut cx),
+                Poll::Ready(Err(super::TcpError::ConnectionReset))
+            ));
+            drop(accepted);
+            assert!(lookup_socket_in(runtime, child).is_none());
         }
     }
-    super::termination::close_listener_in(runtime, listener.socket_id());
+    drop(acceptor);
+    assert!(find_listening_tcp_socket_in(runtime, local, if_id).is_none());
     true
 }
 

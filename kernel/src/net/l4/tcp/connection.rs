@@ -355,7 +355,11 @@ impl TcpAcceptor {
     }
 
     pub async fn next_connection(&mut self) -> Result<(TcpConnection, EndpointAddr), TcpError> {
-        AcceptFuture { acceptor: self }.await
+        AcceptFuture {
+            acceptor: self,
+            waiting: false,
+        }
+        .await
     }
 }
 
@@ -398,15 +402,32 @@ impl<'a> Future for ConnectFuture<'a> {
     }
 }
 
-pub(crate) struct AcceptFuture<'a> {
-    acceptor: &'a TcpAcceptor,
+struct AcceptFuture<'a> {
+    acceptor: &'a mut TcpAcceptor,
+    waiting: bool,
 }
 
-impl<'a> Future for AcceptFuture<'a> {
+impl Drop for AcceptFuture<'_> {
+    fn drop(&mut self) {
+        if self.waiting {
+            // The exclusive borrow prevents another accept from registering
+            // before cancellation. Release the task after both locks drop.
+            drop(
+                self.acceptor
+                    .socket
+                    .with_inner_mut(|inner| inner.accept_waker.cancel()),
+            );
+        }
+    }
+}
+
+impl Future for AcceptFuture<'_> {
     type Output = Result<(TcpConnection, EndpointAddr), TcpError>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.acceptor.socket.poll_accept(cx.waker()).map(|result| {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let result = self.acceptor.socket.poll_accept(cx.waker());
+        self.waiting = result.is_pending();
+        result.map(|result| {
             result
                 .map(|(socket, addr)| (TcpConnection::from_socket(socket), addr))
                 .map_err(tcp_error_from_endpoint)

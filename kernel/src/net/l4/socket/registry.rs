@@ -942,6 +942,40 @@ mod wake_tests {
     }
 
     #[test]
+    fn cancelling_accept_releases_the_waiter_but_keeps_the_backlog() {
+        use core::task::Context;
+
+        let runtime = runtime_fixture();
+        let local = EndpointAddr::new([192, 0, 2, 1], 80);
+        let remote = EndpointAddr::new([192, 0, 2, 2], 1024);
+        let listener = SocketRegistry::listen(runtime, local, InterfaceScope::Any, 1).unwrap();
+        let mut owner: kernel_api::resource::net::TcpAcceptor =
+            alloc::boxed::Box::new(crate::net::l4::tcp::TcpAcceptor::from_socket(listener));
+        let (cancelled, waker) = observer(listener);
+        let mut accept = owner.next_connection();
+        assert!(
+            accept
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(accept);
+
+        let child = listener
+            .prepare_passive_child(local, remote, NetIfId(1))
+            .unwrap();
+        listener.publish_passive_child(child).unwrap();
+        assert_eq!(cancelled.1.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            owner
+                .next_connection()
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(_))
+        ));
+    }
+
+    #[test]
     fn tcp_end_and_accept_release_socket_and_registry_before_wake() {
         let runtime = runtime_fixture();
         let listener = Socket::new_tcp_in(runtime, TcpSocketState::Listening);

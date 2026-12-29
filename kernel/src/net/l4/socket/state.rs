@@ -90,6 +90,10 @@ impl SocketWaiter {
         core::mem::swap(&mut self.registered, replacement);
     }
 
+    pub(in crate::net::l4) fn cancel(&mut self) -> Option<Waker> {
+        self.registered.take()
+    }
+
     pub(crate) fn request_wake(&mut self) {
         self.requested = true;
     }
