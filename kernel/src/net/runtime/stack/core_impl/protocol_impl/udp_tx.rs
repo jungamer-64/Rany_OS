@@ -124,7 +124,7 @@ impl NetworkStack {
         if destination.is_loopback() {
             return Ok(Ipv4Neighbor::Resolved(config.mac));
         }
-        if destination.is_broadcast() {
+        if destination.is_broadcast() || config.ipv4.is_directed_broadcast(destination) {
             return Ok(Ipv4Neighbor::Resolved(MacAddress::BROADCAST));
         }
         if destination.is_multicast() {
@@ -175,5 +175,23 @@ impl NetworkStack {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn broadcast_resolution_uses_the_egress_subnet() {
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let mut stack = NetworkStack::new_in(runtime);
+    let mut config = NetworkConfig::default();
+    config.ipv4.address = Ipv4Address::new([192, 0, 2, 254]);
+    let destination = Ipv4Address::new([192, 0, 2, 255]);
+    for last_octet in [0, 128, 254, 255] {
+        config.ipv4.subnet_mask = Ipv4Address::new([255, 255, 255, last_octet]);
+        let next = stack.ipv4_neighbor(NetIfId(0), destination, &config, 0);
+        assert_eq!(
+            matches!(next, Ok(Ipv4Neighbor::Resolved(MacAddress::BROADCAST))),
+            last_octet < 254
+        );
     }
 }

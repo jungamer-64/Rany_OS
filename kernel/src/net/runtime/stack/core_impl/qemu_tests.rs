@@ -1468,6 +1468,7 @@ fn ipv4_queue_resolves_the_gateway_and_preserves_the_datagram() {
     use core::sync::atomic::AtomicUsize;
     use kernel_api::service::netdev::NetTxMeta;
 
+    const BROADCAST: Ipv4Address = Ipv4Address::new([10, 18, 0, 255]);
     const GATEWAY: Ipv4Address = Ipv4Address::new([10, 18, 0, 1]);
     const SOURCE: Ipv4Address = Ipv4Address::new([10, 18, 0, 2]);
     const DESTINATION: Ipv4Address = Ipv4Address::new([10, 19, 0, 1]);
@@ -1492,6 +1493,11 @@ fn ipv4_queue_resolves_the_gateway_and_preserves_the_datagram() {
                     .data()
             });
         if bytes[12..14] == [0x08, 0x00] {
+            if &bytes[30..34] == BROADCAST.as_bytes() {
+                assert_eq!(&bytes[..6], &[255; 6]);
+                assert_eq!(bytes[23], 17);
+                return Ok(());
+            }
             assert_eq!(&bytes[..6], &GATEWAY_MAC);
             assert_eq!(&bytes[30..34], DESTINATION.as_bytes());
             let ordinal = DELIVERED.fetch_add(1, Ordering::Relaxed);
@@ -1523,6 +1529,17 @@ fn ipv4_queue_resolves_the_gateway_and_preserves_the_datagram() {
     DELIVERED.store(0, Ordering::Relaxed);
     let now = crate::time::get_uptime_ms();
     stack.update_time(now);
+    assert_eq!(
+        stack.send_ipv4_udp(
+            if_id,
+            None,
+            BROADCAST,
+            UdpPorts::new(5000, 5001),
+            crate::net::l4::udp::UdpPayload::Empty,
+            64
+        ),
+        Ok(IpSendOutcome::PortAccepted)
+    );
     // IPv4 total length includes both headers. A rejected datagram must not
     // consume any of the pending queue slots exercised below.
     let send_sized = |stack: &mut NetworkStack, len: usize| {
