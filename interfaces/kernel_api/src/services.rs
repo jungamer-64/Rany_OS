@@ -34,7 +34,7 @@ mod cell_mmio;
 mod cell_time;
 use crate::resource::fs::{FileHandle, OpenMode};
 use crate::resource::net::{
-    InterfaceScope, NetSocketAddr, PacketPayload, RawEndpoint, TcpAcceptor, TcpConnection,
+    InterfaceScope, NetSocketAddr, RawEndpoint, TcpAcceptor, TcpConnection,
 };
 use crate::resource::storage::DirectBlockHandle;
 use crate::resource::task::{SpawnError, TaskId, TaskOptions};
@@ -244,60 +244,12 @@ pub trait KernelServices: Send + Sync {
         backlog: u32,
     ) -> Pin<Box<dyn Future<Output = KapiResult<TcpAcceptor>> + Send>>;
 
-    /// Dequeue the next TCP connection from a bound acceptor.
-    fn net_tcp_acceptor_next_connection(
-        &self,
-        acceptor: TcpAcceptor,
-    ) -> Pin<Box<dyn Future<Output = KapiResult<TcpConnection>> + Send>>;
-
-    /// Close a connected TCP connection.
-    /// # Errors
-    ///
-    /// Returns an error if the resource is invalid, still in use, or cannot be released.
-    fn net_tcp_connection_close(&self, connection: TcpConnection) -> KapiResult<()>;
-
-    /// Close a bound TCP acceptor.
-    /// # Errors
-    ///
-    /// Returns an error if the resource is invalid, still in use, or cannot be released.
-    fn net_tcp_acceptor_close(&self, acceptor: TcpAcceptor) -> KapiResult<()>;
-
-    /// Receive a packet-backed payload from a TCP connection.
-    fn net_tcp_connection_recv_payload(
-        &self,
-        connection: TcpConnection,
-    ) -> Pin<Box<dyn Future<Output = KapiResult<crate::resource::net::TcpReceiveOutcome>> + Send>>;
-
-    /// Send a packet-backed payload through a TCP connection.
-    fn net_tcp_connection_send_payload(
-        &self,
-        connection: TcpConnection,
-        payload: PacketPayload,
-    ) -> Pin<Box<dyn Future<Output = Result<(), crate::resource::net::PayloadSendError>> + Send>>;
     /// Create a raw (packet-oriented) endpoint.
     /// # Errors
     ///
     /// Returns an error if the supplied configuration is invalid or the required resources cannot be acquired.
     fn net_raw_endpoint_open(&self, scope: InterfaceScope) -> KapiResult<RawEndpoint>;
 
-    /// Close a raw endpoint.
-    /// # Errors
-    ///
-    /// Returns an error if the resource is invalid, still in use, or cannot be released.
-    fn net_raw_endpoint_close(&self, endpoint: RawEndpoint) -> KapiResult<()>;
-
-    /// Receive a raw payload (async).
-    fn net_raw_endpoint_recv_payload(
-        &self,
-        endpoint: RawEndpoint,
-    ) -> Pin<Box<dyn Future<Output = KapiResult<PacketPayload>> + Send>>;
-
-    /// Send a raw payload (async).
-    fn net_raw_endpoint_send_payload(
-        &self,
-        endpoint: RawEndpoint,
-        payload: PacketPayload,
-    ) -> Pin<Box<dyn Future<Output = Result<(), crate::resource::net::PayloadSendError>> + Send>>;
     // ========================================================================
     // Filesystem
     // ========================================================================
@@ -1216,79 +1168,9 @@ mod standalone {
             unsupported_future()
         }
 
-        fn net_tcp_acceptor_next_connection(
-            &self,
-            acceptor: TcpAcceptor,
-        ) -> Pin<Box<dyn Future<Output = KapiResult<TcpConnection>> + Send>> {
-            let _ = acceptor;
-            unsupported_future()
-        }
-
-        fn net_tcp_connection_close(&self, connection: TcpConnection) -> KapiResult<()> {
-            let _ = connection;
-            Err(KapiError::NotSupported)
-        }
-
-        fn net_tcp_acceptor_close(&self, acceptor: TcpAcceptor) -> KapiResult<()> {
-            let _ = acceptor;
-            Err(KapiError::NotSupported)
-        }
-
-        fn net_tcp_connection_recv_payload(
-            &self,
-            connection: TcpConnection,
-        ) -> Pin<Box<dyn Future<Output = KapiResult<crate::resource::net::TcpReceiveOutcome>> + Send>>
-        {
-            let _ = connection;
-            unsupported_future()
-        }
-
-        fn net_tcp_connection_send_payload(
-            &self,
-            connection: TcpConnection,
-            payload: PacketPayload,
-        ) -> Pin<Box<dyn Future<Output = Result<(), crate::resource::net::PayloadSendError>> + Send>>
-        {
-            let _ = connection;
-            Box::pin(async move {
-                Err(crate::resource::net::PayloadSendError::new(
-                    KapiError::NotSupported,
-                    payload,
-                ))
-            })
-        }
-
         fn net_raw_endpoint_open(&self, scope: InterfaceScope) -> KapiResult<RawEndpoint> {
             let _ = scope;
             Err(KapiError::NotSupported)
-        }
-
-        fn net_raw_endpoint_close(&self, endpoint: RawEndpoint) -> KapiResult<()> {
-            let _ = endpoint;
-            Err(KapiError::NotSupported)
-        }
-
-        fn net_raw_endpoint_recv_payload(
-            &self,
-            endpoint: RawEndpoint,
-        ) -> Pin<Box<dyn Future<Output = KapiResult<PacketPayload>> + Send>> {
-            let _ = endpoint;
-            unsupported_future()
-        }
-
-        fn net_raw_endpoint_send_payload(
-            &self,
-            endpoint: RawEndpoint,
-            payload: PacketPayload,
-        ) -> Pin<Box<dyn Future<Output = Result<(), crate::resource::net::PayloadSendError>> + Send>>
-        {
-            let _ = endpoint;
-            Box::pin(async move {
-                Err(crate::resource::net::PayloadSendError::new(
-                    KapiError::NotSupported,
-                    payload,
-                ))
-            })
         }
 
         fn fs_open_with_token<'a>(

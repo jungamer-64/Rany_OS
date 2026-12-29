@@ -284,49 +284,6 @@ impl RuntimeCommandHandler {
         }
     }
 
-    pub(super) fn make_tcp_acceptor_with_stack(
-        &self,
-        runtime: NetRuntimeHandle,
-        local: EndpointAddr,
-        scope: crate::net::types::InterfaceScope,
-        backlog: u32,
-    ) -> Result<crate::net::l4::tcp::TcpAcceptor, crate::net::l4::tcp::TcpError> {
-        let endpoint = crate::net::l4::socket::Socket::new_registered_tcp_in(
-            runtime,
-            TcpSocketState::Listening,
-        );
-
-        let configured = endpoint.with_inner_mut(|inner| {
-            inner.local_addr = Some(local);
-            inner.scope = scope;
-            let Some(tcp) = inner.tcp_mut() else {
-                return Err(crate::net::l4::tcp::TcpError::InvalidState);
-            };
-            tcp.accept_backlog = backlog as usize;
-            Ok(())
-        });
-        if configured
-            .unwrap_or(Err(crate::net::l4::tcp::TcpError::InvalidState))
-            .is_err()
-        {
-            return Err(crate::net::l4::tcp::TcpError::InvalidState);
-        }
-
-        match self.handle_listen_in(runtime, endpoint.socket_id(), local, backlog) {
-            EventHandleResult::Success => {
-                Ok(crate::net::l4::tcp::TcpAcceptor::from_socket(endpoint))
-            }
-            EventHandleResult::ProtocolError(err) => {
-                self.unregister_socket_in(runtime, endpoint.socket_id());
-                Err(crate::net::l4::tcp::tcp_error_from_endpoint(err))
-            }
-            _ => {
-                self.unregister_socket_in(runtime, endpoint.socket_id());
-                Err(crate::net::l4::tcp::TcpError::InvalidState)
-            }
-        }
-    }
-
     /// Connectイベント処理
     /// TCPハンドシェイクを開始（SYN送信）
     pub(super) fn handle_connect_with_stack(
@@ -457,52 +414,6 @@ impl RuntimeCommandHandler {
         // This centralizes IP family handling and ARP/NDP queuing logic.
         send_tcp_segment_payload_in(runtime, if_id, src, dst, TxBody::Owned(segment))
             .map_err(|(cause, _returned)| cause)
-    }
-
-    /// Listenイベント処理
-    /// サーバーソケットを設定
-    pub(super) fn handle_listen_in(
-        &self,
-        runtime: NetRuntimeHandle,
-        fd: SocketId,
-        local: EndpointAddr,
-        backlog: u32,
-    ) -> EventHandleResult {
-        let Some(socket) = crate::net::l4::socket::lookup_socket_in(runtime, fd) else {
-            return EventHandleResult::SocketNotFound(fd);
-        };
-
-        // ローカルアドレスをソケットに設定
-        let listen_result = socket.with_inner_mut(|inner| {
-            inner.local_addr = Some(local);
-            let Some(tcp) = inner.tcp_mut() else {
-                return Err(EndpointError::InvalidArgument);
-            };
-            tcp.accept_backlog = backlog as usize;
-            if let Err(err) = inner.set_tcp_state(TcpSocketState::Listening) {
-                return Err(err);
-            }
-            Ok(())
-        });
-        match listen_result {
-            Some(Ok(())) => {}
-            Some(Err(err)) => return EventHandleResult::ProtocolError(err),
-            None => return EventHandleResult::SocketNotFound(fd),
-        }
-
-        // TCBテーブルにリスナーエントリを作成
-        // backlog値を保存（接続要求キューの最大サイズ）
-        // 注: 実際の接続要求キューはTCBテーブル側で管理
-        let _ = backlog; // 現在のTCB構造体にはbacklogフィールドなし
-
-        log::info!(
-            "TCP: Listening on {} (fd={}, backlog={})",
-            local,
-            fd.raw(),
-            backlog
-        );
-
-        EventHandleResult::Success
     }
 
     /// CloseSocket: finish a socket its owner released.

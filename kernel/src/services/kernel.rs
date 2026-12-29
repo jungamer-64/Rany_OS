@@ -5,7 +5,7 @@ use super::device_registration::{
     unregister_nvme_namespace_for_current_subject,
 };
 use super::net::{
-    endpoint_addr_from_kapi, endpoint_error_to_kapi, lookup_socket, stack_scope, tcp_error_to_kapi,
+    endpoint_addr_from_kapi, endpoint_error_to_kapi, stack_scope, tcp_error_to_kapi,
 };
 use super::*;
 use kernel_api::abi::driver::{
@@ -221,93 +221,6 @@ impl KernelServices for KernelServiceHost {
         })
     }
 
-    fn net_tcp_acceptor_next_connection(
-        &self,
-        listener: kernel_api::resource::net::TcpAcceptor,
-    ) -> Pin<Box<dyn Future<Output = KapiResult<kernel_api::resource::net::TcpConnection>> + Send>>
-    {
-        let default_scope = listener.default_scope();
-        Box::pin(async move {
-            let fd = crate::net::l4::types::SocketId::from_raw(listener.id() as u32);
-            let socket = lookup_socket(fd)?;
-            let acceptor = crate::net::l4::tcp::TcpAcceptor::from_retained_socket(socket);
-            let (connection, _addr) = acceptor
-                .next_connection()
-                .await
-                .map_err(tcp_error_to_kapi)?;
-            let fd = connection.into_retained_handle();
-            Ok(kernel_api::resource::net::TcpConnection::from_raw_parts(
-                fd.raw() as u64,
-                default_scope,
-            ))
-        })
-    }
-
-    fn net_tcp_connection_close(
-        &self,
-        stream: kernel_api::resource::net::TcpConnection,
-    ) -> Result<(), KapiError> {
-        let socket = lookup_socket(crate::net::l4::types::SocketId::from_raw(stream.id() as u32))?;
-        crate::net::l4::tcp::TcpConnection::from_retained_socket(socket).close();
-        Ok(())
-    }
-
-    fn net_tcp_acceptor_close(
-        &self,
-        listener: kernel_api::resource::net::TcpAcceptor,
-    ) -> Result<(), KapiError> {
-        let socket = lookup_socket(crate::net::l4::types::SocketId::from_raw(
-            listener.id() as u32
-        ))?;
-        // The retained handle owns the listener; reclaiming it as an owning
-        // acceptor and dropping it releases the listener.
-        drop(crate::net::l4::tcp::TcpAcceptor::from_socket(socket));
-        Ok(())
-    }
-
-    fn net_tcp_connection_recv_payload(
-        &self,
-        stream: kernel_api::resource::net::TcpConnection,
-    ) -> Pin<
-        Box<dyn Future<Output = KapiResult<kernel_api::resource::net::TcpReceiveOutcome>> + Send>,
-    > {
-        Box::pin(async move {
-            let fd = crate::net::l4::types::SocketId::from_raw(stream.id() as u32);
-            let socket = lookup_socket(fd)?;
-            let mut connection = crate::net::l4::tcp::TcpConnection::from_retained_socket(socket);
-            match connection.recv_payload().await.map_err(tcp_error_to_kapi)? {
-                Some(payload) => Ok(kernel_api::resource::net::TcpReceiveOutcome::Payload(
-                    payload,
-                )),
-                None => Ok(kernel_api::resource::net::TcpReceiveOutcome::EndOfStream),
-            }
-        })
-    }
-
-    fn net_tcp_connection_send_payload(
-        &self,
-        stream: kernel_api::resource::net::TcpConnection,
-        payload: kernel_api::resource::net::PacketPayload,
-    ) -> Pin<Box<dyn Future<Output = Result<(), kernel_api::resource::net::PayloadSendError>> + Send>>
-    {
-        Box::pin(async move {
-            let fd = crate::net::l4::types::SocketId::from_raw(stream.id() as u32);
-            let socket = match lookup_socket(fd) {
-                Ok(socket) => socket,
-                Err(cause) => {
-                    return Err(kernel_api::resource::net::PayloadSendError::new(
-                        cause, payload,
-                    ));
-                }
-            };
-            let mut connection = crate::net::l4::tcp::TcpConnection::from_retained_socket(socket);
-            connection.send_payload(payload).await.map_err(|error| {
-                let (cause, payload) = error.into_parts();
-                kernel_api::resource::net::PayloadSendError::new(tcp_error_to_kapi(cause), payload)
-            })
-        })
-    }
-
     fn net_raw_endpoint_open(
         &self,
         scope: kernel_api::resource::net::InterfaceScope,
@@ -335,91 +248,6 @@ impl KernelServices for KernelServiceHost {
             fd.raw() as u64,
             scope,
         ))
-    }
-
-    fn net_raw_endpoint_close(
-        &self,
-        endpoint: kernel_api::resource::net::RawEndpoint,
-    ) -> Result<(), KapiError> {
-        let fd = crate::net::l4::types::SocketId::from_raw(endpoint.id() as u32);
-        let socket = lookup_socket(fd)?;
-        crate::net::l4::raw::RawEndpoint::from_registered_socket(socket)
-            .close()
-            .map_err(endpoint_error_to_kapi)
-    }
-
-    fn net_raw_endpoint_recv_payload(
-        &self,
-        endpoint: kernel_api::resource::net::RawEndpoint,
-    ) -> Pin<Box<dyn Future<Output = KapiResult<kernel_api::resource::net::PacketPayload>> + Send>>
-    {
-        // Security: Check for CAP_NET_RAW capability
-        let caller = current_subject().domain.as_u64();
-        if !crate::security::capability::manager()
-            .has_capability(caller, crate::security::capability::CAP_NET_RAW)
-        {
-            log::warn!(
-                "[kernel-services][SECURITY] Domain {} tried to recv raw without CAP_NET_RAW",
-                caller
-            );
-            return Box::pin(async { Err(KapiError::PermissionDenied) });
-        }
-
-        Box::pin(async move {
-            let fd = crate::net::l4::types::SocketId::from_raw(endpoint.id() as u32);
-            let socket = lookup_socket(fd)?;
-            let raw = crate::net::l4::raw::RawEndpoint::from_retained_socket(socket);
-            raw.recv_payload()
-                .await
-                .map(|(payload, _if_id)| payload)
-                .map_err(endpoint_error_to_kapi)
-        })
-    }
-
-    fn net_raw_endpoint_send_payload(
-        &self,
-        endpoint: kernel_api::resource::net::RawEndpoint,
-        payload: kernel_api::resource::net::PacketPayload,
-    ) -> Pin<Box<dyn Future<Output = Result<(), kernel_api::resource::net::PayloadSendError>> + Send>>
-    {
-        // Security: Check for CAP_NET_RAW capability
-        let caller = current_subject().domain.as_u64();
-        if !crate::security::capability::manager()
-            .has_capability(caller, crate::security::capability::CAP_NET_RAW)
-        {
-            log::warn!(
-                "[kernel-services][SECURITY] Domain {} tried to send raw without CAP_NET_RAW",
-                caller
-            );
-            return Box::pin(async move {
-                Err(kernel_api::resource::net::PayloadSendError::new(
-                    KapiError::PermissionDenied,
-                    payload,
-                ))
-            });
-        }
-
-        Box::pin(async move {
-            let resolved_scope = endpoint.default_scope();
-            let fd = crate::net::l4::types::SocketId::from_raw(endpoint.id() as u32);
-            let socket = match lookup_socket(fd) {
-                Ok(socket) => socket,
-                Err(cause) => {
-                    return Err(kernel_api::resource::net::PayloadSendError::new(
-                        cause, payload,
-                    ));
-                }
-            };
-            let raw = crate::net::l4::raw::RawEndpoint::from_retained_socket(socket);
-            raw.set_scope(stack_scope(resolved_scope));
-            raw.send_payload(payload).await.map_err(|error| {
-                let (cause, payload) = error.into_parts();
-                kernel_api::resource::net::PayloadSendError::new(
-                    endpoint_error_to_kapi(cause),
-                    payload,
-                )
-            })
-        })
     }
 
     // ========================================================================

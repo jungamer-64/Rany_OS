@@ -49,10 +49,3 @@ pub(super) fn tcp_error_to_kapi(error: crate::net::l4::tcp::TcpError) -> KapiErr
         _ => KapiError::IoError,
     }
 }
-
-pub(super) fn lookup_socket(
-    fd: crate::net::l4::types::SocketId,
-) -> Result<crate::net::l4::socket::Socket, KapiError> {
-    crate::net::l4::socket::lookup_socket_in(crate::net::runtime::default_runtime(), fd)
-        .ok_or(KapiError::InvalidHandle)
-}

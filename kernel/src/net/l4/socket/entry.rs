@@ -116,10 +116,6 @@ impl Socket {
         socket
     }
 
-    pub(crate) fn new_registered_raw_in(runtime: NetRuntimeHandle) -> Self {
-        Self::new_raw_in(runtime)
-    }
-
     #[inline(always)]
     pub const fn socket_id(&self) -> SocketId {
         self.socket_id

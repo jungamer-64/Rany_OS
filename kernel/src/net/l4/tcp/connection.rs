@@ -212,14 +212,6 @@ impl Future for TcpAcceptorBindDispatchFuture {
     }
 }
 
-/// Whether a handle value owns its socket or views a socket retained by a
-/// kernel resource handle, whose own close releases it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HandleRole {
-    Owner,
-    RetainedView,
-}
-
 /// An application handle on a TCP connection.
 ///
 /// `close` releases the connection gracefully: queued data and the FIN are
@@ -229,7 +221,6 @@ enum HandleRole {
 pub struct TcpConnection {
     socket: Socket,
     runtime: NetRuntimeHandle,
-    role: HandleRole,
 }
 
 impl core::fmt::Debug for TcpConnection {
@@ -248,22 +239,7 @@ impl TcpConnection {
         Self {
             runtime: socket.runtime(),
             socket,
-            role: HandleRole::Owner,
         }
-    }
-
-    pub(crate) fn from_retained_socket(socket: Socket) -> Self {
-        debug_assert!(socket.is_tcp());
-        Self {
-            runtime: socket.runtime(),
-            socket,
-            role: HandleRole::RetainedView,
-        }
-    }
-
-    pub(crate) fn into_retained_handle(mut self) -> SocketId {
-        self.role = HandleRole::RetainedView;
-        self.socket.socket_id()
     }
 
     pub async fn dial_in(runtime: NetRuntimeHandle, addr: EndpointAddr) -> Result<Self, TcpError> {
@@ -359,10 +335,7 @@ impl TcpConnection {
         DrainTxFuture { connection: self }.await
     }
 
-    /// Release the connection gracefully, through the owning handle or the
-    /// view of a retained kernel handle being closed. Finishing the socket
-    /// passes to the runtime; a connection that already ended is released
-    /// here, and one still in its handshake is aborted.
+    /// The runtime owns graceful shutdown until the TCB terminates.
     pub fn close(self) {
         let this = core::mem::ManuallyDrop::new(self);
         let runtime = this.runtime;
@@ -388,9 +361,7 @@ impl TcpConnection {
 
 impl Drop for TcpConnection {
     fn drop(&mut self) {
-        if self.role == HandleRole::Owner {
-            super::termination::abort_connection_handle_in(self.runtime, self.socket.socket_id());
-        }
+        super::termination::abort_connection_handle_in(self.runtime, self.socket.socket_id());
     }
 }
 
@@ -399,7 +370,6 @@ impl Drop for TcpConnection {
 pub struct TcpAcceptor {
     socket: Socket,
     runtime: NetRuntimeHandle,
-    role: HandleRole,
 }
 
 impl core::fmt::Debug for TcpAcceptor {
@@ -417,22 +387,7 @@ impl TcpAcceptor {
         Self {
             runtime: socket.runtime(),
             socket,
-            role: HandleRole::Owner,
         }
-    }
-
-    pub(crate) fn from_retained_socket(socket: Socket) -> Self {
-        debug_assert!(socket.is_tcp());
-        Self {
-            runtime: socket.runtime(),
-            socket,
-            role: HandleRole::RetainedView,
-        }
-    }
-
-    pub(crate) fn into_retained_handle(mut self) -> SocketId {
-        self.role = HandleRole::RetainedView;
-        self.socket.socket_id()
     }
 
     pub async fn bind_scoped_in(
@@ -451,9 +406,7 @@ impl TcpAcceptor {
 
 impl Drop for TcpAcceptor {
     fn drop(&mut self) {
-        if self.role == HandleRole::Owner {
-            super::termination::close_listener_in(self.runtime, self.socket.socket_id());
-        }
+        super::termination::close_listener_in(self.runtime, self.socket.socket_id());
     }
 }
 

@@ -86,7 +86,6 @@ fn network_error_to_socket(error: NetworkError) -> EndpointError {
 
 pub struct RawEndpoint {
     socket: Socket,
-    registered: bool,
 }
 
 impl core::fmt::Debug for RawEndpoint {
@@ -103,50 +102,6 @@ impl core::fmt::Debug for RawEndpoint {
 }
 
 impl RawEndpoint {
-    pub fn open_in(
-        runtime: NetRuntimeHandle,
-        scope: InterfaceScope,
-    ) -> Result<Self, EndpointError> {
-        let socket = Socket::new_registered_raw_in(runtime);
-        socket
-            .with_inner_mut(|inner| {
-                inner.scope = scope;
-            })
-            .ok_or(EndpointError::Internal)?;
-
-        register_raw_scope_in(runtime, scope, socket.socket_id())?;
-
-        Ok(Self {
-            socket,
-            registered: true,
-        })
-    }
-
-    pub(crate) fn from_retained_socket(socket: Socket) -> Self {
-        Self {
-            socket,
-            registered: false,
-        }
-    }
-
-    pub(crate) fn from_registered_socket(socket: Socket) -> Self {
-        Self {
-            socket,
-            registered: true,
-        }
-    }
-
-    pub(crate) fn into_retained_handle(mut self) -> SocketId {
-        self.registered = false;
-        self.socket.socket_id()
-    }
-
-    pub(crate) fn set_scope(&self, scope: InterfaceScope) {
-        let _ = self.socket.with_inner_mut(|inner| {
-            inner.scope = scope;
-        });
-    }
-
     pub fn recv_payload(&self) -> RawRecvFuture {
         RawRecvFuture {
             socket: self.socket,
@@ -208,19 +163,6 @@ impl RawEndpoint {
             })
     }
 
-    pub fn close(&self) -> Result<(), EndpointError> {
-        self.socket.close_immediate()?;
-        if self.registered {
-            let _ = unregister_socket_in(self.socket.runtime(), self.socket.socket_id());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for RawEndpoint {
-    fn drop(&mut self) {
-        let _ = self.close();
-    }
 }
 
 pub struct RawRecvFuture {

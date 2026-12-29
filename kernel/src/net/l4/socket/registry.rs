@@ -41,23 +41,6 @@ impl SocketFamily {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct PortBindingKey {
-    family: SocketFamily,
-    port: u16,
-    scope: InterfaceScope,
-}
-
-impl PortBindingKey {
-    fn new(family: SocketFamily, port: u16, scope: InterfaceScope) -> Self {
-        Self {
-            family,
-            port,
-            scope,
-        }
-    }
-}
-
 fn socket_family_hash(family: SocketFamily) -> u32 {
     match family {
         SocketFamily::Ipv4 => 0x9E37_79B9,
@@ -186,31 +169,6 @@ impl PortBindingTable {
             buckets: [None; PORT_TABLE_BUCKETS],
             entries: Vec::new(),
         }
-    }
-
-    fn bucket_for(key: PortBindingKey) -> usize {
-        let hash = socket_family_hash(key.family)
-            ^ u32::from(key.port).wrapping_mul(0x9E37_79B9)
-            ^ scope_hash(key.scope);
-        mix_hash(hash) & (PORT_TABLE_BUCKETS - 1)
-    }
-
-    fn find_index(&self, key: PortBindingKey) -> Option<usize> {
-        let mut index = self.buckets[Self::bucket_for(key)];
-        // LOOP_PROOF: mode=condition; reason=Bucket links connect each port binding once to an earlier entry, bounding traversal by the finite binding table.;
-        while let Some(current) = index {
-            let entry = self.entries[current];
-            if entry.key == key {
-                return Some(current);
-            }
-            index = entry.next;
-        }
-        None
-    }
-
-    fn get(&self, key: PortBindingKey) -> Option<SocketId> {
-        self.find_index(key)
-            .map(|index| self.entries[index].socket_id)
     }
 
     fn has_any_scope_port(&self, port: u16) -> bool {
@@ -443,29 +401,6 @@ fn select_ephemeral_port(start_port: u16, is_bound: impl Fn(u16) -> bool) -> Opt
         }
     }
     None
-}
-
-fn find_socket_by_port(
-    ports: &PoisonRwLock<PortBindingTable>,
-    sockets: &PoisonRwLock<SocketRecordTable>,
-    family: SocketFamily,
-    port: u16,
-    ingress_if_id: NetIfId,
-) -> Option<Socket> {
-    let guard = ports.read().unwrap_or_else(|e| e.into_inner());
-    let socket_id = guard
-        .get(PortBindingKey::new(
-            family,
-            port,
-            InterfaceScope::Pinned(ingress_if_id),
-        ))
-        .or_else(|| guard.get(PortBindingKey::new(family, port, InterfaceScope::Any)))?;
-    drop(guard);
-    sockets
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(socket_id)
-        .map(|record| Socket::from_registered(socket_id, record.runtime))
 }
 
 pub(crate) struct SocketRecord {
@@ -740,15 +675,6 @@ impl SocketRegistry {
     ) -> SocketResult<()> {
         let mut guard = self.raw_scopes.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(scope, socket_id)
-    }
-
-    fn find_tcp_by_port(
-        &self,
-        family: SocketFamily,
-        port: u16,
-        ingress_if_id: NetIfId,
-    ) -> Option<Socket> {
-        find_socket_by_port(&self.tcp_ports, &self.sockets, family, port, ingress_if_id)
     }
 
     pub fn find_raw_by_scope(&self, ingress_if_id: NetIfId) -> Option<Socket> {
