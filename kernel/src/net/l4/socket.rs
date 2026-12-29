@@ -13,7 +13,7 @@ use crate::net::types::InterfaceScope;
 
 pub(crate) use self::entry::Socket;
 pub(crate) use self::registry::SocketRegistry;
-pub(in crate::net::l4) use self::state::UdpWaiterId;
+pub(in crate::net::l4) use self::state::IoWaiterId;
 pub(crate) use self::state::{TcpCloseRequest, TcpConnectionEnd, TcpSocketState};
 
 fn with_socket_registry_in<R>(
@@ -57,16 +57,6 @@ pub(crate) fn bind_udp_dual_stack_in(
 ) -> Result<(), EndpointError> {
     with_socket_registry_in(runtime, |registry| {
         registry.bind_udp_dual_stack(port, scope, socket_id)
-    })
-}
-
-pub(crate) fn register_raw_scope_in(
-    runtime: NetRuntimeHandle,
-    scope: InterfaceScope,
-    socket_id: SocketId,
-) -> Result<(), EndpointError> {
-    with_socket_registry_in(runtime, |registry| {
-        registry.register_raw_scope(scope, socket_id)
     })
 }
 

@@ -10,6 +10,9 @@ pub use packet::{
 
 use crate::service::kernel;
 use crate::{KapiError, KapiResult};
+use alloc::boxed::Box;
+use core::future::Future;
+use core::pin::Pin;
 
 pub use crate::types_impl::{
     DEFAULT_PACKET_HEADROOM, InterfaceScope, NetSocketAddr, PacketByteCount, PacketMeta,
@@ -71,4 +74,37 @@ impl PayloadSendError {
     pub fn into_parts(self) -> (KapiError, PacketPayload) {
         (self.cause, self.payload)
     }
+}
+
+// Native service resources stay with the kernel implementation that opened
+// them. They are never exported through the cell ABI or live-update state.
+pub type TcpConnection = Box<dyn TcpStream>;
+pub type TcpAcceptor = Box<dyn TcpListener>;
+pub type RawEndpoint = Box<dyn RawSocket>;
+
+pub type NetworkOperation<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Dropping a connection aborts it. Graceful shutdown transfers the
+/// connection to the transport until the outstanding bytes and FIN complete.
+pub trait TcpStream: Send + Sync + core::fmt::Debug {
+    fn recv_payload(&self) -> NetworkOperation<'_, KapiResult<TcpReceiveOutcome>>;
+    fn send_payload(
+        &self,
+        payload: PacketPayload,
+    ) -> NetworkOperation<'_, Result<(), PayloadSendError>>;
+    fn close(self: Box<Self>);
+}
+
+/// The listener owns pending children until accept hands them to the caller.
+pub trait TcpListener: Send + Sync + core::fmt::Debug {
+    fn next_connection(&mut self) -> NetworkOperation<'_, KapiResult<TcpConnection>>;
+}
+
+/// The kernel checks the current subject's RAW capability on each operation.
+pub trait RawSocket: Send + Sync + core::fmt::Debug {
+    fn recv_payload(&self) -> NetworkOperation<'_, KapiResult<PacketPayload>>;
+    fn send_payload(
+        &self,
+        payload: PacketPayload,
+    ) -> NetworkOperation<'_, Result<(), PayloadSendError>>;
 }

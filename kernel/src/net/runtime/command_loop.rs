@@ -113,8 +113,9 @@ fn process_handle_result(result: EventHandleResult) {
 #[cfg(all(test, any(feature = "std", target_os = "linux")))]
 #[test]
 fn send_and_close_dispatch_without_the_local_stack_guard() {
-    use crate::net::l4::socket::Socket;
+    use crate::net::l4::raw::RawEndpoint;
     use crate::net::runtime::command::TransportCommand;
+    use crate::net::types::InterfaceScope;
     use alloc::sync::Arc;
     use alloc::task::Wake;
     use core::task::Waker;
@@ -133,13 +134,23 @@ fn send_and_close_dispatch_without_the_local_stack_guard() {
         .cpu_resources(crate::cpu::CpuId::BOOTSTRAP)
         .unwrap();
     *cpu.stack.lock().ok().expect("isolated stack") = Some(NetworkStack::new_in(runtime));
-    let socket = Socket::new_raw_in(runtime);
-    let socket_id = socket.socket_id();
+    let raw = RawEndpoint::open_in(runtime, InterfaceScope::Any).unwrap();
+    let socket_id = runtime
+        .context()
+        .sockets
+        .find_raw_by_scope(crate::net::runtime::manager::NetIfId(0))
+        .unwrap()
+        .socket_id();
     let probe = Arc::new(Probe(Arc::clone(&cpu), AtomicU32::new(0)));
-    let mut waiter = Some(Waker::from(Arc::clone(&probe)));
-    socket
-        .with_inner_mut(|inner| inner.recv_waker.register(&mut waiter))
-        .unwrap();
+    let waker = Waker::from(Arc::clone(&probe));
+    let mut receive = core::pin::pin!(raw.recv_payload());
+    assert!(
+        core::future::Future::poll(
+            receive.as_mut(),
+            &mut core::task::Context::from_waker(&waker)
+        )
+        .is_pending()
+    );
     let close = RuntimeCommand::Transport(TransportCommand::CloseSocket { socket_id });
     let send = RuntimeCommand::Transport(TransportCommand::TcpDataReady { socket_id });
     assert!(cpu.command_queue.send(send));

@@ -110,8 +110,8 @@ pub(crate) struct SocketCommon {
     pub recv_buffer_limit: usize,
     pub send_buffer_limit: usize,
     pub last_error: Option<EndpointError>,
-    pub recv_waker: SocketWaiter,
-    pub send_waker: SocketWaiter,
+    pub recv_waker: IoWaitQueue,
+    pub send_waker: IoWaitQueue,
     pub connect_waker: SocketWaiter,
     pub accept_waker: SocketWaiter,
     pub priority: u8,
@@ -128,8 +128,8 @@ impl SocketCommon {
             recv_buffer_limit: Self::MAX_BUFFER_SIZE,
             send_buffer_limit: Self::MAX_BUFFER_SIZE,
             last_error: None,
-            recv_waker: SocketWaiter::default(),
-            send_waker: SocketWaiter::default(),
+            recv_waker: IoWaitQueue::default(),
+            send_waker: IoWaitQueue::default(),
             connect_waker: SocketWaiter::default(),
             accept_waker: SocketWaiter::default(),
             priority: 0,
@@ -353,18 +353,18 @@ pub(crate) struct ReceivedDatagram {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::net::l4) struct UdpWaiterId(u64);
+pub(in crate::net::l4) struct IoWaiterId(u64);
 
 /// The common single-reader case needs no allocation. A registration belongs
 /// to one receive future even when multiple futures use the same task waker.
 #[derive(Default)]
-pub(super) struct UdpWaiters {
-    first: Option<(UdpWaiterId, Waker)>,
-    others: alloc::vec::Vec<(UdpWaiterId, Waker)>,
+pub(crate) struct IoWaiters {
+    first: Option<(IoWaiterId, Waker)>,
+    others: alloc::vec::Vec<(IoWaiterId, Waker)>,
 }
 
-impl UdpWaiters {
-    pub(super) fn cancel(&mut self, id: UdpWaiterId) -> Option<Waker> {
+impl IoWaiters {
+    pub(super) fn cancel(&mut self, id: IoWaiterId) -> Option<Waker> {
         if self.first.as_ref().is_some_and(|(key, _)| *key == id) {
             return core::mem::replace(&mut self.first, self.others.pop()).map(|(_, waker)| waker);
         }
@@ -384,15 +384,39 @@ pub(crate) struct UdpSocketEntry {
     // Sole receive authority, read under this socket's lock on every CPU.
     multicast: Vec<(NetIfId, UdpMulticastGroup)>,
     pub pending_packets: VecDeque<ReceivedDatagram>,
-    pub(super) waiters: UdpWaiters,
-    next_waiter: u64,
     pub send_ttl: u8,
     pub grant: Option<crate::security::capability::TokenUse<'static>>,
 }
 
-impl UdpSocketEntry {
-    pub(super) fn register(&mut self, waker: &mut Option<Waker>) -> SocketResult<UdpWaiterId> {
-        let id = UdpWaiterId(self.next_waiter);
+#[derive(Default)]
+pub(crate) struct IoWaitQueue {
+    next_waiter: u64,
+    waiters: IoWaiters,
+    requested: bool,
+}
+
+impl IoWaitQueue {
+    pub(crate) fn request_wake(&mut self) {
+        self.requested = true;
+    }
+
+    pub(super) fn take_requested(&mut self) -> IoWaiters {
+        if core::mem::take(&mut self.requested) {
+            core::mem::take(&mut self.waiters)
+        } else {
+            IoWaiters::default()
+        }
+    }
+
+    pub(in crate::net::l4) fn cancel(&mut self, id: IoWaiterId) -> Option<Waker> {
+        self.waiters.cancel(id)
+    }
+
+    pub(in crate::net::l4) fn register(
+        &mut self,
+        waker: &mut Option<Waker>,
+    ) -> SocketResult<IoWaiterId> {
+        let id = IoWaiterId(self.next_waiter);
         self.next_waiter = self
             .next_waiter
             .checked_add(1)
@@ -403,7 +427,7 @@ impl UdpSocketEntry {
                 .try_reserve(1)
                 .map_err(|_| EndpointError::ResourceExhausted)?;
         }
-        let waker = waker.take().expect("UDP poll supplies one waker");
+        let waker = waker.take().expect("an I/O poll supplies one waker");
         if self.waiters.first.is_none() {
             self.waiters.first = Some((id, waker));
         } else {
@@ -411,15 +435,15 @@ impl UdpSocketEntry {
         }
         Ok(id)
     }
+}
 
+impl UdpSocketEntry {
     pub fn new(state: UdpSocketState) -> Self {
         Self {
             state,
             pending_packets: VecDeque::with_capacity(16),
             multicast: Vec::new(),
             send_ttl: 64,
-            waiters: UdpWaiters::default(),
-            next_waiter: 0,
             grant: None,
         }
     }
@@ -799,11 +823,6 @@ impl SocketState {
     }
 
     #[inline]
-    pub fn has_recv_data(&self) -> bool {
-        self.recv_payload_bytes() > 0
-    }
-
-    #[inline]
     pub fn has_send_data(&self) -> bool {
         self.send_payload_bytes() > 0
     }
@@ -893,7 +912,7 @@ mod tests {
 
         // Exhaust the ID counter, not host memory, at the same registration boundary.
         socket
-            .with_inner_mut(|state| state.udp_mut().unwrap().next_waiter = u64::MAX)
+            .with_inner_mut(|state| state.recv_waker.next_waiter = u64::MAX)
             .unwrap();
         let mut second = core::pin::pin!(endpoint.recv());
         assert!(matches!(

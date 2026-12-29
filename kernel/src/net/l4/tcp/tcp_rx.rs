@@ -632,7 +632,7 @@ fn process_parsed_tcp_segment(
                     ingress_if_id,
                 );
 
-                if let Err(e) = tcp_table_in(runtime).insert(tcb) {
+                if let Err(e) = admit_passive_open(socket, tcb) {
                     log::warn!(
                         "[TCP] Failed to insert TCB after SYN Cookie verification: {}",
                         e
@@ -1768,7 +1768,7 @@ fn process_tcp_new_connection(
     // SYN Cookie 使用時は TCB をテーブルに挿入しない (Stateless)
     if !use_syncookies {
         // TCBをテーブルに挿入 (リソース制限チェック)
-        if let Err(e) = tcp_table_in(runtime).insert(tcb) {
+        if let Err(e) = admit_passive_open(socket, tcb) {
             log::warn!(
                 "[NET] TCP: Failed to accept new connection from {}: {}",
                 remote,
@@ -1817,14 +1817,21 @@ fn handle_rst_received(runtime: NetRuntimeHandle, tcb: TcpControlBlockSnapshot, 
     }
 }
 
-/// Hand a connection that just reached ESTABLISHED through a passive open to
-/// its listener's accept queue.
-///
-/// The TCB is rebound from the listener's socket id to a fresh connection id
-/// only once the accept queue has admitted it. If the listener is gone or its
-/// backlog is full, the connection is aborted with RST and its TCB removed, so
-/// no established connection exists without an owner that can accept it.
-/// Returns whether the connection was admitted.
+// Closing first stops admission under the listener lock, then removes its
+// handshakes. A lookup made before close cannot publish a TCB after that sweep.
+fn admit_passive_open(listener: Socket, tcb: TcpControlBlock) -> Result<(), &'static str> {
+    listener
+        .with_inner(|inner| {
+            if !inner.is_tcp_listening() {
+                return Err("listener closed");
+            }
+            tcp_table_in(listener.runtime()).insert(tcb)
+        })
+        .unwrap_or(Err("listener released"))
+}
+
+/// Attach the child before publishing it to accept. Failed publication aborts
+/// the connection so no established TCB survives without an owner.
 fn complete_passive_open(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
@@ -2351,4 +2358,102 @@ fn concurrent_copies_of_a_tcp_segment_deliver_once() {
         Some(8),
         "TCP queued bytes after overlapping snapshots of one data segment"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn bound_listener_accepts_handshake_and_releases_its_port() {
+    use crate::net::runtime::{
+        command::{RuntimeCommand, TransportCommand, new_command_channel_in},
+        command_handler::RuntimeCommandHandler,
+        stack::NetworkStack,
+    };
+    use crate::net::types::InterfaceScope;
+    use core::task::{Context, Poll, Waker};
+    let runtime = crate::net::runtime::context::tests::runtime_fixture();
+    let mut stack = NetworkStack::new_in(runtime);
+    let mut bind = |local, scope| {
+        let (reply, result) = new_command_channel_in(runtime);
+        RuntimeCommandHandler::new().dispatch(
+            runtime,
+            RuntimeCommand::Transport(TransportCommand::TcpBind {
+                local,
+                scope,
+                backlog: 1,
+                reply,
+            }),
+            Some(&mut stack),
+        );
+        let Poll::Ready(value) = core::future::Future::poll(
+            core::pin::pin!(result),
+            &mut Context::from_waker(Waker::noop()),
+        ) else {
+            panic!("dispatch completes the bind reply");
+        };
+        value
+    };
+    let if_id = NetIfId(3);
+    let local = EndpointAddr::new([192, 0, 2, 1], 8080);
+    let remote = EndpointAddr::new([192, 0, 2, 2], 50001);
+    let scope = InterfaceScope::Pinned(if_id);
+    let mut owner: kernel_api::resource::net::TcpAcceptor =
+        alloc::boxed::Box::new(bind(local, scope).unwrap());
+    let listener = find_listening_tcp_socket_in(runtime, local, if_id).unwrap();
+    assert!(matches!(
+        bind(local, scope),
+        Err(crate::net::l4::tcp::TcpError::AddressInUse)
+    ));
+    assert!(bind(EndpointAddr::new([0; 4], 8080), InterfaceScope::Any).is_err());
+    assert!(find_listening_tcp_socket_in(runtime, local, NetIfId(4)).is_none());
+    assert!(
+        find_listening_tcp_socket_in(runtime, EndpointAddr::new([192, 0, 2, 3], 8080), if_id)
+            .is_none()
+    );
+    drop(bind(local, InterfaceScope::Pinned(NetIfId(4))).unwrap());
+    let v6 = bind(EndpointAddr::new_v6([0; 16], 8080), InterfaceScope::Any).unwrap();
+    assert!(
+        find_listening_tcp_socket_in(runtime, EndpointAddr::new_v6([1; 16], 8080), if_id).is_some()
+    );
+    drop(v6);
+    let segment = |flags, seq_num, ack_num| {
+        process_parsed_tcp_segment(
+            runtime,
+            local,
+            remote,
+            if_id,
+            ParsedTcpHeader {
+                src_port: remote.port(),
+                dst_port: local.port(),
+                flags,
+                seq_num,
+                ack_num,
+                window: 4096,
+                urgent_ptr: 0,
+            },
+            &[],
+            None,
+        )
+    };
+    segment(tcp_flags::SYN, 100, 0);
+    let table = tcp_table_in(runtime);
+    let pending = table
+        .read(if_id, local, remote, |tcb| {
+            TcpControlBlockSnapshot::from(tcb)
+        })
+        .unwrap();
+    assert_eq!(pending.socket_id, listener.socket_id());
+    segment(tcp_flags::ACK, 101, pending.snd_nxt);
+    let Poll::Ready(Ok(child)) = owner
+        .next_connection()
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("completed handshake must be accepted");
+    };
+    drop(owner);
+    assert!(lookup_socket_in(runtime, listener.socket_id()).is_none());
+    drop(bind(local, scope).unwrap());
+    assert!(table.read(if_id, local, remote, |_| ()).is_some());
+    drop(child);
+    assert!(table.read(if_id, local, remote, |_| ()).is_none());
 }

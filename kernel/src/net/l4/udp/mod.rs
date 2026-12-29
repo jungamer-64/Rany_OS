@@ -10,7 +10,7 @@ use crate::net::l3::ipv4::{IpProtocol, Ipv4Address, pseudo_header_checksum};
 use crate::net::l3::ipv6::{Ipv6Address, ipv6_pseudo_header_checksum};
 use crate::net::l4::EndpointAddr;
 use crate::net::l4::socket::{
-    Socket, UdpWaiterId, allocate_udp_ephemeral_port_in, bind_udp_dual_stack_in,
+    IoWaiterId, Socket, allocate_udp_ephemeral_port_in, bind_udp_dual_stack_in,
     unregister_socket_in,
 };
 use crate::net::l4::types::EndpointError;
@@ -454,13 +454,13 @@ impl Drop for UdpEndpoint {
 
 pub struct UdpRecvFuture {
     socket: Socket,
-    waiter: Option<UdpWaiterId>,
+    waiter: Option<IoWaiterId>,
 }
 
 impl Drop for UdpRecvFuture {
     fn drop(&mut self) {
         if let Some(id) = self.waiter.take() {
-            self.socket.cancel_udp_receive(id);
+            self.socket.cancel_receive(id);
         }
     }
 }

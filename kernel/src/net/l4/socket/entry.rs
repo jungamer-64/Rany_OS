@@ -3,7 +3,7 @@
 // ============================================================================
 //! Socket value handle backed by registry-owned socket state.
 
-use super::state::UdpWaiterId;
+use super::state::IoWaiterId;
 use crate::net::l4::udp::{UdpMulticastGroup, UdpPayload};
 use core::task::{Poll, Waker};
 
@@ -107,12 +107,6 @@ impl Socket {
     pub fn new_udp_in(runtime: NetRuntimeHandle) -> Self {
         let socket = Self::from_registered(Self::next_socket_id_in(runtime), runtime);
         register_socket(socket, SocketState::new_udp());
-        socket
-    }
-
-    pub fn new_raw_in(runtime: NetRuntimeHandle) -> Self {
-        let socket = Self::from_registered(Self::next_socket_id_in(runtime), runtime);
-        register_socket(socket, SocketState::new_raw());
         socket
     }
 
@@ -292,10 +286,11 @@ impl Socket {
                     ttl,
                     payload: owner.take().expect("accepted UDP payload owner is present"),
                 });
-                Ok(core::mem::take(&mut udp.waiters))
+                inner.recv_waker.request_wake();
+                Ok(())
             })
             .unwrap_or(Err(EndpointError::NotFound));
-        result.map(|waiters| waiters.wake()).map_err(|error| {
+        result.map_err(|error| {
             (
                 error,
                 owner.expect("rejected UDP delivery preserves the payload owner"),
@@ -322,18 +317,15 @@ impl Socket {
 
     pub(in crate::net::l4) fn poll_recv_raw_payload(
         &self,
+        waiter: &mut Option<IoWaiterId>,
         waker: &Waker,
     ) -> Poll<SocketResult<(PacketPayload, NetIfId)>> {
-        let mut replacement = Some(waker.clone());
-        // No gap between observing an empty queue and installing the waiter.
-        self.with_inner_mut(|inner| match Self::dequeue_raw_payload(inner) {
-            Err(EndpointError::Timeout) => {
-                inner.recv_waker.register(&mut replacement);
-                Poll::Pending
+        self.poll_receive(waiter, waker, |inner| {
+            match Self::dequeue_raw_payload(inner) {
+                Err(EndpointError::Timeout) => Poll::Pending,
+                result => Poll::Ready(result),
             }
-            result => Poll::Ready(result),
         })
-        .unwrap_or(Poll::Ready(Err(EndpointError::NotFound)))
     }
 
     pub fn deliver_raw_payload(&self, if_id: NetIfId, payload: PacketPayload) -> SocketResult<()> {
@@ -387,40 +379,43 @@ impl Socket {
             .unwrap_or(Err(EndpointError::NotFound))
     }
 
-    pub(in crate::net::l4) fn cancel_udp_receive(&self, id: UdpWaiterId) {
-        let retired = self.with_inner_mut(|inner| inner.udp_mut()?.waiters.cancel(id));
+    pub(in crate::net::l4) fn cancel_receive(&self, id: IoWaiterId) {
+        let retired = self.with_inner_mut(|inner| inner.recv_waker.cancel(id));
         drop(retired);
+    }
+
+    pub(in crate::net::l4) fn poll_receive<T>(
+        &self,
+        waiter: &mut Option<IoWaiterId>,
+        waker: &Waker,
+        dequeue: impl FnOnce(&mut SocketState) -> Poll<SocketResult<T>>,
+    ) -> Poll<SocketResult<T>> {
+        let mut replacement = Some(waker.clone());
+        let mut retired = None;
+        self.with_inner_mut(|inner| {
+            if let Some(id) = waiter.take() {
+                retired = inner.recv_waker.cancel(id);
+            }
+            let result = dequeue(inner);
+            if result.is_pending() {
+                *waiter = Some(inner.recv_waker.register(&mut replacement)?);
+            }
+            result
+        })
+        .unwrap_or(Poll::Ready(Err(EndpointError::NotFound)))
     }
 
     pub(in crate::net::l4) fn poll_recv_udp_payload(
         &self,
-        waiter: &mut Option<UdpWaiterId>,
+        waiter: &mut Option<IoWaiterId>,
         waker: &Waker,
     ) -> Poll<SocketResult<(NetIfId, EndpointAddr, u8, UdpPayload)>> {
-        let mut replacement = Some(waker.clone());
-        let mut retired = None;
-        self.with_inner_mut(|inner| {
-            let Some(udp) = inner.udp_mut() else {
-                return Poll::Ready(Err(EndpointError::NotConnected));
-            };
-            if let Some(id) = waiter.take() {
-                retired = udp.waiters.cancel(id);
-            }
+        self.poll_receive(waiter, waker, |inner| {
             match Self::dequeue_udp_payload(inner) {
-                Err(EndpointError::Timeout) => {
-                    // The socket lock covers both the empty check and registration.
-                    *waiter = Some(
-                        inner
-                            .udp_mut()
-                            .ok_or(EndpointError::NotConnected)?
-                            .register(&mut replacement)?,
-                    );
-                    Poll::Pending
-                }
+                Err(EndpointError::Timeout) => Poll::Pending,
                 result => Poll::Ready(result),
             }
         })
-        .unwrap_or(Poll::Ready(Err(EndpointError::NotFound)))
     }
 
     pub(crate) fn close_immediate(&self) -> SocketResult<()> {
@@ -454,8 +449,10 @@ mod tests {
     #[test]
     fn dequeued_frames_count_until_the_application_returns_them() {
         let runtime = runtime_fixture();
-        let first = Socket::new_raw_in(runtime);
-        let second = Socket::new_raw_in(runtime);
+        use crate::net::l4::socket::SocketRegistry;
+        use crate::net::types::InterfaceScope;
+        let first = SocketRegistry::open_raw(runtime, InterfaceScope::Pinned(NetIfId(1))).unwrap();
+        let second = SocketRegistry::open_raw(runtime, InterfaceScope::Pinned(NetIfId(2))).unwrap();
         let scope = NetIfId(1);
         let payload = || PacketPayload::try_single(packet_fixture_with_data(b"frame")).unwrap();
         let mut held = alloc::vec::Vec::new();

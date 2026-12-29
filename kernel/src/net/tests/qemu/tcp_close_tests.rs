@@ -236,7 +236,9 @@ fn overlapping_data_precedes_queued_fin() {
     let connection = TcpConnection::from_socket(fixture.socket);
     let mut cx = Context::from_waker(Waker::noop());
     for (start, bytes) in expected {
-        let Poll::Ready(Ok(Some(payload))) = connection.poll_recv_payload(&mut cx) else {
+        let Poll::Ready(Ok(Some(payload))) =
+            core::future::Future::poll(core::pin::pin!(connection.recv_payload()), &mut cx)
+        else {
             panic!("all non-overlapping bytes must be readable before EOF");
         };
         assert_eq!(payload.total_len(), bytes.len());
@@ -244,7 +246,7 @@ fn overlapping_data_precedes_queued_fin() {
         assert_eq!(payload.segments()[0].data(), bytes);
     }
     assert!(matches!(
-        connection.poll_recv_payload(&mut cx),
+        core::future::Future::poll(core::pin::pin!(connection.recv_payload()), &mut cx),
         Poll::Ready(Ok(None))
     ));
     assert_eq!(fixture.tcb_state(), Some(TcpConnectionState::CloseWait));
@@ -282,7 +284,9 @@ pub fn tcp_close_hands_connection_to_runtime_until_fin_ack_smoke() -> bool {
     );
     let connection = TcpConnection::from_socket(fixture.socket);
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-    let core::task::Poll::Ready(Ok(Some(last))) = connection.poll_recv_payload(&mut cx) else {
+    let core::task::Poll::Ready(Ok(Some(last))) =
+        core::future::Future::poll(core::pin::pin!(connection.recv_payload()), &mut cx)
+    else {
         panic!("data preceding EOF must remain readable");
     };
     assert_eq!(
@@ -290,7 +294,7 @@ pub fn tcp_close_hands_connection_to_runtime_until_fin_ack_smoke() -> bool {
         Some(*b"last")
     );
     assert!(matches!(
-        connection.poll_recv_payload(&mut cx),
+        core::future::Future::poll(core::pin::pin!(connection.recv_payload()), &mut cx),
         core::task::Poll::Ready(Ok(None))
     ));
     assert_eq!(fixture.tcb_state(), Some(TcpConnectionState::CloseWait));

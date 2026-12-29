@@ -1287,7 +1287,8 @@ fn reassembled_tcp_preserves_data_across_options(
             }),
             Some(stack),
         );
-        let received = connection.poll_recv_payload(&mut cx);
+        let received =
+            core::future::Future::poll(core::pin::pin!(connection.recv_payload()), &mut cx);
         if bytes == &corrupt {
             assert!(received.is_pending());
             continue;
@@ -1304,7 +1305,7 @@ fn reassembled_tcp_preserves_data_across_options(
 }
 
 fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
-    use crate::net::l4::socket::{Socket, bind_udp_dual_stack_in, register_raw_scope_in};
+    use crate::net::l4::socket::{Socket, SocketRegistry, bind_udp_dual_stack_in};
     use crate::net::runtime::command::{IngressCommand, RuntimeCommand};
     use crate::net::runtime::command_handler::RuntimeCommandHandler;
     use crate::net::runtime::manager::{self, PrimaryPreference};
@@ -1430,9 +1431,7 @@ fn ipv4_udp_preserves_frame_backing_with_and_without_reassembly() {
         Some(*b"fragment")
     );
 
-    let raw = Socket::new_raw_in(runtime);
-    register_raw_scope_in(runtime, InterfaceScope::Pinned(if_id), raw.socket_id())
-        .expect("scope the RAW endpoint");
+    let raw = SocketRegistry::open_raw(runtime, InterfaceScope::Pinned(if_id)).unwrap();
     set_default_policy_in(runtime, FirewallDirection::Ingress, FirewallAction::Deny)
         .expect("block ingress");
     let _ = ingress(0, false, &datagram, 0);

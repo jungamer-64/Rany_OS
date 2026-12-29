@@ -1072,7 +1072,7 @@ mod tests {
     #[test]
     fn no_next_header_preserves_ingress_policy_and_raw_bytes() {
         use crate::net::l2::ethernet::{EtherType, EthernetFrameMut, EthernetHeader};
-        use crate::net::l4::socket::{Socket, register_raw_scope_in};
+        use crate::net::l4::socket::SocketRegistry;
         use crate::net::payload::PayloadSpanRef;
         use crate::net::runtime::command::{IngressCommand, RuntimeCommand};
         use crate::net::runtime::command_handler::RuntimeCommandHandler;
@@ -1094,8 +1094,7 @@ mod tests {
         manager::set_interface_link_state_in(runtime, if_id, LinkState::Up).unwrap();
         let link_epoch = manager::operational_link_epoch_in(runtime, if_id).unwrap();
         let mut stack = NetworkStack::new_in(runtime);
-        let raw = Socket::new_raw_in(runtime);
-        register_raw_scope_in(runtime, InterfaceScope::Pinned(if_id), raw.socket_id()).unwrap();
+        let raw = SocketRegistry::open_raw(runtime, InterfaceScope::Pinned(if_id)).unwrap();
         let handler = RuntimeCommandHandler::new();
         let peer = MacAddress::new([2, 0, 0, 0, 0, 2]);
         let mut bytes = [0; 52];

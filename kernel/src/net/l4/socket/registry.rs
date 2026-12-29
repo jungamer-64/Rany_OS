@@ -116,7 +116,7 @@ impl SocketRecordTable {
             self.entries[index].record = record;
             return Ok(());
         }
-        if self.entries.len() >= SOCKET_TABLE_CAPACITY {
+        if self.entries.len() >= SOCKET_TABLE_CAPACITY || self.entries.try_reserve(1).is_err() {
             return Err(record);
         }
         let bucket = Self::bucket_for(socket_id);
@@ -153,7 +153,8 @@ impl SocketRecordTable {
 
 #[derive(Clone, Copy)]
 struct PortBindingEntry {
-    key: PortBindingKey,
+    local: EndpointAddr,
+    scope: InterfaceScope,
     socket_id: SocketId,
     next: Option<usize>,
 }
@@ -171,10 +172,62 @@ impl PortBindingTable {
         }
     }
 
-    fn has_any_scope_port(&self, port: u16) -> bool {
+    fn bucket_for(local: EndpointAddr) -> usize {
+        let hash = socket_family_hash(SocketFamily::from_addr(local))
+            ^ u32::from(local.port()).wrapping_mul(0x9E37_79B9);
+        mix_hash(hash) & (PORT_TABLE_BUCKETS - 1)
+    }
+
+    fn overlapping(&self, local: EndpointAddr, scope: InterfaceScope) -> Option<SocketId> {
+        let mut index = self.buckets[Self::bucket_for(local)];
+        // LOOP_PROOF: mode=condition; reason=Every collision link points to an earlier listener within this fixed bucket.;
+        while let Some(i) = index {
+            let entry = self.entries[i];
+            if entry.local.port() == local.port() && scopes_conflict(entry.scope, scope) {
+                let matches = match (entry.local, local) {
+                    (EndpointAddr::V4 { ip: a, .. }, EndpointAddr::V4 { ip: b, .. }) => {
+                        a == b || a == [0; 4] || b == [0; 4]
+                    }
+                    (EndpointAddr::V6 { ip: a, .. }, EndpointAddr::V6 { ip: b, .. }) => {
+                        a == b || a == [0; 16] || b == [0; 16]
+                    }
+                    _ => false,
+                };
+                if matches {
+                    return Some(entry.socket_id);
+                }
+            }
+            index = entry.next;
+        }
+        None
+    }
+
+    fn bind(
+        &mut self,
+        local: EndpointAddr,
+        scope: InterfaceScope,
+        socket_id: SocketId,
+    ) -> SocketResult<()> {
+        if self.overlapping(local, scope).is_some() {
+            return Err(EndpointError::AddressInUse);
+        }
         self.entries
-            .iter()
-            .any(|entry| entry.key.port == port && matches!(entry.key.scope, InterfaceScope::Any))
+            .try_reserve(1)
+            .map_err(|_| EndpointError::ResourceExhausted)?;
+        let bucket = Self::bucket_for(local);
+        let next = self.buckets[bucket];
+        self.entries.push(PortBindingEntry {
+            local,
+            scope,
+            socket_id,
+            next,
+        });
+        self.buckets[bucket] = Some(self.entries.len() - 1);
+        Ok(())
+    }
+
+    fn has_port(&self, port: u16) -> bool {
+        self.entries.iter().any(|entry| entry.local.port() == port)
     }
 
     fn remove_socket(&mut self, socket_id: SocketId) {
@@ -185,7 +238,7 @@ impl PortBindingTable {
     fn rebuild_index(&mut self) {
         self.buckets = [None; PORT_TABLE_BUCKETS];
         for index in 0..self.entries.len() {
-            let bucket = Self::bucket_for(self.entries[index].key);
+            let bucket = Self::bucket_for(self.entries[index].local);
             self.entries[index].next = self.buckets[bucket];
             self.buckets[bucket] = Some(index);
         }
@@ -350,7 +403,7 @@ impl RawScopeTable {
         if self.find_index(scope).is_some() {
             return Err(EndpointError::ResourceExhausted);
         }
-        if self.entries.len() >= RAW_SCOPE_TABLE_CAPACITY {
+        if self.entries.len() >= RAW_SCOPE_TABLE_CAPACITY || self.entries.try_reserve(1).is_err() {
             return Err(EndpointError::ResourceExhausted);
         }
         let bucket = Self::bucket_for(scope);
@@ -460,7 +513,7 @@ impl SocketRegistry {
             .tcp_ports
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        select_ephemeral_port(start, |port| ports.has_any_scope_port(port))
+        select_ephemeral_port(start, |port| ports.has_port(port))
     }
 
     pub fn allocate_udp_ephemeral_port(&self) -> Option<u16> {
@@ -624,26 +677,21 @@ impl SocketRegistry {
         let record = sockets.get(socket_id)?;
         let mut state = record.state.lock().unwrap_or_else(|e| e.into_inner());
         let result = f(&mut state);
-        // Close may precede unregister or fail to enqueue its cleanup command.
-        let closed_waiters = if state.is_udp() && !state.is_udp_bound() {
+        if state.is_udp() && !state.is_udp_bound() {
             self.retire_multicast(&mut state);
-            state.udp_mut().map(|udp| core::mem::take(&mut udp.waiters))
-        } else {
-            None
-        };
-        // Detach while serialized with poll. Executor callbacks may poll
-        // again or unregister the entire socket, requiring both locks.
+            state.recv_waker.request_wake();
+        }
+        // Detach under both locks. Reentrant executor callbacks run after both guards drop.
+        let receive = state.recv_waker.take_requested();
+        let send = state.send_waker.take_requested();
         let wakes = [
-            state.recv_waker.take_requested(),
-            state.send_waker.take_requested(),
             state.connect_waker.take_requested(),
             state.accept_waker.take_requested(),
         ];
         drop(state);
         drop(sockets);
-        if let Some(waiters) = closed_waiters {
-            waiters.wake();
-        }
+        receive.wake();
+        send.wake();
         for waker in wakes.into_iter().flatten() {
             waker.wake();
         }
@@ -668,13 +716,75 @@ impl SocketRegistry {
             .bind(port, scope, socket_id)
     }
 
-    pub fn register_raw_scope(
-        &self,
+    /// Keep the record private under the write guard through index admission.
+    /// Lookups release their index guard before acquiring the record table.
+    fn publish_bound(
+        runtime: NetRuntimeHandle,
+        state: SocketState,
+        admit: impl FnOnce(&Self, SocketId) -> SocketResult<()>,
+    ) -> SocketResult<Socket> {
+        let registry = &runtime.context().sockets;
+        let mut sockets = registry.sockets.write().unwrap_or_else(|e| e.into_inner());
+        let id = registry
+            .generate_socket_id()
+            .ok_or(EndpointError::ResourceExhausted)?;
+        sockets
+            .insert(id, SocketRecord::new(runtime, state))
+            .map_err(|_| EndpointError::ResourceExhausted)?;
+        if let Err(error) = admit(registry, id) {
+            sockets.remove(id);
+            return Err(error);
+        }
+        Ok(Socket::from_registered(id, runtime))
+    }
+
+    pub(crate) fn listen(
+        runtime: NetRuntimeHandle,
+        local: EndpointAddr,
         scope: InterfaceScope,
-        socket_id: SocketId,
-    ) -> SocketResult<()> {
-        let mut guard = self.raw_scopes.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert(scope, socket_id)
+        backlog: u32,
+    ) -> SocketResult<Socket> {
+        let local = if local.port() == 0 {
+            local.with_port(
+                runtime
+                    .context()
+                    .sockets
+                    .allocate_tcp_ephemeral_port()
+                    .ok_or(EndpointError::ResourceExhausted)?,
+            )
+        } else {
+            local
+        };
+        let mut state = SocketState::new_tcp(TcpSocketState::Listening);
+        state.scope = scope;
+        state.local_addr = Some(local);
+        state
+            .tcp_mut()
+            .ok_or(EndpointError::Internal)?
+            .accept_backlog =
+            usize::try_from(backlog).map_err(|_| EndpointError::InvalidArgument)?;
+        Self::publish_bound(runtime, state, |registry, id| {
+            registry
+                .tcp_ports
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .bind(local, scope, id)
+        })
+    }
+
+    pub(crate) fn open_raw(
+        runtime: NetRuntimeHandle,
+        scope: InterfaceScope,
+    ) -> SocketResult<Socket> {
+        let mut state = SocketState::new_raw();
+        state.scope = scope;
+        Self::publish_bound(runtime, state, |registry, id| {
+            registry
+                .raw_scopes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(scope, id)
+        })
     }
 
     pub fn find_raw_by_scope(&self, ingress_if_id: NetIfId) -> Option<Socket> {
@@ -773,6 +883,65 @@ mod wake_tests {
     }
 
     #[test]
+    fn concurrent_kernel_receives_cancel_independently_and_drop_releases_socket() {
+        use core::task::Context;
+        use kernel_api::resource::net::{TcpConnection, TcpReceiveOutcome};
+        let runtime = runtime_fixture();
+        let socket = Socket::new_tcp_in(runtime, TcpSocketState::Connected);
+        let stream: TcpConnection =
+            alloc::boxed::Box::new(crate::net::l4::tcp::TcpConnection::from_socket(socket));
+        let (active, waker) = observer(socket);
+        let (cancelled, other) = observer(socket);
+        let mut cx = Context::from_waker(&waker);
+        let mut first = stream.recv_payload();
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        let mut second = stream.recv_payload();
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(&other))
+                .is_pending()
+        );
+        drop(second);
+        socket
+            .with_inner_mut(SocketState::finish_tcp_receive)
+            .unwrap();
+        assert_eq!(active.1.load(Ordering::Relaxed), 1);
+        assert_eq!(cancelled.1.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            first.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(TcpReceiveOutcome::EndOfStream))
+        ));
+        drop(first);
+        drop(stream);
+        assert!(runtime.context().sockets.get(socket.socket_id()).is_none());
+    }
+
+    #[test]
+    fn raw_handle_owns_the_scope_and_failed_open_leaves_no_record() {
+        use crate::net::l4::raw::RawEndpoint;
+        let runtime = runtime_fixture();
+        let registry = &runtime.context().sockets;
+        let open = || RawEndpoint::open_in(runtime, InterfaceScope::Any);
+        let owner: kernel_api::resource::net::RawEndpoint = alloc::boxed::Box::new(open().unwrap());
+        let raw = registry.find_raw_by_scope(NetIfId(1)).unwrap();
+        assert!(open().is_err());
+        let count = || {
+            let mut n = 0;
+            registry.for_each(|_| n += 1);
+            n
+        };
+        assert_eq!(count(), 1);
+        let data = PacketPayload::try_single(packet_fixture_with_data(b"live")).unwrap();
+        raw.deliver_raw_payload(NetIfId(1), data).unwrap();
+        assert_eq!(raw.try_recv_raw_payload().unwrap().0.total_len(), 4);
+        drop(owner);
+        assert_eq!(count(), 0);
+        assert!(registry.find_raw_by_scope(NetIfId(1)).is_none());
+        drop(open().unwrap());
+    }
+
+    #[test]
     fn tcp_end_and_accept_release_socket_and_registry_before_wake() {
         let runtime = runtime_fixture();
         let listener = Socket::new_tcp_in(runtime, TcpSocketState::Listening);
@@ -793,8 +962,8 @@ mod wake_tests {
         let mut connect = Some(waker);
         child
             .with_inner_mut(|state| {
-                state.recv_waker.register(&mut recv);
-                state.send_waker.register(&mut send);
+                state.recv_waker.register(&mut recv).unwrap();
+                state.send_waker.register(&mut send).unwrap();
                 state.connect_waker.register(&mut connect);
                 state.finish_tcp_receive();
             })
@@ -809,14 +978,15 @@ mod wake_tests {
     #[test]
     fn raw_delivery_and_udp_close_release_registry_before_wake() {
         let runtime = runtime_fixture();
-        let raw = Socket::new_raw_in(runtime);
+        let raw = SocketRegistry::open_raw(runtime, InterfaceScope::Any).unwrap();
         let (wake, waker) = observer(raw);
-        assert!(raw.poll_recv_raw_payload(&waker).is_pending());
+        let mut waiter = None;
+        assert!(raw.poll_recv_raw_payload(&mut waiter, &waker).is_pending());
         let data = PacketPayload::try_single(packet_fixture_with_data(b"raw")).unwrap();
         raw.deliver_raw_payload(NetIfId(1), data).unwrap();
         assert_eq!(wake.1.load(Ordering::Relaxed), 1);
         assert!(matches!(
-            raw.poll_recv_raw_payload(&waker),
+            raw.poll_recv_raw_payload(&mut waiter, &waker),
             Poll::Ready(Ok(_))
         ));
 
@@ -936,11 +1106,13 @@ pub(crate) fn find_listening_tcp_socket_in(
     local: EndpointAddr,
     ingress_if_id: NetIfId,
 ) -> Option<Socket> {
-    let socket = runtime.context().sockets.find_tcp_by_port(
-        SocketFamily::from_addr(local),
-        local.port(),
-        ingress_if_id,
-    )?;
+    let registry = &runtime.context().sockets;
+    let id = registry
+        .tcp_ports
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .overlapping(local, InterfaceScope::Pinned(ingress_if_id))?;
+    let socket = registry.get(id)?;
     socket
         .with_inner(|inner| inner.is_tcp_listening().then_some(socket))
         .flatten()

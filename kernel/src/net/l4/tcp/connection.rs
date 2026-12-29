@@ -3,7 +3,7 @@
 // ============================================================================
 
 use super::*;
-use crate::net::l4::socket::{Socket, TcpCloseRequest, TcpSocketState};
+use crate::net::l4::socket::{IoWaiterId, Socket, TcpCloseRequest, TcpSocketState};
 use crate::net::l4::types::{EndpointError, SocketId};
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command::{
@@ -265,74 +265,29 @@ impl TcpConnection {
         Ok(connection)
     }
 
-    pub async fn recv_payload(&mut self) -> Result<Option<PacketPayload>, TcpError> {
-        RecvPayloadFuture { connection: self }.await
+    pub async fn recv_payload(&self) -> Result<Option<PacketPayload>, TcpError> {
+        RecvPayloadFuture {
+            connection: self,
+            waiter: None,
+        }
+        .await
     }
 
-    pub fn poll_recv_payload(
-        &self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<PacketPayload>, TcpError>> {
-        enum RecvOutcome {
-            Payload(PacketPayload),
-            EndOfStream,
-            Failed(TcpError),
-            Pending,
-        }
-
-        let mut replacement = Some(cx.waker().clone());
-        let outcome = self
-            .socket
-            .with_inner_mut(|inner| {
-                if inner.has_recv_data() {
-                    let Some(payload) = inner.recv_payload(None) else {
-                        inner.recv_waker.register(&mut replacement);
-                        return RecvOutcome::Pending;
-                    };
-                    let delivered_len = payload.total_len();
-                    if let Some(tcp) = inner.tcp_mut() {
-                        tcp.stats.record_rx_delivered(delivered_len);
-                    }
-                    let _ = tcp_table_in(self.runtime).record_data_consumed_by_socket_id(
-                        self.socket.socket_id(),
-                        delivered_len as u32,
-                    );
-                    return RecvOutcome::Payload(payload);
-                }
-
-                if let Some(error) = inner.last_error {
-                    return RecvOutcome::Failed(tcp_error_from_endpoint(error));
-                }
-                if inner.tcp_receive_finished() {
-                    return RecvOutcome::EndOfStream;
-                }
-
-                inner.recv_waker.register(&mut replacement);
-                RecvOutcome::Pending
-            })
-            .unwrap_or(RecvOutcome::Failed(TcpError::InvalidState));
-
-        match outcome {
-            RecvOutcome::Payload(payload) => Poll::Ready(Ok(Some(payload))),
-            RecvOutcome::EndOfStream => Poll::Ready(Ok(None)),
-            RecvOutcome::Failed(error) => Poll::Ready(Err(error)),
-            RecvOutcome::Pending => Poll::Pending,
-        }
-    }
-
-    pub async fn send_payload(
-        &mut self,
-        payload: PacketPayload,
-    ) -> Result<(), TcpPayloadSendError> {
+    pub async fn send_payload(&self, payload: PacketPayload) -> Result<(), TcpPayloadSendError> {
         SendPayloadFuture {
             connection: self,
             payload: Some(payload),
+            waiter: None,
         }
         .await
     }
 
     pub async fn drain_tx(&mut self) -> Result<(), TcpError> {
-        DrainTxFuture { connection: self }.await
+        DrainTxFuture {
+            connection: self,
+            waiter: None,
+        }
+        .await
     }
 
     /// The runtime owns graceful shutdown until the TCB terminates.
@@ -399,7 +354,7 @@ impl TcpAcceptor {
         TcpAcceptorBindDispatchFuture::new(runtime, scope, addr, backlog).await
     }
 
-    pub async fn next_connection(&self) -> Result<(TcpConnection, EndpointAddr), TcpError> {
+    pub async fn next_connection(&mut self) -> Result<(TcpConnection, EndpointAddr), TcpError> {
         AcceptFuture { acceptor: self }.await
     }
 }
@@ -459,21 +414,66 @@ impl<'a> Future for AcceptFuture<'a> {
     }
 }
 
-pub(crate) struct RecvPayloadFuture<'a> {
-    connection: &'a mut TcpConnection,
+struct RecvPayloadFuture<'a> {
+    connection: &'a TcpConnection,
+    waiter: Option<IoWaiterId>,
 }
 
-impl<'a> Future for RecvPayloadFuture<'a> {
-    type Output = Result<Option<PacketPayload>, TcpError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.connection.poll_recv_payload(cx)
+impl Drop for RecvPayloadFuture<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter {
+            self.connection.socket.cancel_receive(id);
+        }
     }
 }
 
-pub(crate) struct SendPayloadFuture<'a> {
-    connection: &'a mut TcpConnection,
+impl Future for RecvPayloadFuture<'_> {
+    type Output = Result<Option<PacketPayload>, TcpError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let socket = this.connection.socket;
+        socket
+            .poll_receive(&mut this.waiter, cx.waker(), |inner| {
+                if let Some(payload) = inner.recv_payload(None) {
+                    let delivered = payload.total_len();
+                    if let Some(tcp) = inner.tcp_mut() {
+                        tcp.stats.record_rx_delivered(delivered);
+                    }
+                    // The socket receive budget bounds the charge to a TCP window.
+                    let _ = tcp_table_in(socket.runtime())
+                        .record_data_consumed_by_socket_id(socket.socket_id(), delivered as u32);
+                    return Poll::Ready(Ok(Some(payload)));
+                }
+                if let Some(error) = inner.last_error {
+                    return Poll::Ready(Err(error));
+                }
+                if inner.tcp_receive_finished() {
+                    Poll::Ready(Ok(None))
+                } else {
+                    Poll::Pending
+                }
+            })
+            .map_err(tcp_error_from_endpoint)
+    }
+}
+
+struct SendPayloadFuture<'a> {
+    connection: &'a TcpConnection,
     payload: Option<PacketPayload>,
+    waiter: Option<IoWaiterId>,
+}
+
+impl Drop for SendPayloadFuture<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter {
+            drop(
+                self.connection
+                    .socket
+                    .with_inner_mut(|inner| inner.send_waker.cancel(id)),
+            );
+        }
+    }
 }
 
 impl<'a> Future for SendPayloadFuture<'a> {
@@ -497,10 +497,14 @@ impl<'a> Future for SendPayloadFuture<'a> {
         let mut owner = Some(payload);
         let mut replacement = Some(cx.waker().clone());
 
+        let mut retired = None;
         let outcome = this
             .connection
             .socket
             .with_inner_mut(|inner| {
+                if let Some(id) = this.waiter.take() {
+                    retired = inner.send_waker.cancel(id);
+                }
                 if let Some(err) = inner.last_error.take() {
                     return SendOutcome::Ready(tcp_error_from_endpoint(err));
                 }
@@ -525,7 +529,10 @@ impl<'a> Future for SendPayloadFuture<'a> {
 
                 if available < payload_len {
                     let has_queued_data = inner.has_send_data();
-                    inner.send_waker.register(&mut replacement);
+                    match inner.send_waker.register(&mut replacement) {
+                        Ok(id) => this.waiter = Some(id),
+                        Err(error) => return SendOutcome::Ready(tcp_error_from_endpoint(error)),
+                    }
                     return SendOutcome::Pending {
                         payload: owner
                             .take()
@@ -579,8 +586,21 @@ impl<'a> Future for SendPayloadFuture<'a> {
     }
 }
 
-pub(crate) struct DrainTxFuture<'a> {
+struct DrainTxFuture<'a> {
     connection: &'a mut TcpConnection,
+    waiter: Option<IoWaiterId>,
+}
+
+impl Drop for DrainTxFuture<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter {
+            drop(
+                self.connection
+                    .socket
+                    .with_inner_mut(|inner| inner.send_waker.cancel(id)),
+            );
+        }
+    }
 }
 
 impl<'a> Future for DrainTxFuture<'a> {
@@ -589,7 +609,11 @@ impl<'a> Future for DrainTxFuture<'a> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let mut replacement = Some(cx.waker().clone());
+        let mut retired = None;
         let has_send_data = match this.connection.socket.with_inner_mut(|inner| {
+            if let Some(id) = this.waiter.take() {
+                retired = inner.send_waker.cancel(id);
+            }
             if let Some(err) = inner.last_error.take() {
                 return Err(tcp_error_from_endpoint(err));
             }
@@ -598,7 +622,12 @@ impl<'a> Future for DrainTxFuture<'a> {
                 return Ok(false);
             }
 
-            inner.send_waker.register(&mut replacement);
+            this.waiter = Some(
+                inner
+                    .send_waker
+                    .register(&mut replacement)
+                    .map_err(tcp_error_from_endpoint)?,
+            );
             Ok(true)
         }) {
             Some(Ok(has_send_data)) => has_send_data,

@@ -802,10 +802,11 @@ fn benchmark_tcp_rx(
 ) -> Result<(), &'static str> {
     let connection = peer.connect(runtime, if_id, state, &drain)?;
     let mut cx = core::task::Context::from_waker(Waker::noop());
-    let mut receive = || match connection.poll_recv_payload(&mut cx) {
-        Poll::Ready(Ok(Some(payload))) => Some(payload),
-        _ => None,
-    };
+    let mut receive =
+        || match core::future::Future::poll(core::pin::pin!(connection.recv_payload()), &mut cx) {
+            Poll::Ready(Ok(Some(payload))) => Some(payload),
+            _ => None,
+        };
     for payload_len in [32, 256] {
         for burst in [1, NETWORK_PATH_MAX_BURST] {
             let workload = NetworkWorkload { payload_len, burst };

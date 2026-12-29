@@ -7,8 +7,8 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
-use crate::net::l4::socket::{Socket, register_raw_scope_in, unregister_socket_in};
-use crate::net::l4::types::{EndpointError, SocketId};
+use crate::net::l4::socket::{IoWaiterId, Socket, SocketRegistry, unregister_socket_in};
+use crate::net::l4::types::EndpointError;
 use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::manager::NetIfId;
 use crate::net::types::{InterfaceScope, NetworkError};
@@ -102,10 +102,19 @@ impl core::fmt::Debug for RawEndpoint {
 }
 
 impl RawEndpoint {
-    pub fn recv_payload(&self) -> RawRecvFuture {
+    pub fn open_in(
+        runtime: NetRuntimeHandle,
+        scope: InterfaceScope,
+    ) -> Result<Self, EndpointError> {
+        SocketRegistry::open_raw(runtime, scope).map(|socket| Self { socket })
+    }
+
+    pub async fn recv_payload(&self) -> Result<(PacketPayload, NetIfId), EndpointError> {
         RawRecvFuture {
             socket: self.socket,
+            waiter: None,
         }
+        .await
     }
 
     pub async fn send_payload(&self, payload: PacketPayload) -> Result<(), RawPayloadSendError> {
@@ -162,17 +171,34 @@ impl RawEndpoint {
                 }
             })
     }
-
 }
 
-pub struct RawRecvFuture {
+impl Drop for RawEndpoint {
+    fn drop(&mut self) {
+        // RAW has no transport handshake or TCB requiring deferred shutdown.
+        unregister_socket_in(self.socket.runtime(), self.socket.socket_id());
+    }
+}
+
+struct RawRecvFuture {
     socket: Socket,
+    waiter: Option<IoWaiterId>,
+}
+
+impl Drop for RawRecvFuture {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter {
+            self.socket.cancel_receive(id);
+        }
+    }
 }
 
 impl Future for RawRecvFuture {
     type Output = Result<(PacketPayload, NetIfId), EndpointError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.socket.poll_recv_raw_payload(cx.waker())
+        let this = self.get_mut();
+        this.socket
+            .poll_recv_raw_payload(&mut this.waiter, cx.waker())
     }
 }

@@ -5,7 +5,7 @@ use super::device_registration::{
     unregister_nvme_namespace_for_current_subject,
 };
 use super::net::{
-    endpoint_addr_from_kapi, endpoint_error_to_kapi, stack_scope, tcp_error_to_kapi,
+    authorize_raw, endpoint_addr_from_kapi, endpoint_error_to_kapi, stack_scope, tcp_error_to_kapi,
 };
 use super::*;
 use kernel_api::abi::driver::{
@@ -188,11 +188,9 @@ impl KernelServices for KernelServiceHost {
             )
             .await
             .map_err(tcp_error_to_kapi)?;
-            let fd = stream.into_retained_handle();
-            Ok(kernel_api::resource::net::TcpConnection::from_raw_parts(
-                fd.raw() as u64,
-                scope,
-            ))
+            let owner: kernel_api::resource::net::TcpConnection =
+                Box::try_new(stream).map_err(|_| KapiError::ResourceExhausted)?;
+            Ok(owner)
         })
     }
 
@@ -213,11 +211,9 @@ impl KernelServices for KernelServiceHost {
             )
             .await
             .map_err(tcp_error_to_kapi)?;
-            let fd = acceptor.into_retained_handle();
-            Ok(kernel_api::resource::net::TcpAcceptor::from_raw_parts(
-                fd.raw() as u64,
-                scope,
-            ))
+            let owner: kernel_api::resource::net::TcpAcceptor =
+                Box::try_new(acceptor).map_err(|_| KapiError::ResourceExhausted)?;
+            Ok(owner)
         })
     }
 
@@ -225,29 +221,13 @@ impl KernelServices for KernelServiceHost {
         &self,
         scope: kernel_api::resource::net::InterfaceScope,
     ) -> Result<kernel_api::resource::net::RawEndpoint, KapiError> {
-        // Security: Check for CAP_NET_RAW capability (Design Doc 8.2)
-        let caller = current_subject().domain.as_u64();
-        if !crate::security::capability::manager()
-            .has_capability(caller, crate::security::capability::CAP_NET_RAW)
-        {
-            log::warn!(
-                "[kernel-services][SECURITY] Domain {} tried to create a raw endpoint without CAP_NET_RAW",
-                caller
-            );
-            return Err(KapiError::PermissionDenied);
-        }
-
+        authorize_raw()?;
         let endpoint = crate::net::l4::raw::RawEndpoint::open_in(
             crate::net::runtime::default_runtime(),
             stack_scope(scope),
         )
         .map_err(endpoint_error_to_kapi)?;
-        let fd = endpoint.into_retained_handle();
-
-        Ok(kernel_api::resource::net::RawEndpoint::from_raw_parts(
-            fd.raw() as u64,
-            scope,
-        ))
+        Ok(Box::try_new(endpoint).map_err(|_| KapiError::ResourceExhausted)?)
     }
 
     // ========================================================================

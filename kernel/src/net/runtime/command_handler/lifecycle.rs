@@ -125,7 +125,11 @@ impl RuntimeCommandHandler {
                 let result = stack
                     .ok_or(crate::net::l4::tcp::TcpError::InvalidState)
                     .and_then(|_| {
-                        self.make_tcp_acceptor_with_stack(runtime, local, scope, backlog)
+                        crate::net::l4::socket::SocketRegistry::listen(
+                            runtime, local, scope, backlog,
+                        )
+                        .map(crate::net::l4::tcp::TcpAcceptor::from_socket)
+                        .map_err(crate::net::l4::tcp::tcp_error_from_endpoint)
                     });
                 finish_command(reply, result)
             }
