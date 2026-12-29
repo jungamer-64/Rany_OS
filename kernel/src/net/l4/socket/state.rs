@@ -355,16 +355,16 @@ pub(crate) struct ReceivedDatagram {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::net::l4) struct IoWaiterId(u64);
 
-/// The common single-reader case needs no allocation. A registration belongs
-/// to one receive future even when multiple futures use the same task waker.
+/// One waiting I/O future needs no allocation. Futures sharing a task
+/// waker still own independent registrations and cancel separately.
 #[derive(Default)]
-pub(crate) struct IoWaiters {
+pub(super) struct IoWaiters {
     first: Option<(IoWaiterId, Waker)>,
     others: alloc::vec::Vec<(IoWaiterId, Waker)>,
 }
 
 impl IoWaiters {
-    pub(super) fn cancel(&mut self, id: IoWaiterId) -> Option<Waker> {
+    fn cancel(&mut self, id: IoWaiterId) -> Option<Waker> {
         if self.first.as_ref().is_some_and(|(key, _)| *key == id) {
             return core::mem::replace(&mut self.first, self.others.pop()).map(|(_, waker)| waker);
         }
@@ -377,15 +377,6 @@ impl IoWaiters {
             waker.wake();
         }
     }
-}
-
-pub(crate) struct UdpSocketEntry {
-    pub state: UdpSocketState,
-    // Sole receive authority, read under this socket's lock on every CPU.
-    multicast: Vec<(NetIfId, UdpMulticastGroup)>,
-    pub pending_packets: VecDeque<ReceivedDatagram>,
-    pub send_ttl: u8,
-    pub grant: Option<crate::security::capability::TokenUse<'static>>,
 }
 
 #[derive(Default)]
@@ -435,6 +426,15 @@ impl IoWaitQueue {
         }
         Ok(id)
     }
+}
+
+pub(crate) struct UdpSocketEntry {
+    pub state: UdpSocketState,
+    // Sole receive authority, read under this socket's lock on every CPU.
+    multicast: Vec<(NetIfId, UdpMulticastGroup)>,
+    pub pending_packets: VecDeque<ReceivedDatagram>,
+    pub send_ttl: u8,
+    pub grant: Option<crate::security::capability::TokenUse<'static>>,
 }
 
 impl UdpSocketEntry {

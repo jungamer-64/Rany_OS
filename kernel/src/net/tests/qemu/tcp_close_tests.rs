@@ -398,7 +398,7 @@ pub async fn tcp_zero_window_send_and_resume_smoke() -> bool {
 
     let mut fixture = Fixture::established(58_102);
     fixture.peer_window_ack(LOCAL_ISN + 1, 0);
-    let mut connection = TcpConnection::from_socket(fixture.socket);
+    let connection = TcpConnection::from_socket(fixture.socket);
     {
         let mut cx = Context::from_waker(Waker::noop());
         let mut send = core::pin::pin!(connection.send_payload(data_payload(b"data")));

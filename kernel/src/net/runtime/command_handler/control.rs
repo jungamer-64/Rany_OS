@@ -7,10 +7,6 @@ use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::command_handler::RuntimeCommandHandler;
 
 impl RuntimeCommandHandler {
-    pub(super) fn unregister_socket_in(&self, runtime: NetRuntimeHandle, socket_id: SocketId) {
-        let _ = crate::net::l4::socket::unregister_socket_in(runtime, socket_id);
-    }
-
     pub(super) fn close_socket_now_in(&self, runtime: NetRuntimeHandle, socket_id: SocketId) {
         let Some(socket) = crate::net::l4::socket::lookup_socket_in(runtime, socket_id) else {
             return;
