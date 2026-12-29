@@ -17,6 +17,7 @@ pub enum DhcpV6MessageType {
     Rebind = 6,
     Reply = 7,
     Release = 8,
+    Decline = 9,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,4 +38,5 @@ pub enum DhcpV6State {
     Bound,
     Renewing,
     Rebinding,
+    Declining,
 }

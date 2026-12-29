@@ -117,6 +117,7 @@ ExoRust のネットワークについて語彙・優先順位・性能モデル
 - UDP は token-aware bind、packet-native receive / send、scope-aware endpoint を優先する。空データグラムと受信待ち・ソケット終了を区別する。空データグラムは packet slot を保持しないため、受信キューは件数でも制限する。
 - UDP 送信の成功は近隣解決待ちを含む IP 層への受理を意味する。送信コマンドを投入した後に待機を取り消しても、既に受理された送信は取り消せない。
 - IPv6 のリンクローカル、SLAAC、DHCPv6 アドレスは、DAD プローブの送信完了から待機期間が満了して初めて通常の送受信に使用できる。送信を確認できなかったプローブは再試行する。
+- DHCPv6 はリンク停止時にリースと DNS 設定を破棄し、再接続先で新規取得する。DAD で重複した DHCPv6 アドレスは利用を停止し、割当元への DECLINE の応答または再試行の終了後に再取得する。
 - Router Advertisement の DNS サーバーは受信インターフェースに紐付ける。有効期限の満了、Lifetime 0 の通知、リンク停止で利用対象から外す。
 - DNS は parser / cache / record data まで packet-backed view を正規面とし、`String` / raw byte ownership への早期変換を baseline にしない。
 - DNS 応答の canonical ownership は `DnsResponseView { payload, records }` に置き、cache も response payload ownership + record metadata を保持する。

@@ -82,6 +82,15 @@ impl Ipv6Discovery {
 
     pub(super) fn link_unavailable(&mut self) {
         self.dns.fill(None);
+        self.dhcp_dns = None;
+        for slot in &mut self.addresses {
+            if slot
+                .as_ref()
+                .is_some_and(|entry| entry.origin == Ipv6AddressOrigin::Dhcp)
+            {
+                *slot = None;
+            }
+        }
         for address in self.addresses.iter_mut().flatten() {
             address.dad = DadState::AwaitingProbe;
         }
@@ -535,6 +544,49 @@ pub(crate) struct DhcpV6LeaseOwner {
     pub(crate) link_epoch: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DhcpV6LeaseStatus {
+    Current,
+    Duplicate,
+    Revoked,
+}
+
+impl DhcpV6LeaseOwner {
+    pub(crate) fn status(
+        &self,
+        runtime: NetRuntimeHandle,
+    ) -> Result<DhcpV6LeaseStatus, NetworkError> {
+        with_manager_in(runtime, |manager| {
+            let Some(iface) = manager
+                .get_interface(self.if_id)
+                .filter(|iface| iface.is_operational() && iface.link_epoch == self.link_epoch)
+            else {
+                return DhcpV6LeaseStatus::Revoked;
+            };
+            let discovery = &iface.ipv6_discovery;
+            if !discovery
+                .dhcp_dns
+                .as_ref()
+                .is_some_and(|dns| Arc::ptr_eq(dns, &self.dns))
+            {
+                return DhcpV6LeaseStatus::Revoked;
+            }
+            match discovery
+                .addresses
+                .iter()
+                .flatten()
+                .find(|entry| entry.origin == Ipv6AddressOrigin::Dhcp)
+            {
+                None => DhcpV6LeaseStatus::Revoked,
+                Some(entry) if matches!(entry.dad, DadState::Duplicate) => {
+                    DhcpV6LeaseStatus::Duplicate
+                }
+                Some(_) => DhcpV6LeaseStatus::Current,
+            }
+        })
+    }
+}
+
 pub(crate) enum DhcpV6Assignment<'a> {
     Initial { if_id: NetIfId, link_epoch: u64 },
     Extend(&'a DhcpV6LeaseOwner),
@@ -563,11 +615,16 @@ pub(crate) fn stage_dhcp_ipv6_in(
             DhcpV6Assignment::Extend(owner) => (owner.if_id, owner.link_epoch),
         };
         let (config, mut state) = manager.discovery_config(if_id)?;
-        if !manager.get_interface(if_id).is_some_and(|iface| iface.link_epoch == link_epoch) {
+        if !manager
+            .get_interface(if_id)
+            .is_some_and(|iface| iface.link_epoch == link_epoch)
+        {
             return Err(NetworkError::NetworkUnreachable);
         }
         if let DhcpV6Assignment::Extend(owner) = assignment
-            && !state.lease_dns(now).is_some_and(|live| Arc::ptr_eq(&live, &owner.dns))
+            && !state
+                .lease_dns(now)
+                .is_some_and(|live| Arc::ptr_eq(&live, &owner.dns))
         {
             return Err(NetworkError::InvalidAddress);
         }
@@ -592,10 +649,9 @@ pub(crate) fn stage_dhcp_ipv6_in(
 /// when a RELEASE can still be submitted on the original operational link.
 pub(crate) fn withdraw_dhcp_ipv6_in(
     runtime: NetRuntimeHandle,
-    if_id: NetIfId,
-    address: Ipv6Address,
     owner: &DhcpV6LeaseOwner,
 ) -> Result<bool, NetworkError> {
+    let if_id = owner.if_id;
     mutate_topology_in(runtime, |manager| {
         let Some(iface) = manager.get_interface(if_id) else {
             return Ok((false, TopologyChange::Unchanged));
@@ -614,9 +670,8 @@ pub(crate) fn withdraw_dhcp_ipv6_in(
         let send = iface.is_operational() && iface.link_epoch == owner.link_epoch;
         let mut state = iface.ipv6_discovery.clone();
         let Some(slot) = state.addresses.iter_mut().find(|slot| {
-            slot.as_ref().is_some_and(|entry| {
-                entry.origin == Ipv6AddressOrigin::Dhcp && entry.address == address
-            })
+            slot.as_ref()
+                .is_some_and(|entry| entry.origin == Ipv6AddressOrigin::Dhcp)
         }) else {
             return Ok((false, TopologyChange::Unchanged));
         };

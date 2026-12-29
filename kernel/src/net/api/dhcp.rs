@@ -63,6 +63,7 @@ pub fn dhcp_v6_state_name(state: dhcp::DhcpV6State) -> &'static str {
         dhcp::DhcpV6State::Bound => "Bound",
         dhcp::DhcpV6State::Renewing => "Renewing",
         dhcp::DhcpV6State::Rebinding => "Rebinding",
+        dhcp::DhcpV6State::Declining => "Declining",
     }
 }
 

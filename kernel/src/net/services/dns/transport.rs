@@ -392,7 +392,10 @@ mod tests {
         let address = Ipv6Address::new([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         m::stage_dhcp_ipv6_in(
             runtime,
-            b,
+            m::DhcpV6Assignment::Initial {
+                if_id: b,
+                link_epoch: m::operational_link_epoch_in(runtime, b).unwrap(),
+            },
             address,
             AddressLifetimes {
                 preferred_until: 900,

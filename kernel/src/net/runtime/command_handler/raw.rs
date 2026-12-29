@@ -73,21 +73,36 @@ impl RuntimeCommandHandler {
                 let dst = Ipv6Address::new(dst);
                 match transport {
                     RawIpv6Transport::Udp {
+                        link_epoch,
                         src,
                         ports,
                         ttl,
                         payload,
-                    } => stack
-                        .send_udp_v6_payload(
-                            scope,
-                            Ipv6Address::new(src),
-                            dst,
-                            ports,
-                            crate::net::l4::udp::UdpPayload::Data(payload),
-                            ttl,
-                        )
-                        .map(|_| ())
-                        .map_err(super::common::endpoint_error_from_network),
+                    } => {
+                        let crate::net::types::InterfaceScope::Pinned(if_id) = scope else {
+                            return EventHandleResult::ProtocolError(
+                                EndpointError::InvalidArgument,
+                            );
+                        };
+                        if crate::net::runtime::manager::operational_link_epoch_in(runtime, if_id)
+                            != Some(link_epoch)
+                        {
+                            return EventHandleResult::ProtocolError(
+                                EndpointError::NetworkUnreachable,
+                            );
+                        }
+                        stack
+                            .send_udp_v6_payload(
+                                scope,
+                                Ipv6Address::new(src),
+                                dst,
+                                ports,
+                                crate::net::l4::udp::UdpPayload::Data(payload),
+                                ttl,
+                            )
+                            .map(|_| ())
+                            .map_err(super::common::endpoint_error_from_network)
+                    }
                     RawIpv6Transport::Tcp { src, segment } => stack
                         .send_tcp_v6_payload(scope, Ipv6Address::new(src), dst, segment)
                         .map(|_| ())

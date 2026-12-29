@@ -591,7 +591,19 @@ fn direct_and_reassembled_ipv6_recheck_the_destination_after_address_expiry() {
     let peer = Ipv6Address::parse_text("2001:db8::2").unwrap();
     let assign = |now| {
         let lifetimes = AddressLifetimes::new(now, 2, 3).unwrap();
-        manager::stage_dhcp_ipv6_in(runtime, if_id, local, lifetimes, now, &[], &[]).unwrap();
+        manager::stage_dhcp_ipv6_in(
+            runtime,
+            manager::DhcpV6Assignment::Initial {
+                if_id,
+                link_epoch: manager::operational_link_epoch_in(runtime, if_id).unwrap(),
+            },
+            local,
+            lifetimes,
+            now,
+            &[],
+            &[],
+        )
+        .unwrap();
         let (receipt, reporter) = TxReceipt::reserve().unwrap();
         let event = DadEvent::Reserve {
             nonce: [1; 6],

@@ -2,14 +2,14 @@
 // kernel/src/net/services/dhcp/v6/client.rs - サービス / DHCP / v6 / クライアント
 // ============================================================================
 
-use super::response::{Response, ResponseError, ServerId};
+use super::response::{ReplyPurpose, Response, ResponseError, ServerId};
 use super::types::*;
 use crate::net::l2::ethernet::MacAddress;
 use crate::net::l3::ipv6::Ipv6Address;
 use crate::net::l4::udp::UdpPorts;
 use crate::net::payload::alloc_packet_with_headroom_in;
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::manager::{self, NetIfId};
+use crate::net::runtime::manager::{self, DhcpV6Assignment, DhcpV6LeaseStatus, NetIfId};
 use crate::sync::PoisonLock;
 use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};
 
@@ -40,7 +40,11 @@ impl Exchange {
     fn begin(now: u64, link_epoch: u64) -> Result<Self, &'static str> {
         let random = crate::net::security::tls::crypto::generate_random()
             .map_err(|_| "Secure DHCPv6 XID entropy unavailable")?;
-        Ok(Self::with_xid([random[0], random[1], random[2]], now, link_epoch))
+        Ok(Self::with_xid(
+            [random[0], random[1], random[2]],
+            now,
+            link_epoch,
+        ))
     }
 
     fn with_xid(xid: [u8; 3], now: u64, link_epoch: u64) -> Self {
@@ -66,7 +70,17 @@ impl Exchange {
     }
 }
 
+struct Conflict {
+    server: ServerId,
+    address: Ipv6Address,
+}
+
 enum Phase {
+    DeclinePending {
+        conflict: Conflict,
+        link_epoch: u64,
+    },
+    Declining(Exchange, Conflict),
     Init,
     Soliciting(Exchange),
     Requesting {
@@ -80,6 +94,20 @@ enum Phase {
 }
 
 impl Phase {
+    fn link_epoch(&self) -> Option<u64> {
+        match self {
+            Self::Init => None,
+            Self::DeclinePending { link_epoch, .. } => Some(*link_epoch),
+            Self::Declining(exchange, _) => Some(exchange.link_epoch),
+            Self::Soliciting(exchange) | Self::Requesting { exchange, .. } => {
+                Some(exchange.link_epoch)
+            }
+            Self::Bound(binding) | Self::Renewing(_, binding) | Self::Rebinding(_, binding) => {
+                Some(binding.owner.link_epoch)
+            }
+        }
+    }
+
     fn binding(&self) -> Option<&Binding> {
         match self {
             Self::Bound(binding) | Self::Renewing(_, binding) | Self::Rebinding(_, binding) => {
@@ -92,6 +120,7 @@ impl Phase {
     fn state(&self) -> DhcpV6State {
         match self {
             Self::Init => DhcpV6State::Init,
+            Self::DeclinePending { .. } | Self::Declining(..) => DhcpV6State::Declining,
             Self::Soliciting(_) => DhcpV6State::SolicitSent,
             Self::Requesting { .. } => DhcpV6State::Requesting,
             Self::Bound(_) => DhcpV6State::Bound,
@@ -102,6 +131,9 @@ impl Phase {
 
     fn accepts(&self, kind: DhcpV6MessageType, xid: [u8; 3], server: &ServerId) -> bool {
         match (self, kind) {
+            (Self::Declining(exchange, conflict), DhcpV6MessageType::Reply) => {
+                exchange.xid == xid && conflict.server.as_bytes() == server.as_bytes()
+            }
             (Self::Soliciting(exchange), DhcpV6MessageType::Advertise)
             | (Self::Rebinding(exchange, _), DhcpV6MessageType::Reply) => exchange.xid == xid,
             (
@@ -132,6 +164,7 @@ enum ClientMessage<'a> {
     Renew(&'a Binding),
     Rebind(&'a Binding),
     Release(&'a Binding),
+    Decline(&'a Conflict),
 }
 
 impl ClientMessage<'_> {
@@ -142,12 +175,14 @@ impl ClientMessage<'_> {
             Self::Renew(_) => DhcpV6MessageType::Renew,
             Self::Rebind(_) => DhcpV6MessageType::Rebind,
             Self::Release(_) => DhcpV6MessageType::Release,
+            Self::Decline(_) => DhcpV6MessageType::Decline,
         }
     }
 
     fn server(&self) -> Option<&ServerId> {
         match self {
             Self::Request(server, _) => Some(server),
+            Self::Decline(conflict) => Some(&conflict.server),
             Self::Renew(binding) | Self::Release(binding) => Some(&binding.server),
             Self::Solicit | Self::Rebind(_) => None,
         }
@@ -157,6 +192,7 @@ impl ClientMessage<'_> {
         match self {
             Self::Solicit => None,
             Self::Request(_, offered) => Some(*offered),
+            Self::Decline(conflict) => Some(conflict.address),
             Self::Renew(binding) | Self::Rebind(binding) | Self::Release(binding) => {
                 Some(binding.lease.addr)
             }
@@ -180,13 +216,15 @@ impl DhcpV6Client {
     /// 非同期イベントキュー経由でUDPv6パケットを送信（ロック競合回避）
     fn enqueue_v6_send(
         &self,
+        link_epoch: u64,
         src: Ipv6Address,
         dst: Ipv6Address,
         payload: kernel_api::resource::net::PacketPayload,
     ) -> bool {
-        crate::net::runtime::command::enqueue_udp_v6_send_scoped_in(
+        crate::net::runtime::command::enqueue_udp_v6_on_link_in(
             self.runtime,
-            crate::net::types::InterfaceScope::Pinned(self.if_id),
+            self.if_id,
+            link_epoch,
             src,
             dst,
             UdpPorts::new(DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT),
@@ -221,7 +259,19 @@ impl DhcpV6Client {
         self.phase
             .lock()
             .map_or((DhcpV6State::Init, None), |phase| {
-                (phase.state(), phase.binding().map(|binding| binding.lease))
+                if phase.link_epoch().is_some_and(|epoch| {
+                    manager::operational_link_epoch_in(self.runtime, self.if_id) != Some(epoch)
+                }) {
+                    return (DhcpV6State::Init, None);
+                }
+                if let Some(binding) = phase.binding() {
+                    return match binding.owner.status(self.runtime) {
+                        Ok(DhcpV6LeaseStatus::Current) => (phase.state(), Some(binding.lease)),
+                        Ok(DhcpV6LeaseStatus::Duplicate) => (DhcpV6State::Declining, None),
+                        _ => (DhcpV6State::Init, None),
+                    };
+                }
+                (phase.state(), None)
             })
     }
 
@@ -257,7 +307,10 @@ impl DhcpV6Client {
             12
         };
         option(bytes, &mut offset, 3, &ia[..ia_len]);
-        if !matches!(request, ClientMessage::Release(_)) {
+        if !matches!(
+            request,
+            ClientMessage::Release(_) | ClientMessage::Decline(_)
+        ) {
             // RFC 9915 §§18.2, 21.7 and RFC 3646: request recursive DNS
             // servers, the search list and SOL_MAX_RT in a single top-level ORO.
             option(bytes, &mut offset, 6, &[0, 23, 0, 24, 0, 82]);
@@ -285,6 +338,10 @@ impl DhcpV6Client {
     }
 
     fn send(&self, exchange: &Exchange, request: ClientMessage<'_>) -> Result<(), &'static str> {
+        if manager::operational_link_epoch_in(self.runtime, self.if_id) != Some(exchange.link_epoch)
+        {
+            return Err("DHCPv6 link changed");
+        }
         let src = self
             .get_link_local()
             .ok_or("No assigned link-local address")?;
@@ -294,7 +351,7 @@ impl DhcpV6Client {
             .ok_or("Failed to allocate DHCPv6 payload")?;
         packet.data_mut().copy_from_slice(&bytes[..len]);
         let payload = PacketPayload::try_single(packet).map_err(|_| "Invalid DHCPv6 payload")?;
-        self.enqueue_v6_send(src, dst, payload)
+        self.enqueue_v6_send(exchange.link_epoch, src, dst, payload)
             .then_some(())
             .ok_or("DHCPv6 send queue rejected the message")
     }
@@ -305,19 +362,26 @@ impl DhcpV6Client {
         _src: Ipv6Address,
         now: u64,
     ) -> Result<(), ResponseError> {
-        let response = Response::parse(&payload, &self.duid, self.iaid, now)?;
         let mut phase = self
             .phase
             .lock()
             .map_err(|_| ResponseError::StateUnavailable)?;
+        let purpose = match *phase {
+            Phase::Declining(..) => ReplyPurpose::Decline,
+            _ => ReplyPurpose::Lease,
+        };
+        let response = Response::parse(&payload, &self.duid, self.iaid, now, purpose)?;
         if !phase.accepts(response.kind(), response.xid(), response.server()) {
             return Err(ResponseError::Unrelated);
         }
+        let epoch = phase.link_epoch().ok_or(ResponseError::Unrelated)?;
         match response {
+            Response::DeclineAck { .. } => *phase = Phase::Init,
             Response::Advertise {
                 server, address, ..
             } => {
-                let exchange = Exchange::begin(now).map_err(ResponseError::PrepareRequest)?;
+                let exchange =
+                    Exchange::begin(now, epoch).map_err(ResponseError::PrepareRequest)?;
                 self.send(&exchange, ClientMessage::Request(&server, address))
                     .map_err(ResponseError::PrepareRequest)?;
                 *phase = Phase::Requesting {
@@ -335,9 +399,16 @@ impl DhcpV6Client {
                 ..
             } => {
                 // The topology owner stages the address synchronously; DAD gates its later use.
+                let assignment = match phase.binding() {
+                    Some(binding) => DhcpV6Assignment::Extend(&binding.owner),
+                    None => DhcpV6Assignment::Initial {
+                        if_id: self.if_id,
+                        link_epoch: epoch,
+                    },
+                };
                 let owner = manager::stage_dhcp_ipv6_in(
                     self.runtime,
-                    self.if_id,
+                    assignment,
                     lease.addr,
                     lifetimes,
                     now,
@@ -355,8 +426,53 @@ impl DhcpV6Client {
         Ok(())
     }
 
+    /// The topology owns DAD. Only the client whose allocation is still
+    /// installed may withdraw it and notify its server of a conflict.
+    fn reconcile_binding(&self, phase: &mut Phase) -> Result<(), &'static str> {
+        let Some(binding) = phase.binding() else {
+            return Ok(());
+        };
+        match binding
+            .owner
+            .status(self.runtime)
+            .map_err(|_| "DHCPv6 topology unavailable")?
+        {
+            DhcpV6LeaseStatus::Current => return Ok(()),
+            DhcpV6LeaseStatus::Revoked => {
+                *phase = Phase::Init;
+                return Ok(());
+            }
+            DhcpV6LeaseStatus::Duplicate => {}
+        }
+        let withdrawn = manager::withdraw_dhcp_ipv6_in(self.runtime, &binding.owner)
+            .map_err(|_| "DHCPv6 conflict withdrawal failed")?;
+        let old = core::mem::replace(phase, Phase::Init);
+        if withdrawn
+            && let Phase::Bound(binding)
+            | Phase::Renewing(_, binding)
+            | Phase::Rebinding(_, binding) = old
+        {
+            *phase = Phase::DeclinePending {
+                conflict: Conflict {
+                    server: binding.server,
+                    address: binding.lease.addr,
+                },
+                link_epoch: binding.owner.link_epoch,
+            };
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_timeout(&self, now: u64) -> Result<(), &'static str> {
         let mut phase = self.phase.lock().map_err(|_| "DHCPv6 state unavailable")?;
+        let Some(epoch) = manager::operational_link_epoch_in(self.runtime, self.if_id) else {
+            *phase = Phase::Init;
+            return Ok(());
+        };
+        if phase.link_epoch().is_some_and(|previous| previous != epoch) {
+            *phase = Phase::Init;
+        }
+        self.reconcile_binding(&mut phase)?;
         if phase
             .binding()
             .is_some_and(|binding| elapsed(now, &binding.lease, binding.lease.valid_lifetime))
@@ -366,8 +482,29 @@ impl DhcpV6Client {
         }
         let jitter = self.mac.as_bytes()[5];
         match &mut *phase {
+            Phase::DeclinePending {
+                conflict,
+                link_epoch,
+            } => {
+                let exchange = Exchange::begin(now, *link_epoch)?;
+                let result = self.send(&exchange, ClientMessage::Decline(conflict));
+                if let Phase::DeclinePending { conflict, .. } =
+                    core::mem::replace(&mut *phase, Phase::Init)
+                {
+                    *phase = Phase::Declining(exchange, conflict);
+                }
+                result?;
+            }
+            Phase::Declining(exchange, conflict) if exchange.due(now, jitter, 1, u64::MAX) => {
+                if exchange.attempts >= Self::MAX_RETRIES {
+                    *phase = Phase::Init;
+                } else {
+                    exchange.attempted(now);
+                    self.send(exchange, ClientMessage::Decline(conflict))?;
+                }
+            }
             Phase::Init if self.get_link_local().is_some() => {
-                let exchange = Exchange::begin(now)?;
+                let exchange = Exchange::begin(now, epoch)?;
                 self.send(&exchange, ClientMessage::Solicit)?;
                 *phase = Phase::Soliciting(exchange);
             }
@@ -394,7 +531,7 @@ impl DhcpV6Client {
             Phase::Bound(binding) | Phase::Renewing(_, binding)
                 if elapsed(now, &binding.lease, binding.lease.t2) =>
             {
-                let exchange = Exchange::begin(now)?;
+                let exchange = Exchange::begin(now, binding.owner.link_epoch)?;
                 self.send(&exchange, ClientMessage::Rebind(binding))?;
                 if let Phase::Bound(binding) | Phase::Renewing(_, binding) =
                     core::mem::replace(&mut *phase, Phase::Init)
@@ -403,7 +540,7 @@ impl DhcpV6Client {
                 }
             }
             Phase::Bound(binding) if elapsed(now, &binding.lease, binding.lease.t1) => {
-                let exchange = Exchange::begin(now)?;
+                let exchange = Exchange::begin(now, binding.owner.link_epoch)?;
                 self.send(&exchange, ClientMessage::Renew(binding))?;
                 if let Phase::Bound(binding) = core::mem::replace(&mut *phase, Phase::Init) {
                     *phase = Phase::Renewing(exchange, binding);
@@ -424,7 +561,7 @@ impl DhcpV6Client {
 
     pub(crate) fn release(&self) {
         self.release_with(|binding| {
-            let exchange = Exchange::begin(crate::task::current_tick())?;
+            let exchange = Exchange::begin(crate::task::current_tick(), binding.owner.link_epoch)?;
             self.send(&exchange, ClientMessage::Release(binding))
         });
     }
@@ -433,15 +570,14 @@ impl DhcpV6Client {
         let Ok(mut phase) = self.phase.lock() else {
             return;
         };
+        if let Err(error) = self.reconcile_binding(&mut phase) {
+            log::warn!("[NET] DHCPv6 release failed: {error}");
+            return;
+        }
         if let Some(binding) = phase.binding() {
             // RFC 9915 §18.2.7: remove the IA before attempting RELEASE.
             // Serialize against receive() and do not restore it on TX failure.
-            let send = match manager::withdraw_dhcp_ipv6_in(
-                self.runtime,
-                self.if_id,
-                binding.lease.addr,
-                &binding.owner,
-            ) {
+            let send = match manager::withdraw_dhcp_ipv6_in(self.runtime, &binding.owner) {
                 Ok(send) => send,
                 Err(error) => {
                     log::warn!("[NET] DHCPv6 lease withdrawal failed: {error:?}");
@@ -457,11 +593,15 @@ impl DhcpV6Client {
 
     pub(crate) fn force_renew_or_restart(&self, now: u64) -> Result<(), &'static str> {
         let mut phase = self.phase.lock().map_err(|_| "DHCPv6 state unavailable")?;
+        self.reconcile_binding(&mut phase)?;
+        if matches!(*phase, Phase::DeclinePending { .. } | Phase::Declining(..)) {
+            return Ok(());
+        }
         let Some(binding) = phase.binding() else {
             *phase = Phase::Init;
             return Ok(());
         };
-        let exchange = Exchange::begin(now)?;
+        let exchange = Exchange::begin(now, binding.owner.link_epoch)?;
         self.send(&exchange, ClientMessage::Renew(binding))?;
         match core::mem::replace(&mut *phase, Phase::Init) {
             Phase::Bound(binding) | Phase::Renewing(_, binding) | Phase::Rebinding(_, binding) => {
@@ -518,7 +658,7 @@ pub(crate) mod tests {
     }
 
     fn exchange() -> Exchange {
-        Exchange::with_xid(XID, 0)
+        Exchange::with_xid(XID, 0, 0)
     }
 
     fn interface() -> DhcpV6Client {
@@ -650,7 +790,7 @@ pub(crate) mod tests {
     fn elapsed_time_is_cumulative_in_centiseconds_and_saturates() {
         let client = interface();
         let start = 12_345;
-        let mut tx = Exchange::with_xid(XID, start);
+        let mut tx = Exchange::with_xid(XID, start, 0);
         let check = |exchange: &Exchange, expected: u16| {
             let mut bytes = [0; 256];
             let len = client.encode(&mut bytes, exchange, &ClientMessage::Solicit);
@@ -671,7 +811,7 @@ pub(crate) mod tests {
             tx.attempted(start + ms);
             check(&tx, centiseconds);
         }
-        check(&Exchange::with_xid([4, 5, 6], tx.last_attempt), 0);
+        check(&Exchange::with_xid([4, 5, 6], tx.last_attempt, 0), 0);
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -686,7 +826,13 @@ pub(crate) mod tests {
             60,
             120,
         );
-        let parsed = Response::parse(&payload(&bytes), &client.duid, client.iaid, 1000);
+        let parsed = Response::parse(
+            &payload(&bytes),
+            &client.duid,
+            client.iaid,
+            1000,
+            ReplyPurpose::Lease,
+        );
         match parsed {
             Ok(Response::Reply { lease, .. }) => {
                 assert_eq!(lease.addr, ADDRESS);
@@ -756,6 +902,153 @@ pub(crate) mod tests {
         option(&mut reply, 24, b"\x03lab\x04test\0");
         client.receive(payload(&reply), SERVER, 1000).unwrap();
         dns
+    }
+
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    #[test]
+    fn reconnect_invalidates_dns_addresses_and_in_flight_replies() {
+        let client = interface();
+        bind_with_dns(&client);
+        let (runtime, id) = (client.runtime, client.if_id);
+        let pending = DhcpV6Client::new(runtime, id, MAC);
+        *phase(&pending) = requesting();
+        manager::set_interface_link_state_in(runtime, id, LinkState::Down).unwrap();
+        set_up(&client);
+        assert!(
+            manager::primary_services_in(runtime, 1001)
+                .unwrap()
+                .v6
+                .is_none()
+        );
+        assert!(
+            !addresses(&client)
+                .entries
+                .iter()
+                .flatten()
+                .any(|entry| entry.address == ADDRESS)
+        );
+        assert_eq!(client.snapshot().0, DhcpV6State::Init);
+        let reply = response(
+            &pending,
+            DhcpV6MessageType::Reply,
+            XID,
+            &SERVER_ID,
+            pending.iaid,
+            60,
+            120,
+        );
+        assert!(matches!(
+            pending.receive(payload(&reply), SERVER, 1002),
+            Err(ResponseError::ApplyLease(_))
+        ));
+        client.check_timeout(1003).unwrap();
+        assert!(
+            manager::primary_services_in(runtime, 1003)
+                .unwrap()
+                .v6
+                .is_none()
+        );
+        assert!(matches!(*phase(&client), Phase::Init));
+    }
+
+    fn conflict(client: &DhcpV6Client) {
+        assert_eq!(
+            manager::update_ipv6_dad_in(
+                client.runtime,
+                client.if_id,
+                ADDRESS,
+                manager::DadEvent::Conflict {
+                    received_nonce: None
+                }
+            ),
+            Ok(true)
+        );
+        assert_eq!(client.snapshot().0, DhcpV6State::Declining);
+        assert!(client.snapshot().1.is_none());
+    }
+
+    fn decline_reply(client: &DhcpV6Client, xid: [u8; 3], server: &[u8]) -> PacketPayload {
+        let mut bytes = alloc::vec![7];
+        bytes.extend(xid);
+        option(&mut bytes, 1, &client.duid);
+        option(&mut bytes, 2, server);
+        option(&mut bytes, 13, &[0, 3]);
+        payload(&bytes)
+    }
+
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    #[test]
+    fn duplicate_lease_is_withdrawn_before_decline_and_only_its_server_can_finish_it() {
+        let client = interface();
+        bind_with_dns(&client);
+        conflict(&client);
+        assert!(
+            manager::primary_services_in(client.runtime, 1001)
+                .unwrap()
+                .v6
+                .is_none()
+        );
+        client.force_renew_or_restart(1001).unwrap();
+        assert!(
+            !addresses(&client)
+                .entries
+                .iter()
+                .flatten()
+                .any(|entry| entry.address == ADDRESS)
+        );
+        let Phase::DeclinePending { conflict, .. } =
+            core::mem::replace(&mut *phase(&client), Phase::Init)
+        else {
+            panic!("a duplicate is withdrawn before a new DHCPv6 exchange");
+        };
+        let mut bytes = [0; 256];
+        let len = client.encode(&mut bytes, &exchange(), &ClientMessage::Decline(&conflict));
+        assert_eq!(len, 78);
+        assert_eq!(&bytes[..4], &[9, 1, 2, 3]);
+        assert_eq!(&bytes[8..18], &client.duid);
+        assert_eq!(&bytes[22..28], &SERVER_ID);
+        assert_eq!(&bytes[28..32], &[0, 3, 0, 40]);
+        assert_eq!(&bytes[32..36], &client.iaid.to_be_bytes());
+        assert_eq!(&bytes[44..48], &[0, 5, 0, 24]);
+        assert_eq!(&bytes[48..64], ADDRESS.as_bytes());
+        assert_eq!(&bytes[72..len], &INITIAL_ELAPSED);
+        *phase(&client) = Phase::Declining(exchange(), conflict);
+        for (xid, id) in [([4, 5, 6], SERVER_ID), (XID, OTHER_ID)] {
+            assert!(matches!(
+                client.receive(decline_reply(&client, xid, &id), SERVER, 1002),
+                Err(ResponseError::Unrelated)
+            ));
+        }
+        client
+            .receive(decline_reply(&client, XID, &SERVER_ID), SERVER, 1003)
+            .unwrap();
+        assert_eq!(client.snapshot().0, DhcpV6State::Init);
+        bind_with_dns(&client);
+        assert!(
+            addresses(&client)
+                .entries
+                .iter()
+                .flatten()
+                .any(|entry| entry.address == ADDRESS && !entry.assigned())
+        );
+    }
+
+    #[cfg(all(test, any(feature = "std", target_os = "linux")))]
+    #[test]
+    fn exhausted_decline_restarts_discovery_without_a_lease() {
+        let client = interface();
+        set_up(&client);
+        let mut tx = exchange();
+        tx.attempts = DhcpV6Client::MAX_RETRIES;
+        *phase(&client) = Phase::Declining(
+            tx,
+            Conflict {
+                server: server(&SERVER_ID),
+                address: ADDRESS,
+            },
+        );
+        client.check_timeout(60_000).unwrap();
+        assert_eq!(client.snapshot().0, DhcpV6State::Init);
     }
 
     #[cfg(all(test, any(feature = "std", target_os = "linux")))]
@@ -970,6 +1263,7 @@ pub(crate) mod tests {
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     pub fn test_advertise_triggers_request_and_requesting_state() {
         let client = interface();
+        set_up(&client);
         *phase(&client) = Phase::Soliciting(exchange());
         let unsolicited_reply = response(
             &client,
@@ -1013,6 +1307,7 @@ pub(crate) mod tests {
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     pub fn test_requesting_retransmit_exhaustion_goes_to_init() {
         let client = interface();
+        set_up(&client);
         let mut request = requesting();
         if let Phase::Requesting { exchange, .. } = &mut request {
             exchange.attempts = DhcpV6Client::MAX_RETRIES;
@@ -1082,7 +1377,7 @@ pub(crate) mod tests {
             client.receive(payload(&bytes), SERVER, 1000),
             Err(ResponseError::ApplyLease(_))
         ));
-        assert_eq!(client.snapshot().0, DhcpV6State::Requesting);
+        assert!(matches!(*phase(&client), Phase::Requesting { .. }));
         assert!(client.snapshot().1.is_none());
 
         set_up(&client);
@@ -1131,6 +1426,24 @@ pub(crate) mod tests {
             .receive(payload(&reply), SERVER, now + 2)
             .expect("apply REPLY");
         assert_eq!(client.snapshot().0, DhcpV6State::Bound);
+        conflict(&client);
+        client.check_timeout(now + 3).expect("DECLINE admission");
+        let decline_xid = match &*phase(&client) {
+            Phase::Declining(exchange, _) => exchange.xid,
+            _ => panic!("DECLINE exchange"),
+        };
+        client
+            .check_timeout(now + 2000)
+            .expect("DECLINE retransmission");
+        client
+            .receive(
+                decline_reply(&client, decline_xid, &SERVER_ID),
+                SERVER,
+                now + 2001,
+            )
+            .expect("NoBinding completes DECLINE");
+        client.check_timeout(now + 2002).expect("resume SOLICIT");
+        assert_eq!(client.snapshot().0, DhcpV6State::SolicitSent);
     }
 
     #[cfg(all(feature = "qemu-test-export", not(target_os = "none")))]
@@ -1140,7 +1453,7 @@ pub(crate) mod tests {
 
     #[cfg(all(test, any(feature = "std", target_os = "linux")))]
     #[test]
-    fn client_multicasts_all_five_messages_and_selects_a_server_only_by_duid() {
+    fn client_multicasts_exchanges_and_selects_a_server_only_by_duid() {
         let client = interface();
         bind_with_dns(&client);
         let phase = phase(&client);

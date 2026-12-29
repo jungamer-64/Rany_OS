@@ -718,7 +718,10 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
     manager::set_default_route_v6_in(runtime, if_id, ROUTER, 10).expect("default route");
     manager::stage_dhcp_ipv6_in(
         runtime,
-        if_id,
+        manager::DhcpV6Assignment::Initial {
+            if_id,
+            link_epoch: manager::operational_link_epoch_in(runtime, if_id).unwrap(),
+        },
         SOURCE,
         AddressLifetimes::new(started, 60, 60).unwrap(),
         started,

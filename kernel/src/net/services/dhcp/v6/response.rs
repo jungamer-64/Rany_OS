@@ -50,7 +50,17 @@ impl ServerId {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReplyPurpose {
+    Lease,
+    Decline,
+}
+
 pub(super) enum Response {
+    DeclineAck {
+        xid: [u8; 3],
+        server: ServerId,
+    },
     Advertise {
         xid: [u8; 3],
         server: ServerId,
@@ -70,19 +80,23 @@ impl Response {
     pub(super) fn kind(&self) -> DhcpV6MessageType {
         match self {
             Self::Advertise { .. } => DhcpV6MessageType::Advertise,
-            Self::Reply { .. } => DhcpV6MessageType::Reply,
+            Self::Reply { .. } | Self::DeclineAck { .. } => DhcpV6MessageType::Reply,
         }
     }
 
     pub(super) fn xid(&self) -> [u8; 3] {
         match self {
-            Self::Advertise { xid, .. } | Self::Reply { xid, .. } => *xid,
+            Self::Advertise { xid, .. }
+            | Self::Reply { xid, .. }
+            | Self::DeclineAck { xid, .. } => *xid,
         }
     }
 
     pub(super) fn server(&self) -> &ServerId {
         match self {
-            Self::Advertise { server, .. } | Self::Reply { server, .. } => server,
+            Self::Advertise { server, .. }
+            | Self::Reply { server, .. }
+            | Self::DeclineAck { server, .. } => server,
         }
     }
 
@@ -91,12 +105,13 @@ impl Response {
         duid: &[u8],
         iaid: u32,
         now: u64,
+        purpose: ReplyPurpose,
     ) -> Result<Self, ResponseError> {
         use ResponseError::{Malformed, NoUsableAddress, Unrelated};
         let span = PayloadSpanRef::from_payload(payload);
         let [kind, a, b, c] = span.read_array::<4>(0).ok_or(Malformed)?;
         let reply = match kind {
-            2 => false,
+            2 if purpose == ReplyPurpose::Lease => false,
             7 => true,
             _ => return Err(Unrelated),
         };
@@ -126,11 +141,16 @@ impl Response {
                             return Err(Malformed);
                         }
                         matched_ia = true;
-                        ia = parse_ia(value, now)?;
+                        ia = match parse_ia(value, now) {
+                            Err(ResponseError::Status(_)) if purpose == ReplyPurpose::Decline => {
+                                None
+                            }
+                            result => result?,
+                        };
                     }
                 }
                 13 if status.is_none() => status = Some(status_code(value)?),
-                23 if reply => {
+                23 if reply && purpose == ReplyPurpose::Lease => {
                     if value.total_len() % 16 != 0 {
                         return Err(Malformed);
                     }
@@ -143,7 +163,9 @@ impl Response {
                         ));
                     }
                 }
-                24 if reply => parse_search_domains(value, &mut domain_search)?,
+                24 if reply && purpose == ReplyPurpose::Lease => {
+                    parse_search_domains(value, &mut domain_search)?
+                }
                 1 | 2 | 13 => return Err(Malformed),
                 _ => {}
             }
@@ -153,6 +175,11 @@ impl Response {
             return Err(Unrelated);
         }
         let server = server.ok_or(Malformed)?;
+        // A DECLINE reply completes the exchange even with NoBinding and
+        // does not need to carry a replacement IA.
+        if purpose == ReplyPurpose::Decline {
+            return Ok(Self::DeclineAck { xid, server });
+        }
         if let Some(code) = status.filter(|code| *code != 0) {
             return Err(ResponseError::Status(code));
         }
