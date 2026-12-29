@@ -129,6 +129,7 @@ pub(crate) enum RawIpv4Transport {
 pub(crate) enum RawIpv6Transport {
     /// UDP payload; the stack prepends the UDP header and checksum.
     Udp {
+        link_epoch: u64,
         src: [u8; 16],
         ports: UdpPorts,
         ttl: u8,
@@ -159,9 +160,10 @@ pub(crate) fn enqueue_raw_send_in(
     }
 }
 
-pub(crate) fn enqueue_udp_v6_send_scoped_in(
+pub(crate) fn enqueue_udp_v6_on_link_in(
     runtime: NetRuntimeHandle,
-    scope: InterfaceScope,
+    if_id: NetIfId,
+    link_epoch: u64,
     src_ip: crate::net::l3::ipv6::Ipv6Address,
     dst_ip: crate::net::l3::ipv6::Ipv6Address,
     ports: UdpPorts,
@@ -171,9 +173,10 @@ pub(crate) fn enqueue_udp_v6_send_scoped_in(
     enqueue_raw_send_in(
         runtime,
         RawSendCommand::Ipv6 {
-            scope,
+            scope: InterfaceScope::Pinned(if_id),
             dst: dst_ip.octets(),
             transport: RawIpv6Transport::Udp {
+                link_epoch,
                 src: src_ip.octets(),
                 ports,
                 ttl,

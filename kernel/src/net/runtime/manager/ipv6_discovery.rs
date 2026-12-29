@@ -531,12 +531,18 @@ pub(crate) fn learn_ipv6_ra_in(
 /// to distinguish successive leases of the very same address.
 pub(crate) struct DhcpV6LeaseOwner {
     dns: Arc<LeaseDns<Ipv6Address>>,
-    link_epoch: u64,
+    pub(crate) if_id: NetIfId,
+    pub(crate) link_epoch: u64,
+}
+
+pub(crate) enum DhcpV6Assignment<'a> {
+    Initial { if_id: NetIfId, link_epoch: u64 },
+    Extend(&'a DhcpV6LeaseOwner),
 }
 
 pub(crate) fn stage_dhcp_ipv6_in(
     runtime: NetRuntimeHandle,
-    if_id: NetIfId,
+    assignment: DhcpV6Assignment<'_>,
     address: Ipv6Address,
     lifetimes: AddressLifetimes,
     now: u64,
@@ -552,7 +558,19 @@ pub(crate) fn stage_dhcp_ipv6_in(
     }
     let dns = LeaseDns::new(dns_servers, domain_search);
     mutate_topology_in(runtime, |manager| {
+        let (if_id, link_epoch) = match assignment {
+            DhcpV6Assignment::Initial { if_id, link_epoch } => (if_id, link_epoch),
+            DhcpV6Assignment::Extend(owner) => (owner.if_id, owner.link_epoch),
+        };
         let (config, mut state) = manager.discovery_config(if_id)?;
+        if !manager.get_interface(if_id).is_some_and(|iface| iface.link_epoch == link_epoch) {
+            return Err(NetworkError::NetworkUnreachable);
+        }
+        if let DhcpV6Assignment::Extend(owner) = assignment
+            && !state.lease_dns(now).is_some_and(|live| Arc::ptr_eq(&live, &owner.dns))
+        {
+            return Err(NetworkError::InvalidAddress);
+        }
         state.advance(now);
         if lifetimes.valid_until <= state.now {
             return Err(NetworkError::Timeout);
@@ -562,10 +580,8 @@ pub(crate) fn stage_dhcp_ipv6_in(
             .map_err(|NoFreeSlot| NetworkError::ResourceExhausted)?;
         let owner = DhcpV6LeaseOwner {
             dns: Arc::clone(&dns),
-            link_epoch: manager
-                .get_interface(if_id)
-                .ok_or(NetworkError::NetworkUnreachable)?
-                .link_epoch,
+            if_id,
+            link_epoch,
         };
         state.dhcp_dns = Some(dns);
         Ok((owner, manager.publish_discovery(if_id, config, state)?))

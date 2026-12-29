@@ -29,6 +29,7 @@ struct Binding {
 }
 
 struct Exchange {
+    link_epoch: u64,
     xid: [u8; 3],
     started_at: u64,
     last_attempt: u64,
@@ -36,14 +37,15 @@ struct Exchange {
 }
 
 impl Exchange {
-    fn begin(now: u64) -> Result<Self, &'static str> {
+    fn begin(now: u64, link_epoch: u64) -> Result<Self, &'static str> {
         let random = crate::net::security::tls::crypto::generate_random()
             .map_err(|_| "Secure DHCPv6 XID entropy unavailable")?;
-        Ok(Self::with_xid([random[0], random[1], random[2]], now))
+        Ok(Self::with_xid([random[0], random[1], random[2]], now, link_epoch))
     }
 
-    fn with_xid(xid: [u8; 3], now: u64) -> Self {
+    fn with_xid(xid: [u8; 3], now: u64, link_epoch: u64) -> Self {
         Self {
+            link_epoch,
             xid,
             started_at: now,
             last_attempt: now,
