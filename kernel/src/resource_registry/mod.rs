@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU16, NonZeroU64};
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_api::service::netdev::NetPortControl;
 
@@ -387,7 +387,7 @@ fn leak_driver_name(info: &AbiNetPortInfo) -> &'static str {
 
 struct NetRuntimeState {
     runtime: NetPortRuntimeHandle,
-    table: AbiNetPortRuntime,
+    table: crate::sync::InitOnce<AbiNetPortRuntime>,
     rx_leases: PoisonLock<RxLeaseTable>,
     dma_mappings: Arc<NetPacketDmaMappings>,
 }
@@ -680,16 +680,15 @@ impl NetPacketDmaMappings {
 
 const ABI_RX_LEASE_INDEX_BITS: u32 = 16;
 const ABI_RX_LEASE_INDEX_MASK: u64 = (1_u64 << ABI_RX_LEASE_INDEX_BITS) - 1;
-const ABI_RX_LEASE_GENERATION_MASK: u64 = (1_u64 << (64 - ABI_RX_LEASE_INDEX_BITS)) - 1;
 const ABI_RX_LEASE_SLOT_LIMIT: usize = u16::MAX as usize;
 
 struct RxLeaseSlot {
-    generation: u64,
-    buffer: Option<RxBuffer>,
+    active: Option<(NonZeroU64, RxBuffer)>,
 }
 
 #[derive(Default)]
 struct RxLeaseTable {
+    generations: core::ops::Range<u64>,
     slots: Vec<RxLeaseSlot>,
     free: Vec<u16>,
 }
@@ -724,65 +723,6 @@ impl RxLeaseTable {
             index
         };
 
-        let slot = &mut self.slots[index];
-        debug_assert!(slot.buffer.is_none());
-        slot.generation = slot.generation.wrapping_add(1) & ABI_RX_LEASE_GENERATION_MASK;
-        if slot.generation == 0 {
-            slot.generation = 1;
-        }
-        slot.buffer = Some(buffer);
-        let raw = (slot.generation << ABI_RX_LEASE_INDEX_BITS) | ((index as u64) + 1);
-        Ok(NonZeroU64::new(raw).expect("RX lease generation and index are non-zero"))
-    }
-
-    fn claim(&mut self, lease_id: NonZeroU64) -> Option<RxBuffer> {
-        let raw = lease_id.get();
-        let encoded_index = raw & ABI_RX_LEASE_INDEX_MASK;
-        if encoded_index == 0 {
-            return None;
-        }
-        let index = usize::try_from(encoded_index - 1).ok()?;
-        let generation = raw >> ABI_RX_LEASE_INDEX_BITS;
-        let slot = self.slots.get_mut(index)?;
-        if slot.generation != generation {
-            return None;
-        }
-        let free_index = u16::try_from(index).ok()?;
-        let buffer = slot.buffer.take()?;
-        self.free.push(free_index);
-        Some(buffer)
-    }
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-struct NetRuntimeStateCookie(NonZeroUsize);
-
-impl NetRuntimeStateCookie {
-    fn from_state(state: &mut NetRuntimeState) -> Self {
-        let raw = state as *mut NetRuntimeState as usize;
-        let Some(raw) = NonZeroUsize::new(raw) else {
-            unreachable!("boxed runtime state addresses are non-null");
-        };
-        Self(raw)
-    }
-
-    fn from_raw(raw: u64) -> Option<Self> {
-        let raw = usize::try_from(raw).ok()?;
-        NonZeroUsize::new(raw).map(Self)
-    }
-
-    fn as_raw(self) -> u64 {
-        self.0.get() as u64
-    }
-
-    fn with_state<R>(self, f: impl FnOnce(&NetRuntimeState) -> R) -> R {
-        let ptr = self.0.get() as *const NetRuntimeState;
-        // SAFETY: NetRuntimeStateCookie values are created from the Box stored
-        // in NetdevPortAdapter::runtime_state during start(). The box keeps the
-        // pointee stable until the driver is stopped and the runtime table is no
-        // longer a valid callback target.
-        unsafe { f(&*ptr) }
     }
 }
 
@@ -1000,13 +940,11 @@ struct NetdevPortAdapter {
     callbacks: CallbackOwner,
     registration: AbiNetPortRegistration,
     driver_name: &'static str,
-    runtime_state: PoisonLock<Option<Box<NetRuntimeState>>>,
+    runtime_state: PoisonLock<Option<Arc<NetRuntimeState>>>,
     max_tx_segments: NonZeroU16,
     dma_mappings: Arc<NetPacketDmaMappings>,
 }
 
-unsafe impl Send for NetdevPortAdapter {}
-unsafe impl Sync for NetdevPortAdapter {}
 
 impl NetdevPortAdapter {
     fn new(
