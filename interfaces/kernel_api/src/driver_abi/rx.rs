@@ -336,7 +336,7 @@ mod tests {
             return AbiError::DeviceBusy as i32;
         }
         // SAFETY: CPU/completed owners lend their sole initialized wire slot.
-        if unsafe { AbiRxLease::take(lease) }.is_none() {
+        if core::mem::take(unsafe { &mut *lease }).lease_id().is_none() {
             return AbiError::DeviceNotFound as i32;
         }
         runtime.outstanding.set(false);
@@ -352,7 +352,7 @@ mod tests {
         // SAFETY: this callback's Runtime remains retained by the test.
         let runtime = unsafe { &*(cookie as *const Runtime) };
         // SAFETY: a completed owner lends its sole initialized wire slot.
-        if unsafe { AbiRxLease::take(lease) }.is_none() {
+        if core::mem::take(unsafe { &mut *lease }).lease_id().is_none() {
             return AbiError::DeviceNotFound as i32;
         }
         runtime.outstanding.set(false);

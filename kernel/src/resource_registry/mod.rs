@@ -1779,9 +1779,10 @@ mod tests {
         if submission.is_null() {
             return AbiErrorCode::InvalidParam as i32;
         }
+        // SAFETY: the host lends its live, aligned submission until this fixture returns.
         let submission = unsafe { &*submission };
         // SAFETY: this ABI fixture retains the initialized segment slice through the callback.
-        let Some(_segments) = (unsafe { submission.segments() }) else {
+        let Some(_segments) = (unsafe { submission.borrow() }) else {
             return AbiErrorCode::InvalidParam as i32;
         };
         AbiErrorCode::Success as i32

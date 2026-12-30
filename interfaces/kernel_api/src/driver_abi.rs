@@ -997,7 +997,10 @@ impl AbiNetTxSegment {
     }
 
     pub const fn is_valid(self) -> bool {
-        !self.cpu_ptr.is_null() && self.device_addr != 0 && self.len != 0
+        !self.cpu_ptr.is_null()
+            && self.device_addr != 0
+            && self.len != 0
+            && self.len <= isize::MAX as usize
     }
 }
 
@@ -1051,7 +1054,11 @@ pub struct AbiNetTxSegments<'a> {
 
 impl<'a> AbiNetTxSegments<'a> {
     pub fn new(segments: &'a [AbiNetTxSegment]) -> Option<Self> {
-        if segments.is_empty() || segments.iter().any(|segment| !segment.is_valid()) {
+        if segments.is_empty()
+            || segments.iter().any(|segment| {
+                !segment.is_valid() || segment.cpu_ptr.addr().checked_add(segment.len).is_none()
+            })
+        {
             return None;
         }
         Some(Self { segments })
@@ -1103,8 +1110,58 @@ impl AbiNetTxSubmission {
             segments_len: segments.len(),
         })
     }
+    /// Borrow one submission during its synchronous host callback.
+    ///
+    /// # Safety
+    /// The host must retain the initialized descriptor array and the frozen
+    /// byte ranges it describes, with valid provenance for this entire borrow.
+    /// Copying the wire capsule does not extend the lifetime of either.
+    pub unsafe fn borrow(&self) -> Option<BorrowedNetTx<'_>> {
+        let lease_id = crate::service::netdev::TxLeaseId::new(self.lease_id)?;
+        let size = self
+            .segments_len
+            .checked_mul(core::mem::size_of::<AbiNetTxSegment>())?;
+        if self.segments_ptr.is_null()
+            || !self.segments_ptr.is_aligned()
+            || size == 0
+            || size > isize::MAX as usize
+            || self.segments_ptr.addr().checked_add(size).is_none()
+        {
+            return None;
+        }
+        // SAFETY: the callback retains the immutable descriptor array. The
+        // size and alignment checks precede formation of the borrowed slice.
+        let descriptors =
+            unsafe { core::slice::from_raw_parts(self.segments_ptr, self.segments_len) };
+        Some(BorrowedNetTx {
+            lease_id,
+            segments: AbiNetTxSegments::new(descriptors)?,
+        })
+    }
+}
 
+/// Descriptor geometry alone does not authorize reading the packet bytes.
+/// Only the callback borrow carries the host's immutable storage guarantee.
+pub struct BorrowedNetTx<'a> {
+    lease_id: crate::service::netdev::TxLeaseId,
+    segments: AbiNetTxSegments<'a>,
+}
 
+impl<'a> BorrowedNetTx<'a> {
+    pub const fn lease_id(&self) -> crate::service::netdev::TxLeaseId {
+        self.lease_id
+    }
+
+    pub const fn segments(&self) -> AbiNetTxSegments<'a> {
+        self.segments
+    }
+
+    pub fn first_bytes(&self) -> &'a [u8] {
+        let first = self.segments.first();
+        // SAFETY: the private constructor borrows frozen bytes for the
+        // descriptor lifetime and bounds the first nonempty segment.
+        unsafe { core::slice::from_raw_parts(first.cpu_ptr(), first.len().get()) }
+    }
 }
 
 #[cfg(test)]
@@ -1190,22 +1247,29 @@ mod tests {
         assert!(AbiNetTxSegments::new(&zero_device).is_none());
         assert!(AbiNetTxSegments::new(&zero_len).is_none());
 
+        let overflowing = [AbiNetTxSegment {
+            cpu_ptr: core::ptr::without_provenance(usize::MAX),
+            device_addr: 0x1000,
+            len: 2,
+        }];
+        assert!(AbiNetTxSegments::new(&overflowing).is_none());
+
         let raw_invalid = AbiNetTxSubmission {
             lease_id: 7,
             segments_ptr: zero_len.as_ptr(),
             segments_len: zero_len.len(),
         };
         // SAFETY: zero_len is retained and initialized for this observation.
-        assert!(unsafe { raw_invalid.segments() }.is_none());
+        assert!(unsafe { raw_invalid.borrow() }.is_none());
 
         let valid_segments = [valid];
         let lease_id = crate::service::netdev::TxLeaseId::new(9).expect("non-zero lease");
         let submission =
             AbiNetTxSubmission::new(lease_id, &valid_segments).expect("valid ABI submission");
-        assert_eq!(submission.lease_id(), Some(lease_id));
         // SAFETY: valid_segments remains live and immutable during the borrow.
-        let borrowed = unsafe { submission.segments() }.expect("validated segments");
-        assert_eq!(borrowed.count(), 1);
+        let borrowed = unsafe { submission.borrow() }.expect("validated segments");
+        assert_eq!(borrowed.lease_id(), lease_id);
+        assert_eq!(borrowed.segments().count(), 1);
     }
 
     #[test]
@@ -1239,10 +1303,12 @@ mod tests {
         let submission =
             AbiNetTxSubmission::new(lease_id, &segments).expect("fragmented submission");
         // SAFETY: the exact segments slice is retained throughout the observation.
-        let submitted = unsafe { submission.segments() }.expect("validated submission segments");
-        assert_eq!(submitted.first().cpu_ptr(), FIRST.as_ptr());
+        let submitted = unsafe { submission.borrow() }.expect("validated submission segments");
+        assert_eq!(submitted.first_bytes(), FIRST);
+        assert_eq!(submitted.first_bytes().as_ptr(), FIRST.as_ptr());
         assert_eq!(
             submitted
+                .segments()
                 .get(1)
                 .expect("second submitted segment")
                 .device_addr(),
@@ -1331,8 +1397,6 @@ impl AbiRxLease {
             Some(self.region)
         }
     }
-
-
 }
 
 #[repr(transparent)]
