@@ -18,13 +18,13 @@ use crate::{Mutex, WakerSlot};
 /// ISR safe: callers must defer interrupt delivery before accessing the set.
 #[derive(Debug)]
 pub struct BroadcastEvent {
-    listeners: Mutex<Vec<Arc<Receipt>>>,
+    listeners: Mutex<Listeners>,
 }
 
 impl BroadcastEvent {
     pub const fn new() -> Self {
         Self {
-            listeners: Mutex::new(Vec::new()),
+            listeners: Mutex::new(Listeners::new()),
         }
     }
 
@@ -41,11 +41,8 @@ impl BroadcastEvent {
     /// wakers after releasing it. Listeners registered by callbacks belong to
     /// the next delivery. Hardware event data must be published before this call.
     pub fn notify(&self) {
-        let listeners = {
-            let mut registered = self.listeners.lock();
-            core::mem::take(&mut *registered)
-        };
-        for receipt in listeners {
+        let (first, others) = self.listeners.lock().detach();
+        for receipt in first.into_iter().chain(others) {
             receipt.received.store(true, Ordering::Release);
             receipt.waker.wake();
         }
@@ -58,16 +55,7 @@ impl BroadcastEvent {
     }
 
     fn cancel(&self, receipt: &Arc<Receipt>) {
-        let retired = {
-            let mut registered = self.listeners.lock();
-            registered
-                .iter()
-                .position(|entry| Arc::ptr_eq(entry, receipt))
-                .map(|index| registered.swap_remove(index))
-        };
-        // Releasing wakers can execute RawWaker destructors. Never do that
-        // while the registration lock owns mutation authority.
-        drop(retired);
+        self.listeners.lock().remove(receipt);
         receipt.waker.clear();
     }
 }
@@ -102,12 +90,8 @@ impl Future for EventListener<'_> {
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
         if matches!(self.state, ListenerState::Unregistered) {
-            let receipt = Arc::new(Receipt {
-                received: AtomicBool::new(false),
-                waker: WakerSlot::new(),
-            });
+            let receipt = self.event.listeners.lock().register();
             receipt.waker.register(context.waker());
-            self.event.listeners.lock().push(Arc::clone(&receipt));
             self.state = ListenerState::Waiting(receipt);
         } else if let ListenerState::Waiting(receipt) = &self.state {
             receipt.waker.register(context.waker());
