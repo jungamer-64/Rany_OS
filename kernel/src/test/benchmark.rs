@@ -2,6 +2,8 @@
 // src/test/benchmark.rs - Performance Benchmarks
 // ============================================================================
 
+#![forbid(unsafe_code)]
+
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -30,6 +32,7 @@ use crate::net::runtime::NetRuntimeHandle;
 use crate::net::runtime::manager::NetIfId;
 use crate::net::types::InterfaceScope;
 use crate::sync::PoisonLock;
+use crate::time::rdtsc_unserialized;
 
 const NETWORK_PATH_ITERATIONS: usize = 128;
 const NETWORK_PATH_REPETITIONS: usize = 5;
@@ -326,30 +329,6 @@ impl NetPortControl for BenchmarkPort {
     }
 }
 
-/// Simple cycle counter for benchmarking
-#[inline(always)]
-fn rdtsc() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let lo: u32;
-        let hi: u32;
-        core::arch::asm!(
-            "rdtsc",
-            out("eax") lo,
-            out("edx") hi,
-            options(nostack, preserves_flags)
-        );
-        ((hi as u64) << 32) | (lo as u64)
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        // Fallback for non-x86_64
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    }
-}
-
 fn internet_checksum(mut bytes: impl Iterator<Item = u8>) -> u16 {
     let mut sum = 0u32;
     // LOOP_PROOF: mode=condition; reason=The descriptor-backed byte iterator is finite and each iteration consumes up to two bytes.;
@@ -640,7 +619,7 @@ fn measure_rx_burst<'a>(
 ) -> Result<(u64, bool), &'static str> {
     let mut expected = ArrayVec::<_, NETWORK_PATH_MAX_BURST>::new();
     let mut received = ArrayVec::<_, NETWORK_PATH_MAX_BURST>::new();
-    let start = rdtsc();
+    let start = rdtsc_unserialized();
     for frame in frames.clone() {
         expected.push(
             state
@@ -655,7 +634,7 @@ fn measure_rx_burst<'a>(
             received.push(packet);
         }
     }
-    let elapsed = rdtsc().saturating_sub(start);
+    let elapsed = rdtsc_unserialized().saturating_sub(start);
     let verified = received.len() == expected.len()
         && received
             .iter()
@@ -1271,9 +1250,9 @@ async fn benchmark_network_paths() -> Result<(), &'static str> {
                     let mut tx_cycles = ArrayVec::new();
                     let tx_result = run_tx_measurement(&state, async {
                         for first in (0..NETWORK_PATH_ITERATIONS).step_by(burst) {
-                            let start = rdtsc();
+                            let start = rdtsc_unserialized();
                             tx_burst((first + 1) as u32).await?;
-                            tx_cycles.push(rdtsc().saturating_sub(start));
+                            tx_cycles.push(rdtsc_unserialized().saturating_sub(start));
                         }
                         Ok(())
                     }).await;
@@ -1330,9 +1309,9 @@ fn bench_network() {
     };
 
     for _ in 0..ITERATIONS {
-        let start = rdtsc();
+        let start = rdtsc_unserialized();
         let frame = EthernetFrame::parse(&frame_data);
-        let end = rdtsc();
+        let end = rdtsc_unserialized();
         eth_parse.record(end - start);
         core::hint::black_box(frame);
     }
@@ -1352,9 +1331,9 @@ fn bench_network() {
     };
 
     for _ in 0..ITERATIONS {
-        let start = rdtsc();
+        let start = rdtsc_unserialized();
         let header = Ipv4Header::parse_prefix(&packet_data, packet_data.len());
-        let end = rdtsc();
+        let end = rdtsc_unserialized();
         ip_parse.record(end - start);
         core::hint::black_box(header);
     }
@@ -1366,9 +1345,9 @@ fn bench_network() {
     let mac2 = MacAddress::from_octets(0x00, 0x11, 0x22, 0x33, 0x44, 0x56);
 
     for _ in 0..ITERATIONS {
-        let start = rdtsc();
+        let start = rdtsc_unserialized();
         let equal = mac1 == mac2;
-        let end = rdtsc();
+        let end = rdtsc_unserialized();
         mac_cmp.record(end - start);
         core::hint::black_box(equal);
     }
@@ -1391,13 +1370,13 @@ fn bench_network() {
         .kernel_heap_allocations;
     let mut backing_identity_preserved = true;
     for _ in 0..ITERATIONS {
-        let start = rdtsc();
+        let start = rdtsc_unserialized();
         let payload =
             PacketPayload::try_single(packet).expect("benchmark packet remains a non-empty owner");
         let mut segments = payload.into_segments();
         packet = segments.next().expect("single payload returns one owner");
         backing_identity_preserved &= packet.as_ptr() == backing;
-        let end = rdtsc();
+        let end = rdtsc_unserialized();
         packet_handoff.record(end - start);
     }
     let pool_allocations_after = crate::net::datapath::mempool::net_mempool()
