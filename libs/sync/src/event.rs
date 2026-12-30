@@ -14,6 +14,82 @@ use core::task::{Context, Poll};
 
 use crate::{Mutex, WakerSlot};
 
+/// A single IRQ forwarder can rearm without growing a list. The detached
+/// batch and its waiting futures retain their own references until both
+/// delivery and cancellation are finished.
+#[derive(Debug)]
+struct Listeners {
+    first: First,
+    others: Vec<Arc<Receipt>>,
+}
+
+#[derive(Debug)]
+enum First {
+    Empty,
+    Waiting(Arc<Receipt>),
+    Retired(Arc<Receipt>),
+}
+
+impl Listeners {
+    const fn new() -> Self {
+        Self {
+            first: First::Empty,
+            others: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.others.len() + usize::from(matches!(self.first, First::Waiting(_)))
+    }
+
+    fn register(&mut self) -> Arc<Receipt> {
+        let receipt = match &mut self.first {
+            First::Waiting(_) => {
+                let receipt = Arc::new(Receipt::new());
+                self.others.push(Arc::clone(&receipt));
+                return receipt;
+            }
+            First::Retired(retired) => {
+                // A dequeued callback may still arrive. Only exclusive storage
+                // can lose its old notification and become a new receipt.
+                if let Some(idle) = Arc::get_mut(retired) {
+                    *idle = Receipt::new();
+                    Arc::clone(retired)
+                } else {
+                    Arc::new(Receipt::new())
+                }
+            }
+            First::Empty => Arc::new(Receipt::new()),
+        };
+        self.first = First::Waiting(Arc::clone(&receipt));
+        receipt
+    }
+
+    fn detach(&mut self) -> (Option<Arc<Receipt>>, Vec<Arc<Receipt>>) {
+        let first = if let First::Waiting(receipt) = &self.first {
+            let delivery = Arc::clone(receipt);
+            self.first = First::Retired(Arc::clone(receipt));
+            Some(delivery)
+        } else {
+            None
+        };
+        (first, core::mem::take(&mut self.others))
+    }
+
+    fn remove(&mut self, receipt: &Arc<Receipt>) {
+        // The caller still holds the receipt and clears its waker after unlock.
+        if matches!(&self.first, First::Waiting(active) if Arc::ptr_eq(active, receipt)) {
+            self.first = First::Retired(Arc::clone(receipt));
+        } else if let Some(index) = self
+            .others
+            .iter()
+            .position(|entry| Arc::ptr_eq(entry, receipt))
+        {
+            self.others.swap_remove(index);
+        }
+    }
+}
+
 /// Ordinary-context broadcast event. Neither registration nor notification is
 /// ISR safe: callers must defer interrupt delivery before accessing the set.
 #[derive(Debug)]
@@ -72,6 +148,15 @@ struct Receipt {
     waker: WakerSlot,
 }
 
+impl Receipt {
+    fn new() -> Self {
+        Self {
+            received: AtomicBool::new(false),
+            waker: WakerSlot::new(),
+        }
+    }
+}
+
 enum ListenerState {
     Unregistered,
     Waiting(Arc<Receipt>),
@@ -91,9 +176,11 @@ impl Future for EventListener<'_> {
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
         if matches!(self.state, ListenerState::Unregistered) {
             let receipt = self.event.listeners.lock().register();
-            receipt.waker.register(context.waker());
             self.state = ListenerState::Waiting(receipt);
-        } else if let ListenerState::Waiting(receipt) = &self.state {
+        }
+        if let ListenerState::Waiting(receipt) = &self.state {
+            // A notification between publication and registration is retained
+            // by the receipt. Waker cloning can reenter the event after unlock.
             receipt.waker.register(context.waker());
         }
 
@@ -169,6 +256,30 @@ mod tests {
         assert!(Pin::new(&mut later).poll(&mut context).is_pending());
         drop(later);
         assert_eq!(event.listener_count(), 0);
+    }
+
+    #[test]
+    fn repeated_delivery_keeps_unconsumed_receipts_and_broadcasts_independent() {
+        let event = BroadcastEvent::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut late = event.listen();
+        assert!(Pin::new(&mut late).poll(&mut cx).is_pending());
+        event.notify();
+        assert_eq!(event.listener_count(), 0);
+        for _ in 0..32 {
+            let mut first = event.listen();
+            let mut other = event.listen();
+            assert!(Pin::new(&mut first).poll(&mut cx).is_pending());
+            assert!(Pin::new(&mut other).poll(&mut cx).is_pending());
+            assert_eq!(event.listener_count(), 2);
+            event.notify();
+            assert!(Pin::new(&mut other).poll(&mut cx).is_ready());
+            assert!(Pin::new(&mut first).poll(&mut cx).is_ready());
+        }
+        let mut next = event.listen();
+        assert!(Pin::new(&mut next).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut late).poll(&mut cx).is_ready());
+        assert!(Pin::new(&mut next).poll(&mut cx).is_pending());
     }
 
     #[test]
