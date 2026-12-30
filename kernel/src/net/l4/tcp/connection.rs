@@ -138,8 +138,8 @@ impl TcpDialDispatchFuture {
 impl Future for TcpDialDispatchFuture {
     type Output = Result<TcpConnection, TcpError>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.as_mut().get_unchecked_mut() };
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
         let runtime = this.runtime;
         let local = this.local;
         let remote = this.remote;
@@ -191,8 +191,8 @@ impl TcpAcceptorBindDispatchFuture {
 impl Future for TcpAcceptorBindDispatchFuture {
     type Output = Result<TcpAcceptor, TcpError>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.as_mut().get_unchecked_mut() };
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
         let runtime = this.runtime;
         let addr = this.addr;
         let scope = this.scope;
