@@ -12,8 +12,10 @@ use alloc::vec::Vec;
 /// quarantinable until metadata admission succeeds. No leaf contains a DMA data
 /// address until this value is consumed by commit under the paging lock.
 pub(super) struct PreparedDmaRange<'a> {
-    pub(super) leaves: Vec<PreparedLeaf>,
-    pub(super) scopes: Vec<PageTableScope<'a>>,
+    pub(super) first: PreparedLeaf,
+    pub(super) path: TablePath<'a>,
+    pub(super) more_leaves: Vec<PreparedLeaf>,
+    pub(super) more_scopes: Vec<PageTableScope<'a>>,
 }
 pub(super) struct PreparedLeaf {
     pub(super) table: *mut SlPte,
@@ -34,10 +36,10 @@ impl PreparedDmaRange<'_> {
         read: bool,
         write: bool,
     ) {
-        for scope in self.scopes {
+        for scope in self.path.into_iter().chain(self.more_scopes) {
             scope.commit();
         }
-        for leaf in self.leaves {
+        for leaf in core::iter::once(self.first).chain(self.more_leaves) {
             for offset in 0..leaf.count {
                 let phys = leaf.phys + offset as u64 * 4096;
                 let entry = match format {

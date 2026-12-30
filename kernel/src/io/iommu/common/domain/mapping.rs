@@ -15,70 +15,8 @@ impl IommuDomain {
         phys: u64,
         size: u64,
     ) -> Result<PreparedDmaRange<'_>, IommuError> {
-        let bound = super::leaf_walk::retirement_table_bound(iova, size, self.page_table_levels())?;
         self.reserve_range_retirement(iova, size)?;
-        let mut prepared = PreparedDmaRange {
-            leaves: Vec::new(),
-            scopes: Vec::new(),
-        };
-        prepared
-            .leaves
-            .try_reserve_exact(bound)
-            .map_err(|_| IommuError::MetadataAllocation)?;
-        prepared
-            .scopes
-            .try_reserve_exact(bound)
-            .map_err(|_| IommuError::MetadataAllocation)?;
-        let mut current_iova = iova;
-        let mut current_phys = phys;
-        let mut remaining = size;
-        // LOOP_PROOF: mode=condition; reason=Each prepared leaf run consumes a positive aligned extent and any admission or conflict failure returns before leaf publication.;
-        while remaining > 0 {
-            let level = if self.can_use_1gb_page(current_iova, current_phys, remaining) {
-                3
-            } else if self.can_use_2mb_page(current_iova, current_phys, remaining) {
-                2
-            } else {
-                1
-            };
-            let index = Self::level_index(current_iova, level);
-            let count = if level == 1 {
-                core::cmp::min(remaining / 4096, (PT_ENTRIES - index) as u64) as usize
-            } else {
-                1
-            };
-            // SAFETY: paging_lock retains every parent through prepared drop or commit.
-            let (table, table_phys, mut scopes, scope_count) =
-                unsafe { self.ensure_table_path_to_level(current_iova, level)? };
-            // Retain all new scopes before any fallible conflict check so failure
-            // clears their parents while the prepared storage is still alive.
-            for scope in scopes.iter_mut().take(scope_count).filter_map(Option::take) {
-                assert!(
-                    prepared.scopes.len() < prepared.scopes.capacity(),
-                    "table window bound admits every scope"
-                );
-                prepared.scopes.push(scope);
-            }
-            // SAFETY: the retained table has PT_ENTRIES entries; this check publishes nothing.
-            unsafe { Self::check_pt_no_conflicts(table, index, count)? };
-            prepared.leaves.push(PreparedLeaf {
-                table,
-                table_phys,
-                index,
-                count,
-                level,
-                phys: current_phys,
-            });
-            let bytes = if level == 1 {
-                count as u64 * 4096
-            } else {
-                1u64 << Self::level_shift(level)
-            };
-            current_iova += bytes;
-            current_phys += bytes;
-            remaining -= bytes;
-        }
-        Ok(prepared)
+        self.prepare_leaf_runs(iova, phys, size)
     }
 
     /// Unmap a DMA region
