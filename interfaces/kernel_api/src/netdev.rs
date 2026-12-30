@@ -276,6 +276,16 @@ impl<'a> TxPacketSubmission<'a> {
     pub unsafe fn new(lease_id: TxLeaseId, regions: &'a [PacketDmaRegion]) -> Option<Self> {
         (!regions.is_empty()).then_some(Self { lease_id, regions })
     }
+    /// Read the frozen, initialized segments for the duration of this offer.
+    pub fn chunks(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.regions.iter().map(|region| {
+            // SAFETY: construction requires frozen or consumed CPU ownership
+            // and TX grants read access only. Each counted region retains its
+            // entire initialized range even through synchronous completion.
+            unsafe { core::slice::from_raw_parts(region.cpu_ptr(), region.len().get()) }
+        })
+    }
+
     pub const fn lease_id(&self) -> TxLeaseId {
         self.lease_id
     }
@@ -411,6 +421,34 @@ impl RxBuffer {
         &self.region
     }
 
+    /// Write an entire software-received frame directly into its leased slot.
+    ///
+    /// # Errors
+    /// A mismatched length or insufficient capacity returns the unchanged lease.
+    pub fn receive(
+        self,
+        bytes: &[u8],
+        meta: NetRxMeta,
+    ) -> Result<ReceivedPacket, RxCompletionError> {
+        if bytes.len() != meta.layout().frame_len().get() || bytes.len() > self.region.len().get() {
+            return Err(RxCompletionError {
+                cause: crate::resource::net::PacketWindowError::OutOfBounds,
+                buffer: self,
+            });
+        }
+        // SAFETY: the empty packet grants exclusive access to the writable
+        // partition. No safe slice can alias it. The length check covers
+        // the entire write and publication occurs only after the copy.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.region.cpu_ptr().cast_mut(),
+                bytes.len(),
+            );
+            self.complete(meta)
+        }
+    }
+
     /// Complete a device write without initializing or exposing the unused tail.
     ///
     /// # Safety
@@ -440,8 +478,7 @@ impl RxBuffer {
     }
 }
 
-/// Completed DMA with an invalid reported frame bound. Hardware access has
-/// ended, but publication did not consume or change the buffer owner.
+/// The frame bound was rejected. The buffer is CPU-owned and reusable.
 #[derive(Debug)]
 pub struct RxCompletionError {
     cause: crate::resource::net::PacketWindowError,
@@ -630,16 +667,40 @@ impl core::fmt::Debug for NetPortRuntimeHandle {
 /// retained leased region and publication proves completion/initialization.
 /// Successful stop ends every access and callback; failure retains their owners.
 pub unsafe trait NetDevicePort: NetPortControl {
-    /// # Errors
+    /// # Safety
+    /// Submit only to the port that owns the published completion route.
+    /// Keep its leases until rejection, completion or confirmed shutdown.
     ///
-    /// Returns an error if the request is invalid or the receiver cannot accept the operation.
-    fn submit_tx_chain(
+    /// # Errors
+    /// Rejection leaves no hardware access or pending completion.
+    unsafe fn submit_tx_chain(
         &self,
         submission: TxPacketSubmission<'_>,
         meta: NetTxMeta,
     ) -> Result<(), &'static str>;
-
 }
+/// A CPU port can inspect initialized segments during the call. It cannot
+/// transfer ownership of the submission to a device.
+pub trait SoftwarePort: NetPortControl {
+    /// # Errors
+    /// Reject without completing the lease if the frame cannot be accepted.
+    fn transmit(&self, frame: &TxPacketSubmission<'_>, meta: NetTxMeta)
+    -> Result<(), &'static str>;
+}
+
+// SAFETY: the borrowed submission cannot be moved into a hardware driver.
+// Safe CPU access is limited to frozen slices during this visit, and RX
+// publication requires either initialized CPU bytes or an unsafe DMA proof.
+unsafe impl<P: SoftwarePort> NetDevicePort for P {
+    unsafe fn submit_tx_chain(
+        &self,
+        frame: TxPacketSubmission<'_>,
+        meta: NetTxMeta,
+    ) -> Result<(), &'static str> {
+        self.transmit(&frame, meta)
+    }
+}
+
 pub trait NetPortControl: Send + Sync {
     fn info(&self) -> NetDeviceInfo;
 
@@ -767,21 +828,22 @@ mod tests {
         stats: NetPortStats,
     }
 
-    // SAFETY: this metadata fixture performs no DMA and retains no callbacks.
+    impl SoftwarePort for FakePort {
+        fn transmit(
+            &self,
+            _submission: &TxPacketSubmission<'_>,
+            _meta: NetTxMeta,
+        ) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+
     impl NetPortControl for FakePort {
         fn info(&self) -> NetDeviceInfo {
             self.info
         }
 
         fn start(&self, _runtime: NetPortRuntimeHandle) -> Result<(), &'static str> {
-            Ok(())
-        }
-
-        fn submit_tx_chain(
-            &self,
-            _submission: TxPacketSubmission<'_>,
-            _meta: NetTxMeta,
-        ) -> Result<(), &'static str> {
             Ok(())
         }
 

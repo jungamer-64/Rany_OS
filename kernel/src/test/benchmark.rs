@@ -19,6 +19,7 @@ use kernel_api::service::netdev::{
     NetRxFrameLayout, NetRxMeta, NetTxMeta, PrimaryPortPolicy, ReceivedPacket, TxDeviceOutcome,
     TxPacketSubmission,
 };
+use kernel_api::service::netdev::{NetPortControl, SoftwarePort};
 
 use crate::net::l3::ipv4::Ipv4Address;
 use crate::net::l4::EndpointAddr;
@@ -162,24 +163,10 @@ impl BenchmarkPortState {
         let buffer = runtime
             .lease_rx_buffer()
             .ok_or("benchmark port could not lease an RX buffer")?;
-        let region = buffer.writable_region();
-        if frame.len() > region.len().get() {
-            return Err("benchmark RX frame exceeds DMA region");
-        }
-        // SAFETY: the runtime lease grants this benchmark driver exclusive
-        // write authority over the advertised region until completion.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                frame.as_ptr(),
-                region.cpu_ptr().cast_mut(),
-                frame.len(),
-            );
-        }
-        let device_addr = region.physical_address().as_u64();
-        // SAFETY: this CPU-only benchmark initialized exactly the validated
-        // frame prefix above. No device was given the lease or can write it.
-        let received = unsafe { buffer.complete(NetRxMeta::new(0, layout, 0)) }
-            .map_err(|_| "benchmark RX completion layout is invalid")?;
+        let device_addr = buffer.writable_region().physical_address().as_u64();
+        let received = buffer
+            .receive(frame, NetRxMeta::new(0, layout, 0))
+            .map_err(|_| "RX frame does not fit its layout or leased storage")?;
         Ok((device_addr, received))
     }
 
@@ -197,29 +184,15 @@ struct BenchmarkPort {
     measurement_peer: [u8; 6],
 }
 
-// SAFETY: this fixture performs no hardware access and holds no DMA authority after rejection or completion.
-impl NetPortControl for BenchmarkPort {
-    fn info(&self) -> NetDeviceInfo {
-        self.info
-    }
-
-    fn start(&self, runtime: NetPortRuntimeHandle) -> Result<(), &'static str> {
-        *self
-            .state
-            .runtime
-            .lock()
-            .map_err(|_| "benchmark port runtime lock poisoned")? = Some(runtime);
-        Ok(())
-    }
-
-    fn submit_tx_chain(
+impl SoftwarePort for BenchmarkPort {
+    fn transmit(
         &self,
-        submission: TxPacketSubmission<'_>,
+        submission: &TxPacketSubmission<'_>,
         _meta: NetTxMeta,
     ) -> Result<(), &'static str> {
         // Interface startup and address changes can queue control frames on
         // the same TX worker. Only the benchmark sends to this unicast peer.
-        let measured = tx_frame_bytes(&submission)
+        let measured = tx_frame_bytes(submission)
             .take(self.measurement_peer.len())
             .eq(self.measurement_peer);
         if measured {
@@ -231,7 +204,7 @@ impl NetPortControl for BenchmarkPort {
                 .pop_front();
             if let Some(expected) = expected_payload {
                 let payload_len = (expected.end - expected.start) as usize;
-                if !valid_benchmark_tcp_frame(&submission, payload_len) {
+                if !valid_benchmark_tcp_frame(submission, payload_len) {
                     self.state.tx_invalid_frames.fetch_add(1, Ordering::Relaxed);
                 }
                 let preserved = submission.regions().iter().any(|segment| {
@@ -290,6 +263,21 @@ impl NetPortControl for BenchmarkPort {
         if let Some((_, waiter)) = waiter {
             waiter.wake();
         }
+        Ok(())
+    }
+}
+
+impl NetPortControl for BenchmarkPort {
+    fn info(&self) -> NetDeviceInfo {
+        self.info
+    }
+
+    fn start(&self, runtime: NetPortRuntimeHandle) -> Result<(), &'static str> {
+        *self
+            .state
+            .runtime
+            .lock()
+            .map_err(|_| "benchmark port runtime lock poisoned")? = Some(runtime);
         Ok(())
     }
 
@@ -377,13 +365,7 @@ fn internet_checksum(mut bytes: impl Iterator<Item = u8>) -> u16 {
 }
 
 fn tx_frame_bytes<'a>(submission: &'a TxPacketSubmission<'_>) -> impl Iterator<Item = u8> + 'a {
-    submission.regions().iter().flat_map(|segment| {
-        // SAFETY: BenchmarkPort only reads these frozen regions before
-        // completing the lease. The iterator stays within the submission.
-        unsafe { core::slice::from_raw_parts(segment.cpu_ptr(), segment.len().get()) }
-            .iter()
-            .copied()
-    })
+    submission.chunks().flatten().copied()
 }
 
 /// Wire checks deliberately do not use the stack's parsers or checksum code.

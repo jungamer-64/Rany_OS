@@ -23,6 +23,7 @@ use kernel_api::service::netdev::{
     NetPortRuntimeHandle, NetPortStats, NetRxFrameLayout, NetRxMeta, NetTxMeta, PrimaryPortPolicy,
     TxDeviceOutcome, TxPacketSubmission,
 };
+use kernel_api::service::netdev::{NetPortControl, SoftwarePort};
 
 pub fn ethernet_owned_ipv4_payload_smoke() -> bool {
     use crate::net::l2::ethernet::{
@@ -469,23 +470,9 @@ impl QemuFakePortState {
         let buffer = runtime
             .lease_rx_buffer()
             .ok_or("fake port could not lease an RX buffer")?;
-        let region = buffer.writable_region();
-        if packet.len() > region.len().get() {
-            return Err("fake RX frame exceeds writable DMA region");
-        }
-        // SAFETY: the runtime lease grants this driver exclusive write authority
-        // over the advertised region until `complete` consumes the lease.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                packet.data().as_ptr(),
-                region.cpu_ptr().cast_mut(),
-                packet.len(),
-            );
-        }
-        // SAFETY: this CPU-only fixture initialized exactly the validated
-        // frame prefix above. No device was given the lease or can write it.
-        let received = unsafe { buffer.complete(NetRxMeta::new(0, layout, 0)) }
-            .map_err(|_| "fake RX completion layout is invalid")?;
+        let received = buffer
+            .receive(packet.data(), NetRxMeta::new(0, layout, 0))
+            .map_err(|_| "RX frame does not fit its layout or leased storage")?;
         runtime.submit_rx(received).map_err(|cause| cause.as_str())
     }
 }
@@ -495,24 +482,10 @@ struct QemuFakePort {
     info: NetDeviceInfo,
 }
 
-// SAFETY: this fixture performs no hardware access and holds no DMA authority after rejection or completion.
-impl NetPortControl for QemuFakePort {
-    fn info(&self) -> NetDeviceInfo {
-        self.info
-    }
-
-    fn start(&self, runtime: NetPortRuntimeHandle) -> Result<(), &'static str> {
-        *self
-            .state
-            .runtime
-            .lock()
-            .map_err(|_| "fake port runtime lock poisoned")? = Some(runtime);
-        Ok(())
-    }
-
-    fn submit_tx_chain(
+impl SoftwarePort for QemuFakePort {
+    fn transmit(
         &self,
-        submission: TxPacketSubmission<'_>,
+        submission: &TxPacketSubmission<'_>,
         _meta: NetTxMeta,
     ) -> Result<(), &'static str> {
         self.state.tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -525,6 +498,21 @@ impl NetPortControl for QemuFakePort {
         runtime
             .complete_tx_lease(submission.lease_id(), TxDeviceOutcome::Transmitted)
             .expect("accepted fake-port TX lease must complete exactly once");
+        Ok(())
+    }
+}
+
+impl NetPortControl for QemuFakePort {
+    fn info(&self) -> NetDeviceInfo {
+        self.info
+    }
+
+    fn start(&self, runtime: NetPortRuntimeHandle) -> Result<(), &'static str> {
+        *self
+            .state
+            .runtime
+            .lock()
+            .map_err(|_| "fake port runtime lock poisoned")? = Some(runtime);
         Ok(())
     }
 

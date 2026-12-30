@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering
 use core::task::Waker;
 use kernel_api::resource::net::{PacketByteCount, PacketPayload, PacketRef};
 use kernel_api::service::netdev::NetRxMeta;
+use kernel_api::service::netdev::{NetPortControl, SoftwarePort};
 
 struct WakeCounter(AtomicUsize);
 
@@ -90,22 +91,9 @@ impl FakeDriverState {
         let buffer = runtime
             .lease_rx_buffer()
             .ok_or("fake driver could not lease RX storage")?;
-        let region = buffer.writable_region();
-        if packet.len() > region.len().get() {
-            return Err("fake RX packet exceeds writable DMA region");
-        }
-        // SAFETY: the RX lease grants exclusive write access to the
-        // advertised region until completion consumes it.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                packet.data().as_ptr(),
-                region.cpu_ptr().cast_mut(),
-                packet.len(),
-            );
-        }
-        // SAFETY: the synchronous emulated device write above has finished.
-        let received =
-            unsafe { buffer.complete(meta) }.map_err(|_| "fake RX completion layout is invalid")?;
+        let received = buffer
+            .receive(packet.data(), meta)
+            .map_err(|_| "RX frame does not fit its layout or leased storage")?;
         runtime.submit_rx(received).map_err(|cause| cause.as_str())
     }
 }
@@ -185,7 +173,16 @@ fn fake_driver_with_stop_error(
     )
 }
 
-// SAFETY: this fixture performs no hardware access and holds no DMA authority after rejection or completion.
+impl SoftwarePort for FakeDriver {
+    fn transmit(
+        &self,
+        _submission: &TxPacketSubmission<'_>,
+        _meta: NetTxMeta,
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
+}
+
 impl NetPortControl for FakeDriver {
     fn info(&self) -> NetDeviceInfo {
         NetDeviceInfo {
@@ -221,14 +218,6 @@ impl NetPortControl for FakeDriver {
     fn bind(&self, if_id: u16) -> Result<(), &'static str> {
         self.state.bind_calls.fetch_add(1, Ordering::Relaxed);
         self.state.last_if_id.store(if_id, Ordering::Release);
-        Ok(())
-    }
-
-    fn submit_tx_chain(
-        &self,
-        _submission: TxPacketSubmission<'_>,
-        _meta: NetTxMeta,
-    ) -> Result<(), &'static str> {
         Ok(())
     }
 
@@ -760,7 +749,7 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
     let releases = Backings::default();
     let completed = || {
         let mut packet = releases.packet(DEVICE_PREFIX + FRAME_LEN);
-        let bytes = packet.data_mut();
+        let mut bytes = [0u8; DEVICE_PREFIX + FRAME_LEN];
         bytes[..DEVICE_PREFIX].fill(0xa5);
         let frame = &mut bytes[DEVICE_PREFIX..];
         frame[..6].fill(0xff);
@@ -777,8 +766,7 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
             layout,
             NET_RX_FLAG_IP_CSUM_VERIFIED | NET_RX_FLAG_L4_CSUM_VERIFIED,
         );
-        // SAFETY: the fixture initialized all reported bytes and has no device writer.
-        unsafe { buffer.complete(meta) }.expect("fixture RX completion")
+        buffer.receive(&bytes, meta).expect("fixture RX completion")
     };
     let take_frame = || {
         (0..NETWORK_EVENT_QUEUE_CAPACITY)

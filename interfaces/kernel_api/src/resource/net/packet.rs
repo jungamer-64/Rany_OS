@@ -1060,6 +1060,34 @@ mod tests {
     }
 
     #[test]
+    fn cpu_receive_retries_without_exposing_partial_data() {
+        use crate::netdev::{NetRxFrameLayout, NetRxMeta, RxBuffer};
+        let (packet, returns) = packet(16, 4);
+        let buffer = RxBuffer::try_from_empty_packet(packet).unwrap();
+        let meta = |n| {
+            NetRxMeta::new(
+                0,
+                NetRxFrameLayout::whole_payload(PacketByteCount::new(n).unwrap()).unwrap(),
+                0,
+            )
+        };
+        let too_long = buffer.receive(&[1; 13], meta(13)).unwrap_err();
+        let short = too_long
+            .into_buffer()
+            .receive(&[2; 3], meta(4))
+            .unwrap_err();
+        assert_eq!(returns.load(Ordering::SeqCst), 0);
+        let (packet, _) = short
+            .into_buffer()
+            .receive(b"rx!", meta(3))
+            .unwrap()
+            .into_parts();
+        assert_eq!(packet.data(), b"rx!");
+        drop(packet);
+        assert_eq!(returns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn invalid_rx_layout_returns_the_completed_buffer_for_corrected_publication() {
         use crate::netdev::{NetRxFrameLayout, NetRxMeta, RxBuffer};
         let (packet, returns) = packet(16, 4);

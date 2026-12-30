@@ -6,6 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicU64, Ordering};
+use kernel_api::service::netdev::NetPortControl;
 
 use crate::domain::DomainId;
 use crate::driver_domain::driver_domain_manager;
@@ -48,10 +49,10 @@ pub mod fs;
 pub mod ipc;
 pub(crate) mod mmio;
 pub mod net;
-pub mod packet_pool;
-pub(crate) mod tx;
 pub mod nvme;
+pub mod packet_pool;
 pub mod storage;
+pub(crate) mod tx;
 
 pub(crate) use dma::DmaCleanupStats;
 
@@ -1032,7 +1033,81 @@ impl NetdevPortAdapter {
     }
 }
 
-// SAFETY: the retained runtime and callback code owners outlive DMA; accepted routes complete only after device release and stop preserves failures.
+// SAFETY: registration retains the callback code and runtime through stop.
+// Published TX mappings outlive the ABI call and every accepted lease.
+// Failed quiescence retains the port and mappings for retry.
+unsafe impl NetDevicePort for NetdevPortAdapter {
+    unsafe fn submit_tx_chain(
+        &self,
+        submission: TxPacketSubmission<'_>,
+        meta: NetTxMeta,
+    ) -> Result<(), &'static str> {
+        let execution = self
+            .callbacks
+            .enter(crate::domain::registry::ResourceInvocation::Operation)
+            .map_err(|_| "network callback owner is not runnable")?;
+        // Submissions on different TX queues run concurrently; each builds
+        // its descriptors in its own bounded array.
+        let mut abi_segments = arrayvec::ArrayVec::<
+            AbiNetTxSegment,
+            { net_device_runtime::TX_FRAME_MAX_SEGMENTS },
+        >::new();
+        if submission.regions().len() > usize::from(self.max_tx_segments.get()) {
+            return Err("standalone netdev TX segment limit exceeded");
+        }
+        for segment in submission.regions() {
+            let device_addr = self
+                .dma_mappings
+                .map_region(segment, PacketDmaAccess::DeviceRead)
+                .map_err(|cause| {
+                    log::warn!("network packet DMA admission failed: {cause:?}");
+                    cause.as_str()
+                })?;
+            abi_segments
+                .try_push(
+                    AbiNetTxSegment::from_checked_parts(
+                        segment.cpu_ptr(),
+                        device_addr,
+                        segment.len(),
+                    )
+                    .ok_or("mapped packet range is not representable in the driver ABI")?,
+                )
+                .map_err(|_| "standalone netdev TX segment limit exceeded")?;
+        }
+        let abi_submission = AbiNetTxSubmission::new(submission.lease_id(), &abi_segments)
+            .ok_or("standalone netdev empty tx submission")?;
+        let abi_meta = AbiNetTxMeta {
+            queue_index: meta.queue_index.unwrap_or(0),
+            has_queue_index: meta.queue_index.is_some(),
+            has_vlan_tag: meta.vlan_tag.is_some(),
+            reserved0: 0,
+            flags: meta.flags,
+            vlan_tag: meta.vlan_tag.unwrap_or(0),
+            reserved1: 0,
+            checksum_start: meta.checksum_start.unwrap_or(0),
+            checksum_offset: meta.checksum_offset.unwrap_or(0),
+            gso_type: meta.gso.map_or(0, |gso| gso.kind() as u8),
+            reserved2: 0,
+            gso_size: meta.gso.map_or(0, |gso| gso.size().get()),
+        };
+        // SAFETY: the callback admission/code guard retains the registered
+        // opaque instance and every synchronous input/output borrow.
+        let status = unsafe {
+            (self.registration.submit_tx_chain)(self.registration.opaque, &abi_submission, abi_meta)
+        };
+        let panicked = execution
+            .and_then(crate::cpu::ExecutionContextGuard::leave)
+            .is_some_and(|context| context.caught_cell_panic);
+        // The device may have accepted the submission before the callback
+        // panicked. Keep its packet lease until completion or device stop.
+        if panicked || AbiErrorCode::from_raw(status).is_success() {
+            Ok(())
+        } else {
+            Err("standalone netdev tx failed")
+        }
+    }
+}
+
 impl NetPortControl for NetdevPortAdapter {
     fn posted_rx_slots(&self) -> u16 {
         self.registration.info.posted_rx_slots
@@ -1108,76 +1183,6 @@ impl NetPortControl for NetdevPortAdapter {
             Ok(())
         } else {
             Err("standalone netdev bind failed")
-        }
-    }
-
-    fn submit_tx_chain(
-        &self,
-        submission: TxPacketSubmission<'_>,
-        meta: NetTxMeta,
-    ) -> Result<(), &'static str> {
-        let execution = self
-            .callbacks
-            .enter(crate::domain::registry::ResourceInvocation::Operation)
-            .map_err(|_| "network callback owner is not runnable")?;
-        // Submissions on different TX queues run concurrently; each builds
-        // its descriptors in its own bounded array.
-        let mut abi_segments = arrayvec::ArrayVec::<
-            AbiNetTxSegment,
-            { net_device_runtime::TX_FRAME_MAX_SEGMENTS },
-        >::new();
-        if submission.regions().len() > usize::from(self.max_tx_segments.get()) {
-            return Err("standalone netdev TX segment limit exceeded");
-        }
-        for segment in submission.regions() {
-            let device_addr = self
-                .dma_mappings
-                .map_region(segment, PacketDmaAccess::DeviceRead)
-                .map_err(|cause| {
-                    log::warn!("network packet DMA admission failed: {cause:?}");
-                    cause.as_str()
-                })?;
-            abi_segments
-                .try_push(
-                    AbiNetTxSegment::from_checked_parts(
-                        segment.cpu_ptr(),
-                        device_addr,
-                        segment.len(),
-                    )
-                    .ok_or("mapped packet range is not representable in the driver ABI")?,
-                )
-                .map_err(|_| "standalone netdev TX segment limit exceeded")?;
-        }
-        let abi_submission = AbiNetTxSubmission::new(submission.lease_id(), &abi_segments)
-            .ok_or("standalone netdev empty tx submission")?;
-        let abi_meta = AbiNetTxMeta {
-            queue_index: meta.queue_index.unwrap_or(0),
-            has_queue_index: meta.queue_index.is_some(),
-            has_vlan_tag: meta.vlan_tag.is_some(),
-            reserved0: 0,
-            flags: meta.flags,
-            vlan_tag: meta.vlan_tag.unwrap_or(0),
-            reserved1: 0,
-            checksum_start: meta.checksum_start.unwrap_or(0),
-            checksum_offset: meta.checksum_offset.unwrap_or(0),
-            gso_type: meta.gso.map_or(0, |gso| gso.kind() as u8),
-            reserved2: 0,
-            gso_size: meta.gso.map_or(0, |gso| gso.size().get()),
-        };
-        // SAFETY: the callback admission/code guard retains the registered
-        // opaque instance and every synchronous input/output borrow.
-        let status = unsafe {
-            (self.registration.submit_tx_chain)(self.registration.opaque, &abi_submission, abi_meta)
-        };
-        let panicked = execution
-            .and_then(crate::cpu::ExecutionContextGuard::leave)
-            .is_some_and(|context| context.caught_cell_panic);
-        // The device may have accepted the submission before the callback
-        // panicked. Keep its packet lease until completion or device stop.
-        if panicked || AbiErrorCode::from_raw(status).is_success() {
-            Ok(())
-        } else {
-            Err("standalone netdev tx failed")
         }
     }
 
