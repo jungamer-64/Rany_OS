@@ -8,6 +8,11 @@ use crate::io::iommu::common::tables::PageTableScope;
 use crate::io::iommu::vendors::amd::tables::AmdPte;
 use alloc::vec::Vec;
 
+// Each descent may attach one new non-root table. Keep the first path
+// inline through metadata admission even if every level was missing.
+pub(super) type TablePath<'a> =
+    arrayvec::ArrayVec<PageTableScope<'a>, { super::MAX_PT_LEVELS as usize - 1 }>;
+
 /// Fully admitted leaf writes. Its scopes keep attached intermediate RAM
 /// quarantinable until metadata admission succeeds. No leaf contains a DMA data
 /// address until this value is consumed by commit under the paging lock.

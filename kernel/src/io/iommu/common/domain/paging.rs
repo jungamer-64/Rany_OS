@@ -2,6 +2,7 @@
 // kernel/src/io/iommu/common/domain/paging.rs
 // ============================================================================
 
+use super::leaf_walk::TablePath;
 use super::*;
 
 impl IommuDomain {
@@ -12,18 +13,17 @@ impl IommuDomain {
 
     /// Walk or create intermediate tables down to `target_level`.
     ///
-    /// Returns `(table_ptr, table_phys, newly_allocated_scopes, count)`.
+    /// Returns `(table_ptr, table_phys, newly_allocated_scopes)`.
     pub(super) unsafe fn ensure_table_path_to_level(
         &self,
         iova: u64,
         target_level: u8,
-    ) -> Result<(*mut SlPte, u64, [Option<PageTableScope<'_>>; 4], usize), IommuError> {
+    ) -> Result<(*mut SlPte, u64, TablePath<'_>), IommuError> {
         if target_level == 0 || target_level > self.page_table_levels() {
             return Err(IommuError::InvalidAddress);
         }
 
-        let mut scopes: [Option<PageTableScope>; 4] = core::array::from_fn(|_| None);
-        let mut scope_count = 0usize;
+        let mut scopes = TablePath::new();
 
         let mut table_ptr = self.page_table;
         let mut table_phys = self.root_table_phys();
@@ -46,11 +46,9 @@ impl IommuDomain {
             };
 
             if let Some(scope) = scope {
-                if scope_count >= scopes.len() {
-                    return Err(IommuError::HardwareError);
-                }
-                scopes[scope_count] = Some(scope);
-                scope_count += 1;
+                scopes
+                    .try_push(scope)
+                    .map_err(|_| IommuError::HardwareError)?;
             }
 
             table_ptr = next_ptr;
@@ -58,7 +56,7 @@ impl IommuDomain {
             level = next_level;
         }
 
-        Ok((table_ptr, table_phys, scopes, scope_count))
+        Ok((table_ptr, table_phys, scopes))
     }
 
     /// Walk existing tables down to `target_level` without allocating.

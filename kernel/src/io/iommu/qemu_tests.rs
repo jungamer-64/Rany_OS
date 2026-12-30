@@ -245,6 +245,25 @@ pub fn domain_depth_and_root_physical_address_smoke() -> bool {
             domain.unmap(second).expect("last small page retirement");
             assert_eq!(domain.mapped_size(), 0);
 
+            // Two base pages can share a leaf table or straddle its last entry.
+            let page = PAGE_SIZE_4K as u64;
+            for start in [iova, iova - page] {
+                domain
+                    .map(start, physical, 2 * page, true, false)
+                    .expect("admit both pages before publishing the range");
+                for offset in [0, page] {
+                    // SAFETY: this isolated domain owns both paths and the
+                    // backing remains live until both translations are removed.
+                    let (entry, level) =
+                        unsafe { observed_leaf(domain.page_table, levels, format, start + offset) }
+                            .expect("translated base page");
+                    assert_eq!(level, 1);
+                    assert_eq!(entry.phys_addr(), physical + offset);
+                }
+                assert_eq!(domain.unmap(start).expect("retire range").size, 2 * page);
+                assert_eq!(domain.mapped_size(), 0);
+            }
+
             let huge_size = 2 * 1024 * 1024;
             let mixed_size = huge_size + PAGE_SIZE_4K;
             let mixed = alloc_contiguous_frames_aligned(mixed_size / PAGE_SIZE_4K, huge_size)

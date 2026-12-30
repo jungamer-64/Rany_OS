@@ -4,7 +4,7 @@
 
 use super::*;
 
-use super::leaf_walk::{PreparedDmaRange, PreparedLeaf};
+use super::leaf_walk::{PreparedDmaRange, PreparedLeaf, TablePath};
 
 impl IommuDomain {
     /// Perform all fallible table and vector admission before publishing a leaf.
@@ -15,8 +15,77 @@ impl IommuDomain {
         phys: u64,
         size: u64,
     ) -> Result<PreparedDmaRange<'_>, IommuError> {
-        self.reserve_range_retirement(iova, size)?;
-        self.prepare_leaf_runs(iova, phys, size)
+        let bound = self.reserve_range_retirement(iova, size)?;
+        let (first, path, mut consumed) = self.prepare_run(iova, phys, size)?;
+        let mut prepared = PreparedDmaRange {
+            first,
+            path,
+            more_leaves: Vec::new(),
+            more_scopes: Vec::new(),
+        };
+        if consumed == size {
+            return Ok(prepared);
+        }
+
+        // Only a range crossing runs needs additional storage. The first
+        // path owns its attached tables throughout both fallible reservations.
+        prepared
+            .more_leaves
+            .try_reserve_exact(bound)
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        prepared
+            .more_scopes
+            .try_reserve_exact(bound)
+            .map_err(|_| IommuError::MetadataAllocation)?;
+        // LOOP_PROOF: mode=condition; reason=Each checked run covers a positive aligned extent of the remaining validated range. Failure rolls back the retained table paths before leaf publication.;
+        while consumed < size {
+            let (leaf, scopes, bytes) =
+                self.prepare_run(iova + consumed, phys + consumed, size - consumed)?;
+            assert!(prepared.more_scopes.capacity() - prepared.more_scopes.len() >= scopes.len());
+            prepared.more_scopes.extend(scopes);
+            prepared.more_leaves.push(leaf);
+            consumed += bytes;
+        }
+        Ok(prepared)
+    }
+
+    fn prepare_run(
+        &self,
+        iova: u64,
+        phys: u64,
+        remaining: u64,
+    ) -> Result<(PreparedLeaf, TablePath<'_>, u64), IommuError> {
+        let level = if self.can_use_1gb_page(iova, phys, remaining) {
+            3
+        } else if self.can_use_2mb_page(iova, phys, remaining) {
+            2
+        } else {
+            1
+        };
+        let index = Self::level_index(iova, level);
+        let count = if level == 1 {
+            core::cmp::min(remaining / 4096, (PT_ENTRIES - index) as u64) as usize
+        } else {
+            1
+        };
+        // SAFETY: the caller retains paging_lock through rollback or commit.
+        let (table, table_phys, scopes) = unsafe { self.ensure_table_path_to_level(iova, level)? };
+        // SAFETY: this run lies within the retained table. A conflict drops
+        // the new scopes while the rollback reservation is still held.
+        unsafe { Self::check_pt_no_conflicts(table, index, count)? };
+        let bytes = (count as u64) << Self::level_shift(level);
+        Ok((
+            PreparedLeaf {
+                table,
+                table_phys,
+                index,
+                count,
+                level,
+                phys,
+            },
+            scopes,
+            bytes,
+        ))
     }
 
     /// Unmap a DMA region
@@ -88,12 +157,17 @@ impl IommuDomain {
     /// Bound detached table owners by table windows, rather than leaf pages.
     /// A 1GiB range intersects 512 PT windows, one PD and one PDPT window.
     /// The root stays owned by the domain and is never queued here.
-    pub(super) fn reserve_range_retirement(&self, iova: u64, size: u64) -> Result<(), IommuError> {
+    pub(super) fn reserve_range_retirement(
+        &self,
+        iova: u64,
+        size: u64,
+    ) -> Result<usize, IommuError> {
         let count = super::leaf_walk::retirement_table_bound(iova, size, self.page_table_levels())?;
         self.pending_pt_release
             .lock()
             .map_err(|_| IommuError::Poisoned)?
-            .reserve(count)
+            .reserve(count)?;
+        Ok(count)
     }
 
     /// Validate every leaf before clearing any entry. The paging lock keeps
