@@ -99,6 +99,80 @@ pub struct TimerSignal {
     event: Arc<TimerEvent>,
 }
 
+impl TimerEvent {
+    fn quiet() -> Self {
+        Self {
+            state: AtomicU8::new(QUIET),
+            waker: WakerSlot::new(),
+        }
+    }
+}
+
+// Bound both the admission scan and idle storage per provider. This is a
+// retention budget, never a limit on live timers.
+const CACHED_EVENTS: usize = 16;
+
+/// Provider-local event storage. Each registration receives independent
+/// cancellation and notification endpoints, including after a cache hit.
+/// Dropping or replacing a cache entry cannot invalidate a live timer.
+pub struct TimerEventCache {
+    slots: [Option<Arc<TimerEvent>>; CACHED_EVENTS],
+    next: usize,
+}
+
+impl Default for TimerEventCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TimerEventCache {
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { None }; CACHED_EVENTS],
+            next: 0,
+        }
+    }
+
+    /// Prepare both endpoints before the provider publishes the deadline.
+    ///
+    /// # Errors
+    /// Returns `TimerError::MemoryExhausted` if no event is idle and the
+    /// allocator cannot supply one. Existing registrations remain valid.
+    pub fn register(&mut self) -> Result<(TimerRegistration, TimerSignal), TimerError> {
+        let event = self.acquire()?;
+        let signal = TimerSignal {
+            event: Arc::clone(&event),
+        };
+        Ok((
+            TimerRegistration {
+                backend: TimerBackend::Local(event),
+            },
+            signal,
+        ))
+    }
+
+    fn acquire(&mut self) -> Result<Arc<TimerEvent>, TimerError> {
+        for event in self.slots.iter_mut().flatten() {
+            // Cancellation is only a hint. Exclusive ownership also excludes
+            // a receipt clearing its waker and every dequeued delivery. Reset
+            // the entire slot because a late wake can leave a pending bit.
+            if event.state.load(Ordering::Relaxed) == CANCELLED
+                && let Some(idle) = Arc::get_mut(event)
+            {
+                *idle = TimerEvent::quiet();
+                return Ok(Arc::clone(event));
+            }
+        }
+
+        let event = Arc::try_new(TimerEvent::quiet()).map_err(|_| TimerError::MemoryExhausted)?;
+        // Rotate on misses so long-lived timers cannot pin all cache slots.
+        self.slots[self.next] = Some(Arc::clone(&event));
+        self.next = (self.next + 1) % CACHED_EVENTS;
+        Ok(event)
+    }
+}
+
 impl TimerRegistration {
     /// The ABI importer has validated that this receipt owns a provider timer.
     /// Cancellation stays with the paired provider callback and allocation.
@@ -357,7 +431,7 @@ mod tests {
 
     #[test]
     fn notification_bursts_are_consumed_once_and_cancel_does_not_retain_the_task() {
-        let (mut receipt, signal) = TimerRegistration::new().unwrap();
+        let (mut receipt, signal) = TimerEventCache::new().register().unwrap();
         let counter = Arc::new(CountWake(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&counter));
         let mut context = Context::from_waker(&waker);
@@ -381,9 +455,48 @@ mod tests {
     }
 
     #[test]
+    fn retired_delivery_cannot_notify_a_subsequent_waiter() {
+        let mut events = TimerEventCache::new();
+        let (receipt, delayed) = events.register().unwrap();
+        drop(receipt);
+        let (mut next, signal) = events.register().unwrap();
+        let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(Pin::new(&mut next).poll(&mut cx), Poll::Pending);
+        assert!(!delayed.notify(TimerOutcome::ClockExhausted));
+        assert_eq!(counter.0.load(Ordering::Relaxed), 0);
+        assert!(signal.notify(TimerOutcome::Tick));
+        assert_eq!(Pin::new(&mut next).poll(&mut cx), Poll::Ready(Ok(())));
+    }
+
+    #[test]
+    fn replacing_cached_storage_preserves_live_waits_and_unconsumed_ticks() {
+        let mut events = TimerEventCache::new();
+        let (mut waiting, delivery) = events.register().unwrap();
+        let (mut ready, completed) = events.register().unwrap();
+        assert!(completed.notify(TimerOutcome::Tick));
+        drop(completed);
+        let mut pending = alloc::vec::Vec::new();
+        for _ in 0..CACHED_EVENTS {
+            pending.push(events.register().unwrap());
+        }
+        drop(events);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(Pin::new(&mut ready).poll(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(Pin::new(&mut waiting).poll(&mut cx), Poll::Pending);
+        assert!(delivery.notify(TimerOutcome::Tick));
+        assert_eq!(Pin::new(&mut waiting).poll(&mut cx), Poll::Ready(Ok(())));
+        for (mut receipt, _) in pending {
+            assert_eq!(Pin::new(&mut receipt).poll(&mut cx), Poll::Pending);
+        }
+    }
+
+    #[test]
     fn registration_racing_delivery_preserves_exactly_one_tick() {
+        let mut events = TimerEventCache::new();
         for _ in 0..64 {
-            let (mut receipt, signal) = TimerRegistration::new().unwrap();
+            let (mut receipt, signal) = events.register().unwrap();
             let barrier = Barrier::new(2);
             let counter = Arc::new(CountWake(AtomicUsize::new(0)));
             let waker = Waker::from(counter);
@@ -406,8 +519,9 @@ mod tests {
 
     #[test]
     fn cancellation_racing_delivery_never_revives_the_receipt() {
+        let mut events = TimerEventCache::new();
         for _ in 0..64 {
-            let (mut receipt, signal) = TimerRegistration::new().unwrap();
+            let (mut receipt, signal) = events.register().unwrap();
             let barrier = Barrier::new(2);
             let counter = Arc::new(CountWake(AtomicUsize::new(0)));
             let waker = Waker::from(Arc::clone(&counter));

@@ -16,8 +16,8 @@ use core::cmp::Ordering as Compare;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use exorust_sync::PoisonLock;
 use kernel_api::service::time::{
-    TimeService, TimerError, TimerMode, TimerOutcome, TimerRegistration, TimerSchedule,
-    TimerServiceStats, TimerSignal,
+    TimeService, TimerError, TimerEventCache, TimerMode, TimerOutcome, TimerRegistration,
+    TimerSchedule, TimerServiceStats, TimerSignal,
 };
 
 const NANOS_PER_MILLI: u64 = 1_000_000;
@@ -52,6 +52,7 @@ impl Ord for TimerEntry {
 struct TimerRegistry {
     entries: BinaryHeap<TimerEntry>,
     next_order: u64,
+    events: TimerEventCache,
 }
 
 impl TimerRegistry {
@@ -59,6 +60,7 @@ impl TimerRegistry {
         Self {
             entries: BinaryHeap::new(),
             next_order: 0,
+            events: TimerEventCache::new(),
         }
     }
 
@@ -66,10 +68,9 @@ impl TimerRegistry {
         &mut self,
         deadline: u64,
         period: Option<u64>,
-        signal: TimerSignal,
-    ) -> Result<(), TimerError> {
-        // Retaining weak endpoints cannot run a task's RawWaker destructor under
-        // this lock. Delivery upgrades only after removing the endpoint.
+    ) -> Result<TimerRegistration, TimerError> {
+        // Remove cancelled endpoints before looking for exclusive storage.
+        // The cancelling receipt owns waker cleanup outside this lock.
         self.entries.retain(|entry| entry.signal.is_retained());
         let next_order = self
             .next_order
@@ -78,6 +79,7 @@ impl TimerRegistry {
         self.entries
             .try_reserve(1)
             .map_err(|_| TimerError::MemoryExhausted)?;
+        let (receipt, signal) = self.events.register()?;
         self.entries.push(TimerEntry {
             deadline,
             order: self.next_order,
@@ -85,7 +87,7 @@ impl TimerRegistry {
             signal,
         });
         self.next_order = next_order;
-        Ok(())
+        Ok(receipt)
     }
 
     fn take_due(&mut self, now: u64) -> Option<(TimerSignal, TimerOutcome)> {
@@ -198,15 +200,10 @@ impl TimeService for TimeManagement {
                 )
             }
         };
-        let (receipt, signal) = TimerRegistration::new()?;
-        let admission = self
-            .timers
+        self.timers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(deadline, period, signal);
-        // Failure drops the receipt after the registry guard has released.
-        admission?;
-        Ok(receipt)
+            .insert(deadline, period)
     }
 
     fn current_tick_ms(&self) -> u64 {
@@ -385,6 +382,28 @@ mod tests {
         let mut early = time.register_timer(TimerSchedule::At(2)).unwrap();
         time.process_pending_wakers();
         take_tick(&mut early, &new_waker);
+    }
+
+    #[test]
+    fn cancelled_and_fired_deadlines_do_not_follow_reused_storage() {
+        let time = TimeManagement::new();
+        let (count, waker) = count_waker();
+        for expected in 0..64 {
+            let now = time.current_tick_ms();
+            let mut cancelled = time.register_timer(TimerSchedule::At(now)).unwrap();
+            arm(&mut cancelled, &waker);
+            drop(cancelled);
+            let mut next = time.register_timer(TimerSchedule::At(now + 1)).unwrap();
+            arm(&mut next, &waker);
+            time.process_pending_wakers();
+            assert_eq!(count.0.load(Ordering::Relaxed), expected);
+            advance(&time, 1);
+            time.process_pending_wakers();
+            take_tick(&mut next, &waker);
+        }
+        assert_eq!(count.0.load(Ordering::Relaxed), 64);
+        assert_eq!(time.stats().total_fired, 64);
+        assert_eq!(time.stats().active_timers, 0);
     }
 
     #[test]
