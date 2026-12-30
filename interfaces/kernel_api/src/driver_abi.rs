@@ -1104,26 +1104,7 @@ impl AbiNetTxSubmission {
         })
     }
 
-    pub const fn lease_id(self) -> Option<crate::service::netdev::TxLeaseId> {
-        crate::service::netdev::TxLeaseId::new(self.lease_id)
-    }
 
-    /// Borrow descriptors during the host's synchronous submission callback.
-    ///
-    /// # Safety
-    /// The host must retain the complete initialized descriptor slice named by
-    /// this capsule, excluding mutation for the returned borrow's lifetime.
-    /// A copied ABI capsule does not extend the descriptor backing's lifetime.
-    pub unsafe fn segments(&self) -> Option<AbiNetTxSegments<'_>> {
-        if self.segments_ptr.is_null() || self.segments_len == 0 {
-            return None;
-        }
-        // SAFETY: the callback borrower retains the exact initialized, immutable
-        // descriptor slice for this capsule and the returned borrow.
-        AbiNetTxSegments::new(unsafe {
-            core::slice::from_raw_parts(self.segments_ptr, self.segments_len)
-        })
-    }
 }
 
 #[cfg(test)]
@@ -1351,19 +1332,7 @@ impl AbiRxLease {
         }
     }
 
-    /// # Safety
-    /// `ptr` must be null or point to a valid `AbiRxLease` slot.
-    pub unsafe fn take(ptr: *mut Self) -> Option<Self> {
-        if ptr.is_null() {
-            return None;
-        }
-        let slot = unsafe { &mut *ptr };
-        if slot.lease_id().is_none() {
-            None
-        } else {
-            Some(core::mem::take(slot))
-        }
-    }
+
 }
 
 #[repr(transparent)]

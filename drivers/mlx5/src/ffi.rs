@@ -463,7 +463,7 @@ fn checksum_offload_flags(caps: Option<&crate::defs::HcaCaps>) -> u32 {
 }
 
 fn tx_options_for_metadata(
-    segments: kernel_api::abi::driver::AbiNetTxSegments<'_>,
+    first_bytes: &[u8],
     meta: AbiNetTxMeta,
     checksum_capable: bool,
     total_len: usize,
@@ -493,13 +493,6 @@ fn tx_options_for_metadata(
         return Err(AbiError::InvalidParam);
     }
 
-    let first = segments.first();
-    if first.len().get() < 14 {
-        return Err(AbiError::NotSupported);
-    }
-    // SAFETY: the host retains initialized immutable packet bytes for the
-    // synchronous submission callback and the descriptor is validated above.
-    let first_bytes = unsafe { core::slice::from_raw_parts(first.cpu_ptr(), first.len().get()) };
     let ether_type = u16::from_be_bytes([first_bytes[12], first_bytes[13]]);
     let l3_cs = match ether_type {
         0x0800 => {
@@ -734,13 +727,6 @@ fn poll_rx_locked(state: &mut Mlx5StandaloneState, scratch: &mut Vec<crate::cq::
                 // slot owner remains until acknowledged queue destruction.
                 state.rx_slots[rq_index][slot] = Some(RxLeaseRecord::Posted(buffer));
                 state.device.state = crate::device::DeviceState::Error;
-                state.rx_errors = state.rx_errors.saturating_add(1);
-                continue;
-            }
-            if cqe.opcode == CqeOpcode::RespErr {
-                // SAFETY: matching response/error CQE consumed the exact active
-                // RQ counter and ended DMA; no initialized payload is claimed.
-                drop(unsafe { buffer.quiesce() });
                 state.rx_errors = state.rx_errors.saturating_add(1);
                 continue;
             }

@@ -243,10 +243,7 @@ impl Mlx5Device {
         let rq = self.rqs.get_mut(index).ok_or(Mlx5Error::InvalidParameter)?;
         if cqn != Some(rq.cqn)
             || rq.number() != Some(entry.qpn)
-            || !matches!(
-                entry.opcode,
-                crate::defs::CqeOpcode::RespOk | crate::defs::CqeOpcode::RespErr
-            )
+            || entry.opcode != crate::defs::CqeOpcode::RespOk
         {
             return Err(Mlx5Error::InvalidResponse);
         }

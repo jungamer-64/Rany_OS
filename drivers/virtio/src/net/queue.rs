@@ -83,36 +83,9 @@ impl NetRxQueue {
         unsafe_code,
         reason = "hardware publication transfers one retained packet lease after split-ring reservation"
     )]
-    pub unsafe fn post(&mut self, lease: CpuRxLease) -> Result<QueueSubmitOutcome, NetRxPostError> {
-        // SAFETY: the caller provides the same lease and DMA guarantees for
-        // the immediate-notification path.
-        unsafe { self.post_inner(lease, true) }
-    }
-
-    /// Post one RX lease while deferring the queue notification.
-    ///
-    /// # Safety
-    /// The lease must satisfy the same requirements as [`Self::post`].
-    #[expect(
-        unsafe_code,
-        reason = "deferred RX publication transfers the same validated DMA lease as post"
-    )]
     pub unsafe fn post_deferred(
         &mut self,
         lease: CpuRxLease,
-    ) -> Result<QueueSubmitOutcome, NetRxPostError> {
-        // SAFETY: only the notification policy differs from `post`.
-        unsafe { self.post_inner(lease, false) }
-    }
-
-    #[expect(
-        unsafe_code,
-        reason = "RX publication uses the admitted split-ring DMA owner"
-    )]
-    unsafe fn post_inner(
-        &mut self,
-        lease: CpuRxLease,
-        notify: bool,
     ) -> Result<QueueSubmitOutcome, NetRxPostError> {
         if self.retained.is_some() {
             return Err(NetRxPostError {
@@ -139,17 +112,6 @@ impl NetRxQueue {
         // SAFETY: the caller retains the correct port mapping/backing. Split
         // metadata and descriptors are reserved before this one owner is armed.
         let result = unsafe {
-            let publish = if notify {
-                self.ring.publish(&[segment], lease, |lease| {
-                    Ok::<
-                        _,
-                        crate::core::QueueCommandActivationError<
-                            CpuRxLease,
-                            core::convert::Infallible,
-                        >,
-                    >(lease.arm())
-                })
-            } else {
                 self.ring.publish_deferred(&[segment], lease, |lease| {
                     Ok::<
                         _,
@@ -159,8 +121,6 @@ impl NetRxQueue {
                         >,
                     >(lease.arm())
                 })
-            };
-            publish
         };
         result.map_err(|failure| NetRxPostError {
             lease: failure.owner,
