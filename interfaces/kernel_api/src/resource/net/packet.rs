@@ -84,8 +84,7 @@ pub struct PacketBufferMemory {
     references: AtomicUsize,
     retention: AtomicPtr<ReceiveRetentionBudget>,
     allocation: PacketBackingLease,
-    owner: NonNull<()>,
-    retire: unsafe fn(NonNull<()>),
+    retire: unsafe fn(NonNull<Self>),
 }
 
 // SAFETY: construction requires stable backing and a thread-safe retirement
@@ -111,7 +110,7 @@ impl PacketBufferMemory {
     /// until every acquired window returns, including during owner shutdown.
     /// No independent mutable reference may access an acquired window. DMA may
     /// only access bytes after a submission has consumed CPU access authority.
-    /// `retire(owner)` runs exactly once when the last lease returns, on any
+    /// `retire(memory)` runs exactly once when the last lease returns, on any
     /// CPU. It must neither unwind nor wait for hardware; unfinished retirement
     /// must move to an already reserved owner. Reuse requires a subsequent
     /// exclusive acquisition from the allocator.
@@ -120,8 +119,7 @@ impl PacketBufferMemory {
         capacity: DmaByteCount,
         physical: PhysicalAddress,
         allocation: PacketBackingLease,
-        owner: NonNull<()>,
-        retire: unsafe fn(NonNull<()>),
+        retire: unsafe fn(NonNull<Self>),
     ) -> Self {
         Self {
             data,
@@ -130,7 +128,6 @@ impl PacketBufferMemory {
             references: AtomicUsize::new(0),
             retention: AtomicPtr::new(ptr::null_mut()),
             allocation,
-            owner,
             retire,
         }
     }
@@ -266,12 +263,11 @@ fn release_reference(memory: NonNull<PacketBufferMemory>) {
             backing.retention.store(ptr::null_mut(), Ordering::Relaxed);
             budget.used.fetch_sub(1, Ordering::Release);
         }
-        let owner = backing.owner;
         let retire = backing.retire;
         // SAFETY: this was the last window/descriptor. The constructor keeps
         // unfinished mappings independently retained; never access the header
         // after this callback may reclaim it.
-        unsafe { retire(owner) };
+        unsafe { retire(memory) };
     }
 }
 
@@ -695,7 +691,6 @@ mod tests {
                     DmaByteCount::new(capacity).unwrap(),
                     Arc::clone(&allocation.bytes) as Arc<dyn Send + Sync>,
                 ),
-                owner,
                 retire_allocation,
             )
         });

@@ -48,6 +48,7 @@ pub mod fs;
 pub mod ipc;
 pub(crate) mod mmio;
 pub mod net;
+pub mod packet_pool;
 pub mod nvme;
 pub mod storage;
 

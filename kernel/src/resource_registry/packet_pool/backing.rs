@@ -90,18 +90,6 @@ impl Drop for PacketStorage {
     }
 }
 
-struct DynamicPacket {
-    memory: MaybeUninit<PacketBufferMemory>,
-}
-unsafe fn retire_dynamic(owner: NonNull<()>) {
-    // SAFETY: acquisition transferred one Box to this exactly-once last-region
-    // callback. Hardware translation owners independently retain backing RAM.
-    let mut header = unsafe { Box::from_raw(owner.cast::<DynamicPacket>().as_ptr()) };
-    // SAFETY: construction initialized this header before publishing any lease;
-    // the last counted lease has now ended all header users.
-    unsafe { header.memory.assume_init_drop() };
-}
-
 pub(crate) fn allocate_packet(
     capacity: usize,
     headroom: usize,

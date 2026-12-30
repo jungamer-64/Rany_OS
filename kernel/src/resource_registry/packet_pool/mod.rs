@@ -1,5 +1,5 @@
 // ============================================================================
-// kernel/src/net/datapath/mempool/mod.rs - Packet buffer pools
+// kernel/src/resource_registry/packet_pool/mod.rs - Packet buffer pools
 // ============================================================================
 //! Fixed-size packet buffer pools.
 //!
@@ -14,11 +14,11 @@
 //! are still queued elsewhere; the pool is freed after the last one returns.
 
 use crate::sync::{PoisonLock, PoisonRwLock};
-use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_api::dma::DmaByteCount;
 use kernel_api::resource::memory::PhysicalAddress;
 pub use kernel_api::resource::net::PacketRef;
@@ -27,9 +27,7 @@ use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketAcquireError, Pac
 use crate::mm::types::PAGE_SIZE_4K;
 
 mod backing;
-mod pool_impl;
 pub(crate) use backing::allocate_packet as allocate_packet_backing;
-pub use pool_impl::*;
 
 #[cfg(test)]
 mod tests;
@@ -101,7 +99,7 @@ impl PacketPoolGeometry {
 /// One slot: the header of its bytes and the way back to its pool.
 struct PoolSlot {
     memory: PacketBufferMemory,
-    pool: NonNull<PoolShared>,
+    pool: core::cell::UnsafeCell<Option<Arc<PoolShared>>>,
     index: u32,
 }
 
@@ -112,46 +110,9 @@ struct PoolShared {
     slots: Vec<PoolSlot>,
     free: PoisonLock<Vec<u32>>,
     caches: PoisonRwLock<Vec<PoisonLock<Vec<u32>>>>,
-    /// One for the owner handle plus one per acquired slot.
-    references: AtomicUsize,
     alloc_count: AtomicU64,
     free_count: AtomicU64,
     alloc_failed: AtomicU64,
-}
-
-// SAFETY: slot headers are shared only through their atomic reference
-// counts; free and cache indexes are locked; counters are atomic.
-unsafe impl Send for PoolShared {}
-// SAFETY: as above, every shared mutation is synchronized.
-unsafe impl Sync for PoolShared {}
-
-unsafe fn recycle_pool_slot(owner: NonNull<()>) {
-    // SAFETY: the pool passes its slot as retirement owner and keeps the slot
-    // alive while this acquisition's pool reference is held.
-    let slot = unsafe { owner.cast::<PoolSlot>().as_ref() };
-    let pool = slot.pool;
-    let index = slot.index;
-    // SAFETY: this acquisition still holds one pool reference.
-    let shared = unsafe { pool.as_ref() };
-    shared.return_slot(index);
-    // SAFETY: this releases exactly the reference taken at acquisition; the
-    // slot and pool are not touched afterwards.
-    unsafe { release_pool_reference(pool) };
-}
-
-/// # Safety
-/// The caller gives up one reference it holds to `pool`.
-unsafe fn release_pool_reference(pool: NonNull<PoolShared>) {
-    // SAFETY: the caller's reference keeps the pool alive for this access.
-    let previous = unsafe { pool.as_ref() }
-        .references
-        .fetch_sub(1, Ordering::AcqRel);
-    if previous == 1 {
-        // SAFETY: the last reference is gone: no handle, slot window or
-        // retirement callback can reach the pool any more. Slot headers are
-        // dropped with it; mapping owners keep their own RAM references.
-        drop(unsafe { Box::from_raw(pool.as_ptr()) });
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,13 +165,8 @@ pub struct MempoolStats {
 
 /// Owner handle of a packet pool.
 pub struct PacketPool {
-    shared: NonNull<PoolShared>,
+    shared: Arc<PoolShared>,
 }
-
-// SAFETY: the handle only reaches synchronized pool state.
-unsafe impl Send for PacketPool {}
-// SAFETY: as above.
-unsafe impl Sync for PacketPool {}
 
 impl fmt::Debug for PacketPool {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -222,13 +178,6 @@ impl fmt::Debug for PacketPool {
             .field("alloc_count", &shared.alloc_count.load(Ordering::Relaxed))
             .field("alloc_failed", &shared.alloc_failed.load(Ordering::Relaxed))
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for PacketPool {
-    fn drop(&mut self) {
-        // SAFETY: this handle owns one pool reference.
-        unsafe { release_pool_reference(self.shared) };
     }
 }
 
