@@ -59,7 +59,13 @@ impl NetTraceLog {
         };
 
         if let Ok(mut events) = self.events.lock() {
-            if events.len() >= MAX_EVENTS {
+            // An idle runtime needs no trace storage. Reserve the entire
+            // ring on first use so recording traffic never grows it. Trace
+            // is best effort: on OOM skip this event and retry on the next.
+            if events.is_empty() && events.try_reserve_exact(MAX_EVENTS).is_err() {
+                return;
+            }
+            if events.len() == MAX_EVENTS {
                 events.pop_front();
             }
             events.push_back(event);
@@ -73,4 +79,22 @@ impl NetTraceLog {
         }
         Vec::new()
     }
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn trace_retains_the_latest_events_across_wraparound() {
+    let log = NetTraceLog::new();
+    log.push(NetLayer::Driver, NetEventKind::Rx, "expired");
+    log.push(NetLayer::Driver, NetEventKind::Tx, "oldest");
+    for _ in 2..MAX_EVENTS {
+        log.push(NetLayer::Driver, NetEventKind::Rx, "middle");
+    }
+    log.push(NetLayer::Driver, NetEventKind::Drop, "latest");
+
+    let history = log.recent(MAX_EVENTS + 1);
+    assert_eq!(history.len(), MAX_EVENTS);
+    assert_eq!(history.first().unwrap().message, "latest");
+    assert_eq!(history.last().unwrap().message, "oldest");
+    assert!(history.iter().all(|event| event.message != "expired"));
 }
