@@ -259,12 +259,12 @@ pub(crate) fn start_intel_services() -> Result<(), IommuError> {
 #[test]
 fn block_io_waits_past_ticks_coalesced_during_a_turn() {
     use core::task::{Context, Poll, Waker};
-    let clock = time_driver::TimeManagement::new();
-    let mut timer = BlockIoTimer::register(&clock).unwrap();
+    let clock = crate::drivers::time::service();
+    let mut timer = BlockIoTimer::register(clock).unwrap();
     let mut cx = Context::from_waker(Waker::noop());
     let tick = || {
-        clock.on_timer_interrupt();
-        clock.process_pending_wakers();
+        crate::drivers::time::handle_timer_interrupt();
+        crate::drivers::time::process_pending_timer_wakers();
     };
 
     for _ in 0..3 {
