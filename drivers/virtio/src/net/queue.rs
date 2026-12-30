@@ -69,7 +69,7 @@ impl NetRxQueue {
         usize::from(self.ring.pending_count()) + usize::from(self.retained.is_some())
     }
 
-    /// Reserve the descriptor before transferring the CPU packet lease.
+    /// Reserve and publish one lease. The caller notifies the queue after the batch.
     ///
     /// # Errors
     /// Pre-publication failure returns the unpublished CPU owner. Both accepted
@@ -112,15 +112,12 @@ impl NetRxQueue {
         // SAFETY: the caller retains the correct port mapping/backing. Split
         // metadata and descriptors are reserved before this one owner is armed.
         let result = unsafe {
-                self.ring.publish_deferred(&[segment], lease, |lease| {
-                    Ok::<
-                        _,
-                        crate::core::QueueCommandActivationError<
-                            CpuRxLease,
-                            core::convert::Infallible,
-                        >,
-                    >(lease.arm())
-                })
+            self.ring.publish_deferred(&[segment], lease, |lease| {
+                Ok::<
+                    _,
+                    crate::core::QueueCommandActivationError<CpuRxLease, core::convert::Infallible>,
+                >(lease.arm())
+            })
         };
         result.map_err(|failure| NetRxPostError {
             lease: failure.owner,
@@ -451,11 +448,11 @@ impl NetTxQueue {
     /// precede submission. The runtime used for completion owns this TX lease.
     #[expect(
         unsafe_code,
-        reason = "retained scatter-gather descriptors are borrowed only through the synchronous host callback"
+        reason = "publishing the chain grants the active queue device reads until completion"
     )]
     pub unsafe fn submit(
         &mut self,
-        input: &kernel_api::abi::driver::AbiNetTxSubmission,
+        input: kernel_api::abi::driver::BorrowedNetTx<'_>,
         meta: kernel_api::abi::driver::AbiNetTxMeta,
     ) -> Result<QueueSubmitOutcome, AbiError> {
         if meta.has_vlan_tag
@@ -464,7 +461,7 @@ impl NetTxQueue {
         {
             return Err(AbiError::NotSupported);
         }
-        let lease = input.lease_id().ok_or(AbiError::InvalidParam)?;
+        let lease = input.lease_id();
         let checksum_requested = meta.checksum_start != 0 || meta.checksum_offset != 0;
         if checksum_requested != (meta.checksum_start != 0 && meta.checksum_offset != 0)
             || (checksum_requested && !self.configuration.has_tx_checksum())
@@ -472,9 +469,7 @@ impl NetTxQueue {
         {
             return Err(AbiError::NotSupported);
         }
-        // SAFETY: the host retains every initialized immutable descriptor for
-        // this call; only its scalar device address and byte count are copied.
-        let segments = unsafe { input.segments() }.ok_or(AbiError::InvalidParam)?;
+        let segments = input.segments();
         let frame_bytes = self
             .configuration
             .admit_transmit(segments, usize::from(self.maximum_segments()))?;

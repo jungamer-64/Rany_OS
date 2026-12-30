@@ -232,10 +232,14 @@ unsafe extern "C" fn submit_tx_chain(
         let CommandStage::Ready(queue) = &mut slot.stage else {
             return AbiError::DeviceBusy as i32;
         };
-        // SAFETY: the submission ABI lends initialized descriptors for this call;
-        // Live retains the issuing runtime and admitted immutable packet DMA until
-        // notification. Configured implies successful DRIVER_OK and MQ ACK.
-        let outcome = unsafe { queue.submit(&*input, meta) };
+        // SAFETY: the callback retains the aligned capsule, descriptors
+        // and frozen bytes until return. The borrowed view stays in this call.
+        let Some(input) = (unsafe { (*input).borrow() }) else {
+            return AbiError::InvalidParam as i32;
+        };
+        // SAFETY: Live holds the issuing binding and follows DRIVER_OK and
+        // MQ acknowledgement. The host keeps accepted mappings until notified.
+        let outcome = unsafe { queue.submit(input, meta) };
         match outcome {
             Ok(QueueSubmitOutcome::Published { .. }) => AbiError::Success as i32,
             Ok(QueueSubmitOutcome::PublicationUncertain { .. }) => {
