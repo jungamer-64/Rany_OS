@@ -57,21 +57,7 @@ fn header_slots_hold_every_generated_frame_header() {
 fn last_window_returns_the_slot_even_after_owner_shutdown() {
     use kernel_api::resource::net::{PacketByteCount, PacketFront};
     let geometry = PacketPoolGeometry::rx(1500, 1).unwrap();
-    let topology = crate::cpu::CpuRuntime::bootstrap(
-        crate::cpu::LocatedCpu::resolve(
-            crate::cpu::FirmwareCpuIdentity {
-                uid: None,
-                apic_id: crate::cpu::ApicId::new(0),
-                proximity_domain: None,
-                eject: crate::cpu::CpuEjectCapability::Fixed,
-            },
-            &crate::mm::numa::placement::NumaPlacement::try_new(&[], &[], |_, _| Some(10)).unwrap(),
-        )
-        .unwrap(),
-        None,
-    )
-    .expect("bootstrap CPU topology")
-    .snapshot();
+    let topology = topology();
     let pool = PacketPool::new(1, geometry, &topology).unwrap();
     assert_eq!(
         pool.alloc(geometry.slot_bytes() + 1).unwrap_err(),
@@ -100,4 +86,83 @@ fn last_window_returns_the_slot_even_after_owner_shutdown() {
     assert!(owner.upgrade().is_some());
     drop(last);
     assert!(owner.upgrade().is_none());
+}
+
+fn topology() -> Arc<crate::cpu::CpuSnapshot> {
+    crate::cpu::CpuRuntime::bootstrap(
+        crate::cpu::LocatedCpu::resolve(
+            crate::cpu::FirmwareCpuIdentity {
+                uid: None,
+                apic_id: crate::cpu::ApicId::new(0),
+                proximity_domain: None,
+                eject: crate::cpu::CpuEjectCapability::Fixed,
+            },
+            &crate::mm::numa::placement::NumaPlacement::try_new(&[], &[], |_, _| Some(10)).unwrap(),
+        )
+        .unwrap(),
+        None,
+    )
+    .expect("bootstrap CPU topology")
+    .snapshot()
+}
+
+#[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+#[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+fn full_tx_queue_returns_the_original_frame_for_retry() {
+    use crate::resource_registry::tx::{
+        NetPortTx, TX_LEASE_CAPACITY, TxAdmissionCause, TxFrame, TxObservation, TxReceipt,
+        TxSubmissionOutcome,
+    };
+    use kernel_api::resource::net::PacketPayload;
+    use kernel_api::service::netdev::NetTxMeta;
+
+    let geometry = PacketPoolGeometry {
+        slot_bytes: SLOT_ALIGN,
+        slots: TX_LEASE_CAPACITY + 1,
+    };
+    let pool = PacketPool::new(1, geometry, &topology()).unwrap();
+    let frame = |byte| {
+        let mut packet = pool.alloc(0).unwrap();
+        packet.try_resize(1).unwrap();
+        packet.data_mut()[0] = byte;
+        TxFrame::whole(PacketPayload::try_single(packet).unwrap())
+    };
+    let tx = NetPortTx::new(1, 1, None).unwrap();
+    for _ in 0..TX_LEASE_CAPACITY {
+        assert!(tx.admit(frame(1), NetTxMeta::default()).is_ok());
+    }
+    let (receipt, reporter) = TxReceipt::reserve().unwrap();
+    let rejected = tx
+        .admit(frame(2).observe_completion(reporter), NetTxMeta::default())
+        .expect_err("every TX slot is leased");
+    assert_eq!(rejected.cause(), TxAdmissionCause::QueueFull);
+    assert_eq!(receipt.observe(), TxObservation::Pending);
+    assert_eq!(pool.alloc(0).unwrap_err(), MempoolError::OutOfBuffers);
+
+    let mut retried = false;
+    let mut reject = |offer: kernel_api::service::netdev::TxPacketSubmission<'_>, _: NetTxMeta| {
+        let bytes = offer.chunks().next().unwrap();
+        if bytes == [2] {
+            assert!(!retried);
+            retried = true;
+        } else {
+            assert_eq!(bytes, &[1]);
+        }
+        TxSubmissionOutcome::Rejected
+    };
+    let first_batch = tx.submit_batch(0, &mut reject);
+    assert!(first_batch > 0);
+    assert!(pool.alloc(0).is_ok());
+    assert!(
+        tx.admit(rejected.into_frame(), NetTxMeta::default())
+            .is_ok()
+    );
+    for _ in 0..TX_LEASE_CAPACITY {
+        if tx.submit_batch(0, &mut reject) == 0 {
+            break;
+        }
+    }
+    assert!(retried);
+    assert_eq!(receipt.observe(), TxObservation::Unconfirmed);
+    assert_eq!(tx.stats().driver_rejected, (TX_LEASE_CAPACITY + 1) as u64);
 }
