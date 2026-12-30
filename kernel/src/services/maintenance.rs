@@ -3,7 +3,9 @@
 use super::host::{KERNEL_SERVICE_HOST, KernelServiceHost};
 use crate::io::iommu::types::IommuError;
 use kernel_api::resource::task::{SpawnError, TaskId, TaskOptions};
-use kernel_api::service::time::TimerError;
+use kernel_api::service::time::{
+    TimeService, TimerError, TimerMode, TimerRegistration, TimerSchedule,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Failure {
@@ -63,6 +65,35 @@ impl core::fmt::Display for ServiceTaskError {
             }
             Self::Failed { job, task, cause } => {
                 write!(formatter, "{job:?} task={} failed: {cause}", task.as_u64())
+            }
+        }
+    }
+}
+
+/// One periodic registration belongs to the block service for its lifetime.
+/// A tick coalesced during a long poll is not permission to poll again in
+/// the same millisecond. Each completed turn waits for the next clock tick.
+struct BlockIoTimer<'a> {
+    clock: &'a dyn TimeService,
+    ticks: TimerRegistration,
+}
+
+impl<'a> BlockIoTimer<'a> {
+    fn register(clock: &'a dyn TimeService) -> Result<Self, TimerError> {
+        let ticks = clock.register_timer(TimerSchedule::After {
+            interval_ms: 1,
+            mode: TimerMode::Periodic,
+        })?;
+        Ok(Self { clock, ticks })
+    }
+
+    async fn wait_after_turn(&mut self) -> Result<(), TimerError> {
+        let completed = self.clock.current_tick_ms();
+        // LOOP_PROOF: mode=event; reason=The registration coalesces earlier ticks into one notification. Further progress requires a later tick or a terminal timer failure.;
+        loop {
+            (&mut self.ticks).await?;
+            if self.clock.current_tick_ms() > completed {
+                return Ok(());
             }
         }
     }
@@ -144,16 +175,19 @@ impl KernelServiceHost {
 
     async fn service_block_io(&self) -> Result<(), Failure> {
         let coordinator = crate::io::io_scheduler::hybrid_coordinator();
-        // LOOP_PROOF: mode=event; reason=The service host owns this worker, each bounded I/O turn waits for a timer and failure returns to the host.;
+        let run_turn = || {
+            let current = crate::cpu::CurrentCpu::acquire().ok_or(Failure::ExecutionUnavailable)?;
+            coordinator.service_turn(&current);
+            Ok::<_, Failure>(())
+        };
+        run_turn()?;
+        let clock = kernel_api::service::time::try_instance()
+            .ok_or(Failure::Timer(TimerError::ServiceUnavailable))?;
+        let mut timer = BlockIoTimer::register(clock).map_err(Failure::Timer)?;
+        // LOOP_PROOF: mode=event; reason=The service host owns the periodic registration. Each bounded I/O turn waits for a new tick and failures return to the host.;
         loop {
-            {
-                let current =
-                    crate::cpu::CurrentCpu::acquire().ok_or(Failure::ExecutionUnavailable)?;
-                coordinator.service_turn(&current);
-            }
-            kernel_api::service::time::sleep_ms(1)
-                .await
-                .map_err(Failure::Timer)?;
+            timer.wait_after_turn().await.map_err(Failure::Timer)?;
+            run_turn()?;
         }
     }
 
@@ -219,4 +253,30 @@ pub(crate) fn start_intel_services() -> Result<(), IommuError> {
             })?;
     }
     Ok(())
+}
+
+#[cfg(all(test, any(feature = "std", target_os = "linux")))]
+#[test]
+fn block_io_waits_past_ticks_coalesced_during_a_turn() {
+    use core::task::{Context, Poll, Waker};
+    let clock = time_driver::TimeManagement::new();
+    let mut timer = BlockIoTimer::register(&clock).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let tick = || {
+        clock.on_timer_interrupt();
+        clock.process_pending_wakers();
+    };
+
+    for _ in 0..3 {
+        tick();
+    }
+    for _ in 0..2 {
+        let mut wait = core::pin::pin!(timer.wait_after_turn());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        tick();
+        assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(clock.stats().active_timers, 1);
+    }
+    drop(timer);
+    assert_eq!(clock.stats().active_timers, 0);
 }
