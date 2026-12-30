@@ -318,26 +318,15 @@ pub fn multicast_ip_to_mac(ip: Ipv4Address) -> MacAddress {
 #[cfg(any(test, feature = "qemu-test-export"))]
 pub(crate) mod tests {
     use super::*;
-    #[cfg(feature = "qemu-test-export")]
-    use crate::net::payload::GeneratedPacketWriter;
-    #[cfg(feature = "qemu-test-export")]
-    use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
     use kernel_api::resource::net::PacketPayload;
 
-    #[cfg(not(feature = "qemu-test-export"))]
     fn test_payload(data: &[u8]) -> PacketPayload {
-        use crate::net::l4::test_support::packet_fixture_with_data;
-        PacketPayload::try_single(packet_fixture_with_data(data)).expect("nonempty IGMP fixture")
-    }
-
-    #[cfg(feature = "qemu-test-export")]
-    fn test_payload(data: &[u8]) -> PacketPayload {
-        let mut writer = GeneratedPacketWriter::new(data.len(), DEFAULT_PACKET_HEADROOM)
-            .expect("IGMP test payload allocation");
-        writer
-            .write_generated_bytes(data)
-            .expect("IGMP test payload write succeeds");
-        writer.finish().expect("IGMP test payload is exact")
+        let mut packet =
+            crate::resource_registry::packet_pool::allocate_packet_backing(data.len(), 0)
+                .expect("IGMP frame allocation");
+        packet.try_resize(data.len()).unwrap();
+        packet.data_mut().copy_from_slice(data);
+        PacketPayload::try_single(packet).expect("nonempty IGMP fixture")
     }
 
     // A one-tenth-second query. The zero extension for v3 preserves the checksum.

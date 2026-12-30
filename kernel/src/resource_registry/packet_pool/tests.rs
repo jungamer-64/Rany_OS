@@ -57,7 +57,22 @@ fn header_slots_hold_every_generated_frame_header() {
 fn last_window_returns_the_slot_even_after_owner_shutdown() {
     use kernel_api::resource::net::{PacketByteCount, PacketFront};
     let geometry = PacketPoolGeometry::rx(1500, 1).unwrap();
-    let pool = PacketPool::new(1, geometry, &crate::cpu::snapshot()).unwrap();
+    let topology = crate::cpu::CpuRuntime::bootstrap(
+        crate::cpu::LocatedCpu::resolve(
+            crate::cpu::FirmwareCpuIdentity {
+                uid: None,
+                apic_id: crate::cpu::ApicId::new(0),
+                proximity_domain: None,
+                eject: crate::cpu::CpuEjectCapability::Fixed,
+            },
+            &crate::mm::numa::placement::NumaPlacement::try_new(&[], &[], |_, _| Some(10)).unwrap(),
+        )
+        .unwrap(),
+        None,
+    )
+    .expect("bootstrap CPU topology")
+    .snapshot();
+    let pool = PacketPool::new(1, geometry, &topology).unwrap();
     assert_eq!(
         pool.alloc(geometry.slot_bytes() + 1).unwrap_err(),
         MempoolError::InvalidHeadroom
