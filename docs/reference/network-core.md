@@ -49,7 +49,7 @@ ExoRust のネットワークについて語彙・優先順位・性能モデル
 
 | 用語 | 本書での意味 | 現行 tree での主な着地点 |
 | --- | --- | --- |
-| mempool / packet allocation | NIC DMA と packet 再利用のための固定長バッファ供給 | `net::datapath::mempool`, `PacketRef`, `PacketPayload` |
+| mempool / packet allocation | NIC DMA と packet 再利用のための固定長バッファ供給 | `resource_registry::packet_pool`（確保・回収）、`net::datapath::mempool`（runtime ごとの選択） |
 | packet-backed payload | packet ownership を保った送受信単位 | `PacketRef`, `PacketPayload` |
 | ownership-based buffering | queue / endpoint / protocol 層が payload 所有権を明示して受け渡す設計 | `net::l4::endpoint`, `net::datapath`, `kernel_api::resource::net` |
 | end-to-end zero-copy | driver -> protocol -> app まで packet ownership を維持する経路 | `Canonical target` |
@@ -76,13 +76,14 @@ ExoRust のネットワークについて語彙・優先順位・性能モデル
 
 ### 3.2 Normative: RX DMA authority と TX lease を分離する
 
+- `kernel::net` はテストを含めて `unsafe` を禁止する。パケット領域の寿命と機器への引き渡しは資源管理層が担い、ソフトウェアポートは送信中の読み取り専用スライスと、受信バッファへの検証付き書き込みを使う。
 - RX posting は `RxBuffer` の空 window から作る、backing を保持した writable region を使う。容量は現在の data origin から末尾までであり、headroom を含めない。device address は port ごとの DMA admission で確立し、packet の属性として保持しない。
 - completion は device が書き終えた frame layout を検証して `ReceivedPacket` へ一方向に遷移する。frame length より後ろの tail は初期化済みデータとして公開しない。
 - driver の RX lease は投稿前、device 所有中、検証済み完了後を区別する。device 所有中の capsule を破棄しても packet を返却せず、framework の停止 owner が backing を保持する。CPU アクセスと返却には、対応する terminal completion または確認済みの queue 停止が必要となる。
-- RX 完了の提出は完了バッファを消費する。受信コマンドをキューに入れた場合に成功を返し、投入できなかったフレームは理由を返してバッファを回収する。
+- 資源管理層は RX 返却時に発行元ポートと世代を照合する。一致しなければ貸出記録を保持し、返却元のリースも消費しない。照合後の RX 完了の提出は完了バッファを消費する。受信コマンドをキューに入れた場合に成功を返し、投入できなかったフレームは理由を返してバッファを回収する。
 - ABI callback の cookie、instance、code lease は借用中および packet lease の返却完了まで保持する。停止後の返却失敗は同じ未消費 owner で再試行し、消費済みの失敗は再返却しない。
 - 送信単位は frame であり、生成した header packet と body からなる。body は所有権を渡す `PacketPayload` か、送信側が自分の handle を持ち続ける `RetainedPayload` である。所有権を渡す body は headroom があれば header をその場に前置する。
-- port が frame を受理すると、frame は device から見える region だけになる。所有 packet は region へ消費され、retained body は凍結済みなので、region が存在する間その byte へ書き込める CPU handle は存在しない。region は driver の exactly-once completion か port 停止の成功まで backing を pool へ返さない。送信側へ返却する owner はない。
+- ポートの送信キューが frame を受理した時点で `resource_registry::tx` が所有権を引き受ける。frame は device から見える region だけになる。所有 packet は region へ消費され、retained body は凍結済みなので、region が存在する間その byte へ書き込める CPU handle は存在しない。region は driver の exactly-once completion か port 停止の成功まで backing を pool へ返さない。送信側へ返却する owner はない。
 - 通常のデータ送信は受理結果を返す。送信完了に依存する制御処理には、リースの終端結果を一度だけ通知する。拒否は理由（interface 停止、port 不在、port 停止、lease 枯渇、descriptor 上限超過、lease identity 枯渇）と未変更の frame を返し、device access を一切残さない。
 - IP 送信では近隣解決待ちへの収容と、port による受理を区別する。保留キューは送信先と次ホップを保持し、次ホップが解決された時点で送信する。満杯時は新規収容を拒否し、収容済みのパケットは解決または期限切れまで保持する。分割送信が途中で停止した場合は、既に受理された IP payload のバイト数を返す。
 - TX lease は port ごとの表が所有し、`Queued -> Submitting -> DeviceOwned -> 解放` の順序を持つ。submission 中に届いた同期 completion は `Submitting` に記録し、descriptor visit の終了時に適用する。completion はその port 自身の submit 済み lease にだけ有効で、他 port の lease、未 submit の lease、重複 completion は拒否する。lease ID はポートの再登録を越えて再利用せず、キューごとの送信進捗で受付開始を判定する。
