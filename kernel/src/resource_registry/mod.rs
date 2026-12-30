@@ -49,6 +49,7 @@ pub mod ipc;
 pub(crate) mod mmio;
 pub mod net;
 pub mod packet_pool;
+pub(crate) mod tx;
 pub mod nvme;
 pub mod storage;
 
@@ -1032,7 +1033,7 @@ impl NetdevPortAdapter {
 }
 
 // SAFETY: the retained runtime and callback code owners outlive DMA; accepted routes complete only after device release and stop preserves failures.
-unsafe impl NetDevicePort for NetdevPortAdapter {
+impl NetPortControl for NetdevPortAdapter {
     fn posted_rx_slots(&self) -> u16 {
         self.registration.info.posted_rx_slots
     }

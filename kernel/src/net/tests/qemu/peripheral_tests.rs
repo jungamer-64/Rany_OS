@@ -496,7 +496,7 @@ struct QemuFakePort {
 }
 
 // SAFETY: this fixture performs no hardware access and holds no DMA authority after rejection or completion.
-unsafe impl NetDevicePort for QemuFakePort {
+impl NetPortControl for QemuFakePort {
     fn info(&self) -> NetDeviceInfo {
         self.info
     }

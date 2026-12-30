@@ -1,5 +1,5 @@
 // ============================================================================
-// kernel/src/net/runtime/device/tx.rs - Per-port transmit admission
+// kernel/src/resource_registry/tx.rs - Per-port transmit admission
 // ============================================================================
 //! Per-port transmit admission and DMA lease state.
 //!
@@ -789,10 +789,10 @@ impl NetPortTx {
     /// The port worker holds the driver gate from the first offer through
     /// publication. No lease-table lock is held during a driver call, which
     /// may complete the current lease synchronously.
-    pub(crate) fn submit_batch(
+    fn dispatch_batch(
         &self,
         queue: usize,
-        mut submit: impl FnMut(TxLeaseId, &[PacketDmaRegion], NetTxMeta) -> TxSubmissionOutcome,
+        mut submit: impl FnMut(TxPacketSubmission<'_>, NetTxMeta) -> TxSubmissionOutcome,
     ) -> usize {
         let pending = self.take_queued_batch(queue);
         let mut submitted = ArrayVec::<_, TX_SUBMISSION_BATCH>::new();

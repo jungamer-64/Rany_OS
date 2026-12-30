@@ -186,7 +186,7 @@ fn fake_driver_with_stop_error(
 }
 
 // SAFETY: this fixture performs no hardware access and holds no DMA authority after rejection or completion.
-unsafe impl NetDevicePort for FakeDriver {
+impl NetPortControl for FakeDriver {
     fn info(&self) -> NetDeviceInfo {
         NetDeviceInfo {
             port_id: NetPortId::new(0x9009),

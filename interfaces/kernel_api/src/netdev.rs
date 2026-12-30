@@ -629,7 +629,18 @@ impl core::fmt::Debug for NetPortRuntimeHandle {
 /// exactly-once completion after hardware access ends. RX writes stay within a
 /// retained leased region and publication proves completion/initialization.
 /// Successful stop ends every access and callback; failure retains their owners.
-pub unsafe trait NetDevicePort: Send + Sync {
+pub unsafe trait NetDevicePort: NetPortControl {
+    /// # Errors
+    ///
+    /// Returns an error if the request is invalid or the receiver cannot accept the operation.
+    fn submit_tx_chain(
+        &self,
+        submission: TxPacketSubmission<'_>,
+        meta: NetTxMeta,
+    ) -> Result<(), &'static str>;
+
+}
+pub trait NetPortControl: Send + Sync {
     fn info(&self) -> NetDeviceInfo;
 
     /// Maximum concurrent posted leases. Synchronous software ports acquire
@@ -649,15 +660,6 @@ pub unsafe trait NetDevicePort: Send + Sync {
     fn bind(&self, _if_id: u16) -> Result<(), &'static str> {
         Ok(())
     }
-
-    /// # Errors
-    ///
-    /// Returns an error if the request is invalid or the receiver cannot accept the operation.
-    fn submit_tx_chain(
-        &self,
-        submission: TxPacketSubmission<'_>,
-        meta: NetTxMeta,
-    ) -> Result<(), &'static str>;
 
     /// # Errors
     ///
@@ -766,7 +768,7 @@ mod tests {
     }
 
     // SAFETY: this metadata fixture performs no DMA and retains no callbacks.
-    unsafe impl NetDevicePort for FakePort {
+    impl NetPortControl for FakePort {
         fn info(&self) -> NetDeviceInfo {
             self.info
         }

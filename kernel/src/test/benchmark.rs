@@ -198,7 +198,7 @@ struct BenchmarkPort {
 }
 
 // SAFETY: this fixture performs no hardware access and holds no DMA authority after rejection or completion.
-unsafe impl NetDevicePort for BenchmarkPort {
+impl NetPortControl for BenchmarkPort {
     fn info(&self) -> NetDeviceInfo {
         self.info
     }

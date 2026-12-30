@@ -8,13 +8,6 @@
 
 extern crate alloc;
 
-pub(crate) mod tx;
-use tx::{NetPortTx, TX_SUBMISSION_BATCH, TxSubmissionOutcome};
-pub(crate) use tx::{
-    TX_FRAME_MAX_SEGMENTS, TxAdmissionCause, TxAdmissionError, TxBody, TxCompletionError, TxFrame,
-    TxLeaseStats,
-};
-
 use crate::net::l2::ethernet::MacAddress as StackMacAddress;
 use crate::net::l3::ipv4::Ipv4Config;
 use crate::net::runtime::NetRuntimeHandle;
@@ -676,30 +669,6 @@ async fn tx_worker(handle: Arc<NetDeviceHandle>, queue: usize) {
                 .driver_gate
                 .read()
                 .unwrap_or_else(|error| error.into_inner());
-            handle.tx.submit_batch(queue, |lease_id, regions, meta| {
-                if handle.lifecycle() != PortLifecycle::Running {
-                    return TxSubmissionOutcome::PortStopping;
-                }
-                // SAFETY: consumed or frozen backing keeps the regions read-only.
-                // The batch retains them through the driver call, even if a
-                // completion arrives before the call returns.
-                let result = match unsafe { TxPacketSubmission::new(lease_id, regions) } {
-                    Some(submission) => handle.driver.submit_tx_chain(submission, meta),
-                    None => Err("TX lease holds no descriptors"),
-                };
-                match result {
-                    Ok(()) => TxSubmissionOutcome::Accepted,
-                    Err(cause) => {
-                        log::warn!(
-                            target: "net::device",
-                            "device port={} TX submission failed: {}",
-                            handle.binding().port_id.as_u64(),
-                            cause
-                        );
-                        TxSubmissionOutcome::Rejected
-                    }
-                }
-            })
         };
         if processed == 0 {
             DeviceQueueWaitFuture {
