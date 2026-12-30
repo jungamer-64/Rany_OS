@@ -5,30 +5,7 @@
 use super::aes_core::{
     AesRoundKeySchedule, aes_encrypt_block_with_schedule, aes_expand_key_schedule,
 };
-use core::ptr;
-
-/// Constant-time 16-byte tag comparison to prevent timing side-channels.
-/// The comparison always iterates through all 16 bytes and uses bitwise
-/// logic to check for equality.
-#[inline(never)]
-fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
-    let mut diff: u8 = 0;
-    for i in 0..16 {
-        // SECURITY: 分岐せず全 byte の差分を XOR で集約する。
-        diff |= a[i] ^ b[i];
-    }
-
-    // SECURITY: diff == 0 の判定を定時間で行う。
-    // If diff is 0, (diff-1) will have the high bit set (underflow).
-    // If diff is > 0, (diff-1) will NOT have the high bit set.
-    // We use u32 to ensure we have enough bits for the shift.
-    let diff_u32 = diff as u32;
-    let is_zero = ((diff_u32.wrapping_sub(1) >> 31) & 1) as u8;
-
-    // The volatile read helps prevent the compiler from optimizing away the
-    // constant-time property of the arithmetic above.
-    unsafe { ptr::read_volatile(&is_zero) == 1 }
-}
+use subtle::ConstantTimeEq;
 
 /// Precomputed AES‑GCM key material.  Creates the key schedule and H = AES(K,0)
 /// once; subsequent encrypt/decrypt calls reuse them.  The API operates in-place
@@ -113,7 +90,7 @@ impl AesGcmKey {
     ) -> Result<(), ()> {
         let expected =
             self.tag_for_ciphertext_chunks(nonce, aad, ciphertext_len, for_each_chunk)?;
-        ct_eq_16(tag, &expected).then_some(()).ok_or(())
+        bool::from(tag.ct_eq(&expected)).then_some(()).ok_or(())
     }
 }
 

@@ -21,6 +21,7 @@
 // Building block: RSA implementation
 
 use core::cmp::Ordering;
+use subtle::ConstantTimeEq;
 
 // ============================================================================
 // Multi-Precision Integer (BigUint)
@@ -418,34 +419,13 @@ fn verify_digest_info(
     digest: &[u8],
     t_len: usize,
 ) -> Result<(), RsaError> {
-    if t_data.len() != t_len || !bytes_eq(&t_data[..prefix.len()], prefix) {
+    let Some((algorithm, extracted)) = t_data.split_at_checked(prefix.len()) else {
+        return Err(RsaError::DigestInfoMismatch);
+    };
+    if t_data.len() != t_len || !bool::from(algorithm.ct_eq(prefix)) {
         return Err(RsaError::DigestInfoMismatch);
     }
-    let extracted = &t_data[prefix.len()..];
-    if extracted.len() != digest.len() {
-        return Err(RsaError::DigestMismatch);
-    }
-    let mut diff = 0u8;
-    for i in 0..digest.len() {
-        diff |= extracted[i] ^ digest[i];
-    }
-    if diff != 0 {
-        Err(RsaError::DigestMismatch)
-    } else {
-        Ok(())
-    }
-}
-
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |=
-            unsafe { core::ptr::read_volatile(&a[i]) } ^ unsafe { core::ptr::read_volatile(&b[i]) };
-    }
-    (unsafe { core::ptr::read_volatile(&diff) }) == 0
+    constant_time_hash_eq(extracted, digest)
 }
 
 pub fn rsa_pkcs1_verify(
@@ -518,19 +498,7 @@ fn unmask_db(
 }
 
 fn constant_time_hash_eq(a: &[u8], b: &[u8]) -> Result<(), RsaError> {
-    if a.len() != b.len() {
-        return Err(RsaError::DigestMismatch);
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        // SECURITY: read_volatile により、この loop が early-exit comparison へ
-        // 最適化されて timing side-channel を生むことを防ぐ。
-        diff |=
-            unsafe { core::ptr::read_volatile(&a[i]) } ^ unsafe { core::ptr::read_volatile(&b[i]) };
-    }
-    if unsafe { core::ptr::read_volatile(&diff) } != 0 {
-        Err(RsaError::DigestMismatch)
-    } else {
-        Ok(())
-    }
+    bool::from(a.ct_eq(b))
+        .then_some(())
+        .ok_or(RsaError::DigestMismatch)
 }

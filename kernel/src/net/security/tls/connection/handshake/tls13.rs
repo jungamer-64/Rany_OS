@@ -3,6 +3,7 @@
 // ============================================================================
 
 use arrayvec::ArrayVec;
+use subtle::ConstantTimeEq;
 
 use super::super::state::{TlsHandshakeProgress, TlsRecordEpoch};
 use super::super::{
@@ -450,7 +451,7 @@ impl TlsConnectionCore {
                 tls13_finished_key_sha384(shs.as_bytes()),
             );
             let expected = tls13_verify_data_sha384(finished_key.as_bytes(), transcript.as_bytes());
-            if !constant_time_eq(received.as_slice(), &expected[..hash_len]) {
+            if !bool::from(received.as_slice().ct_eq(&expected[..hash_len])) {
                 return Err(TlsError::HandshakeFailure);
             }
         } else {
@@ -464,7 +465,7 @@ impl TlsConnectionCore {
                 tls13_finished_key(shs.as_bytes()),
             );
             let expected = tls13_verify_data(finished_key.as_bytes(), transcript.as_bytes());
-            if !constant_time_eq(received.as_slice(), &expected[..hash_len]) {
+            if !bool::from(received.as_slice().ct_eq(&expected[..hash_len])) {
                 return Err(TlsError::HandshakeFailure);
             }
         }
@@ -614,17 +615,6 @@ impl TlsConnectionCore {
         self.negotiation.progress = TlsHandshakeProgress::Established(self.negotiation.selected()?);
         Ok(())
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
 }
 
 #[cfg(test)]
