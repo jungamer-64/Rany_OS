@@ -814,6 +814,52 @@ impl Default for IoSchedulerStats {
 // Polling Executor
 // ============================================================================
 
+type Poller = Arc<dyn PollHandler + Send + Sync>;
+
+/// Device groups own membership and registration order. A round pins one
+/// immutable view across callbacks, including a callback that unregisters
+/// itself. Writers invalidate the view under the membership lock. Removal
+/// never needs to allocate a replacement, even during device rundown.
+#[derive(Default)]
+struct PollRegistry {
+    groups: BTreeMap<DeviceId, Vec<Poller>>,
+    snapshot: Option<Arc<Vec<Poller>>>,
+}
+
+impl PollRegistry {
+    fn insert(&mut self, device: DeviceId, handler: Poller) {
+        self.groups.entry(device).or_default().push(handler);
+        // Every cached poller is still retained by its group.
+        self.snapshot = None;
+    }
+
+    fn remove(&mut self, device: DeviceId) -> Option<Vec<Poller>> {
+        let retired = self.groups.remove(&device)?;
+        // The removed group pins every retiring handler until after unlock.
+        self.snapshot = None;
+        Some(retired)
+    }
+
+    fn snapshot_for_round(&mut self) -> Option<Arc<Vec<Poller>>> {
+        if let Some(snapshot) = &self.snapshot {
+            return Some(Arc::clone(snapshot));
+        }
+        if self.groups.is_empty() {
+            return None;
+        }
+        let count = self
+            .groups
+            .values()
+            .try_fold(0usize, |total, group| total.checked_add(group.len()))?;
+        let mut ordered = Vec::new();
+        ordered.try_reserve_exact(count).ok()?;
+        ordered.extend(self.groups.values().flatten().cloned());
+        let snapshot = Arc::try_new(ordered).ok()?;
+        self.snapshot = Some(Arc::clone(&snapshot));
+        Some(snapshot)
+    }
+}
+
 /// ポーリングエグゼキュータ
 ///
 /// 高負荷時にポーリングベースでI/O完了を処理
@@ -869,9 +915,7 @@ impl PollingExecutor {
         self.poll_handlers
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(device)
-            .or_default()
-            .push(handler);
+            .insert(device, handler);
     }
 
     pub fn unregister_handler(&self, device: DeviceId) -> bool {
@@ -881,7 +925,7 @@ impl PollingExecutor {
             .poll_handlers
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&device);
+            .remove(device);
         let removed = retired.is_some();
         drop(retired);
         removed
@@ -904,15 +948,30 @@ impl PollingExecutor {
         self.poll_round(PollOrigin::Standalone)
     }
 
+    fn handlers_for_round(&self) -> Option<Arc<Vec<Poller>>> {
+        {
+            let registry = self.poll_handlers.read().unwrap_or_else(|e| e.into_inner());
+            if registry.groups.is_empty() || registry.snapshot.is_some() {
+                return registry.snapshot.clone();
+            }
+        }
+        // Recheck membership after upgrading. Only the first reader after a
+        // change builds the view. A failed allocation defers this round's
+        // callbacks as a unit and leaves the next round free to retry.
+        self.poll_handlers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_for_round()
+    }
+
     fn poll_round(&self, origin: PollOrigin) -> usize {
         if !self.active.load(Ordering::Acquire) {
             return 0;
         }
         let mut current_cpu = None;
-        // Defer polling as a unit on allocation failure, not retirement.
-        let handlers = self.try_snapshot_handlers().unwrap_or_default();
+        let handlers = self.handlers_for_round();
         let mut completed = 0;
-        for handler in handlers {
+        for handler in handlers.iter().flat_map(|group| group.iter()) {
             match handler.affinity() {
                 PollAffinity::Any => {}
                 PollAffinity::Cpu(affinity) => {

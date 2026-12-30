@@ -488,7 +488,7 @@ fn unregister_drops_the_last_poller_after_releasing_the_registry() {
                 && let Some(Ok(handlers)) = executor.poll_handlers.try_read()
             {
                 self.dropped_unlocked
-                    .store(handlers.is_empty(), Ordering::Release);
+                    .store(handlers.groups.is_empty(), Ordering::Release);
             }
         }
     }
@@ -502,6 +502,8 @@ fn unregister_drops_the_last_poller_after_releasing_the_registry() {
             dropped_unlocked: dropped_unlocked.clone(),
         }),
     );
+    executor.start();
+    assert_eq!(executor.poll_once(), 0);
     assert!(executor.unregister_handler(device));
     assert!(dropped_unlocked.load(Ordering::Acquire));
     assert!(!executor.unregister_handler(device));
@@ -525,7 +527,8 @@ fn poll_snapshot_visits_every_queue_in_device_and_registration_order() {
     }
 
     let executor = PollingExecutor::new(registered_scheduler());
-    assert_eq!(executor.try_snapshot_handlers().unwrap().capacity(), 0);
+    executor.start();
+    assert_eq!(executor.poll_once(), 0);
     let next = Arc::new(AtomicU32::new(0));
     for (device, ordinal) in [(2, 2), (1, 0), (1, 1)] {
         executor.register_handler(
@@ -536,7 +539,22 @@ fn poll_snapshot_visits_every_queue_in_device_and_registration_order() {
             }),
         );
     }
-    executor.start();
+    assert_eq!(executor.poll_once(), 0);
+    assert_eq!(next.load(Ordering::Relaxed), 3);
+
+    assert!(executor.unregister_handler(DeviceId::Custom(2)));
+    next.store(0, Ordering::Relaxed);
+    assert_eq!(executor.poll_once(), 0);
+    assert_eq!(next.load(Ordering::Relaxed), 2);
+
+    executor.register_handler(
+        DeviceId::Custom(1),
+        Arc::new(OrderedPoller {
+            next: next.clone(),
+            ordinal: 2,
+        }),
+    );
+    next.store(0, Ordering::Relaxed);
     assert_eq!(executor.poll_once(), 0);
     assert_eq!(next.load(Ordering::Relaxed), 3);
 }
