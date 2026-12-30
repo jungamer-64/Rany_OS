@@ -82,18 +82,7 @@ fn test_ivhd_flags_for_device_acpi_hid() {
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 fn test_map_ivmd_ranges_exclusion_splits() {
-    let pool = PageTablePool::new(1, 1);
-    let domain = DomainState::new(
-        0,
-        None,
-        false,
-        false,
-        AMD_DEFAULT_MAX_ADDR_BITS,
-        4,
-        IommuDomainType::Translated,
-        pool,
-        PteFormat::Amd,
-    );
+    let domain = make_domain(0);
 
     let ranges = alloc::vec![
         AmdIvmdRange {
@@ -160,9 +149,33 @@ fn test_map_for_device_rejects_exclusion_range() {
 // Wave1 test support
 // ---------------------------------------------------------------------------
 
-fn make_domain() -> DomainState {
+fn make_domain(id: u16) -> DomainState {
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    {
+        // The host suite isolates kernel globals by running each case in a
+        // separate process. Give the real page-table allocator a direct map.
+        static RAM: crate::sync::InitOnce<()> = crate::sync::InitOnce::new();
+        RAM.call_once(|| {
+            let len = 64 * PAGE_SIZE_4K;
+            let layout = alloc::alloc::Layout::from_size_align(len, PAGE_SIZE_4K).unwrap();
+            // SAFETY: nonzero page-aligned allocation. Its lifetime is the
+            // host process's because the PMM permanently owns these pages.
+            let base = unsafe { alloc::alloc::alloc_zeroed(layout) };
+            assert!(!base.is_null());
+            // Host page-table walks use identity coordinates. The pool's
+            // direct map must address the same pages as those walks.
+            let start = x86_64::PhysAddr::new(base.expose_provenance() as u64);
+            crate::heap::set_physical_memory_offset(0);
+            // SAFETY: this range maps exactly the disjoint pages transferred
+            // above. No other owner can access or deallocate them.
+            unsafe {
+                crate::mm::phys::frame_allocator::init_frame_allocator(&[(start, len as u64)])
+            }
+            .unwrap();
+        });
+    }
     DomainState::new(
-        1,
+        id,
         None,
         false,
         false,
@@ -181,7 +194,7 @@ fn make_domain() -> DomainState {
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 fn domain_changes_are_visible_when_queued_invalidation_completes() {
-    let domain = make_domain();
+    let domain = make_domain(1);
     let queue = CommandQueue::new(None).expect("command queue");
     let iova = PAGE_SIZE_4K as u64;
     let invalidate = |mapped| {
@@ -211,7 +224,7 @@ fn domain_changes_are_visible_when_queued_invalidation_completes() {
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 fn test_map_device_nonblocking() {
-    let domain = make_domain();
+    let domain = make_domain(1);
 
     let size = PAGE_SIZE_4K as u64;
     let allocator =
