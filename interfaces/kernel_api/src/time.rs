@@ -16,7 +16,7 @@
 
 extern crate alloc;
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -92,36 +92,14 @@ enum TimerBackend {
     Foreign(crate::abi::driver::AbiTimerRegistration),
 }
 
-/// Notification authority retained by a timer provider. This weak endpoint
-/// cannot cancel a registration or keep its task/waker alive after cancellation.
+/// Notification authority for one registration. The receipt cancels the
+/// event and clears its waker independently of the lifetime of this handle.
 #[derive(Clone)]
 pub struct TimerSignal {
-    event: Weak<TimerEvent>,
+    event: Arc<TimerEvent>,
 }
 
 impl TimerRegistration {
-    /// Providers create the receipt before publishing its notification endpoint.
-    /// Failed admission drops the receipt and leaves no live registration.
-    ///
-    /// # Errors
-    /// Allocation failure occurs before any provider publication.
-    pub fn new() -> Result<(Self, TimerSignal), TimerError> {
-        let event = Arc::try_new(TimerEvent {
-            state: AtomicU8::new(QUIET),
-            waker: WakerSlot::new(),
-        })
-        .map_err(|_| TimerError::MemoryExhausted)?;
-        let signal = TimerSignal {
-            event: Arc::downgrade(&event),
-        };
-        Ok((
-            Self {
-                backend: TimerBackend::Local(event),
-            },
-            signal,
-        ))
-    }
-
     /// The ABI importer has validated that this receipt owns a provider timer.
     /// Cancellation stays with the paired provider callback and allocation.
     pub(crate) fn from_abi(registration: crate::abi::driver::AbiTimerRegistration) -> Self {
@@ -176,18 +154,16 @@ impl Drop for TimerRegistration {
 }
 
 impl TimerSignal {
-    /// This is a storage-cleanup hint, not a quiescence or notification claim.
-    /// A concurrent delivery may temporarily retain the event after cancellation.
+    /// Cancellation removes the deadline from the live set. A delivery
+    /// already outside the registry may still hold a reference.
     pub fn is_retained(&self) -> bool {
-        self.event.strong_count() != 0
+        self.event.state.load(Ordering::Acquire) != CANCELLED
     }
 
     /// Call outside provider locks and interrupt context: waking runs arbitrary
     /// RawWaker code. Ticks coalesce, and a terminal outcome cannot be overwritten.
     pub fn notify(&self, outcome: TimerOutcome) -> bool {
-        let Some(event) = self.event.upgrade() else {
-            return false;
-        };
+        let event = &self.event;
         let next = match outcome {
             TimerOutcome::Tick => TICK,
             TimerOutcome::ClockExhausted => CLOCK_EXHAUSTED,
