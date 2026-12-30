@@ -46,8 +46,17 @@ impl UdpPayload {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::KnownLayout,
+    zerocopy::Immutable,
+    zerocopy::Unaligned,
+)]
+#[repr(C)]
 pub struct UdpHeader {
     /// Source port (big-endian)
     pub src_port: [u8; 2],

@@ -7,6 +7,7 @@ use crate::net::l4::socket::find_udp_by_port_in;
 use crate::net::l4::transport_checksum;
 use crate::net::payload::{PayloadSpanRef, alloc_packet_with_headroom_in};
 use crate::net::runtime::NetRuntimeHandle;
+use zerocopy::FromBytes as _;
 
 /// Validates received UDP datagrams and transfers their payload to a socket.
 pub struct UdpProcessor;
@@ -68,8 +69,8 @@ pub(crate) fn build_datagram(
     packet
         .try_resize(UdpHeader::SIZE)
         .map_err(|_| NetworkError::BufferTooSmall)?;
-    let header = crate::util::get_mut_ref::<UdpHeader>(packet.data_mut(), 0)
-        .ok_or(NetworkError::BufferTooSmall)?;
+    let header =
+        UdpHeader::mut_from_bytes(packet.data_mut()).map_err(|_| NetworkError::BufferTooSmall)?;
     header.set_src_port(ports.source());
     header.set_dst_port(ports.destination());
     header.set_length(length);

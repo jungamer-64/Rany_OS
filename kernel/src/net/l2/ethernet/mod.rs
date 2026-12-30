@@ -8,6 +8,7 @@
 
 use core::fmt;
 use kernel_api::resource::net::{PacketByteCount, PacketRef};
+use zerocopy::FromBytes as _;
 
 /// Ethernet frame type (EtherType)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,8 +119,17 @@ impl fmt::Display for MacAddress {
 }
 
 /// Ethernet frame header (14 bytes)
-#[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::KnownLayout,
+    zerocopy::Immutable,
+    zerocopy::Unaligned,
+)]
+#[repr(C)]
 pub struct EthernetHeader {
     /// Destination MAC address
     pub dst_mac: [u8; 6],
@@ -177,7 +187,7 @@ impl<'a> EthernetFrame<'a> {
     pub const MIN_SIZE: usize = 60;
     /// Parse an Ethernet frame from raw bytes (zero-copy)
     pub fn parse(data: &'a [u8]) -> Option<Self> {
-        let header = crate::util::get_ref::<EthernetHeader>(data, 0)?;
+        let (header, _) = EthernetHeader::ref_from_prefix(data).ok()?;
         Some(EthernetFrame { header, data })
     }
 
@@ -241,7 +251,9 @@ impl<'a> EthernetFrameMut<'a> {
 
     /// Get mutable header
     pub fn header_mut(&mut self) -> Option<&mut EthernetHeader> {
-        crate::util::get_mut_ref::<EthernetHeader>(self.data, 0)
+        EthernetHeader::mut_from_prefix(self.data)
+            .ok()
+            .map(|(header, _)| header)
     }
 
     /// Set destination MAC address

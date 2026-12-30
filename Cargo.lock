@@ -767,6 +767,7 @@ dependencies = [
  "uart_16550",
  "usb_driver",
  "x86_64",
+ "zerocopy",
 ]
 
 [[package]]

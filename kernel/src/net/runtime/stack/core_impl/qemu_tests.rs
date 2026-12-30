@@ -1,4 +1,5 @@
 use super::*;
+use zerocopy::FromBytes as _;
 
 fn register_operational_interface(
     runtime: crate::net::runtime::NetRuntimeHandle,
@@ -493,9 +494,12 @@ pub(crate) fn verify_dhcp_probe_admission(client: &crate::net::services::dhcp::D
         );
         let peer = MacAddress::new([2, 0, 0, 0, 0, 8]);
         let mut reply = [0; ArpPacket::SIZE];
-        crate::util::get_mut_ref::<ArpPacket>(&mut reply, 0)
-            .unwrap()
-            .init_reply(peer, target, client.mac_address, Ipv4Address::ANY);
+        ArpPacket::mut_from_bytes(&mut reply).unwrap().init_reply(
+            peer,
+            target,
+            client.mac_address,
+            Ipv4Address::ANY,
+        );
         stack.process_arp(runtime, if_id, &reply, 5_001, peer);
         assert_eq!(stack.arp_resolve_on(if_id, target, 5_001), Ok(Some(peer)));
     }

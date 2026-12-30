@@ -18,6 +18,7 @@ use crate::net::runtime::manager::{
 use crate::net::runtime::stack::NetworkStack;
 use crate::net::security::firewall::{IpAddress, admit_ingress_fragment_in, check_ingress_in};
 use kernel_api::resource::net::PacketPayload;
+use zerocopy::FromBytes as _;
 
 fn reassembled_on_current_link(link_epoch: u64, operational_epoch: Option<u64>) -> bool {
     operational_epoch == Some(link_epoch)
@@ -307,7 +308,7 @@ impl RuntimeCommandHandler {
         let Some(fixed) = span.read_array::<{ Ipv4Header::MIN_SIZE }>(0) else {
             return;
         };
-        let Some(header) = crate::util::get_ref::<Ipv4Header>(&fixed, 0) else {
+        let Ok(header) = Ipv4Header::ref_from_bytes(&fixed) else {
             return;
         };
         let offset = header.header_len();
@@ -372,7 +373,7 @@ impl RuntimeCommandHandler {
         let Some(fixed) = span.read_array::<{ crate::net::l3::ipv6::IPV6_HEADER_SIZE }>(0) else {
             return;
         };
-        let Some(header) = crate::util::get_ref::<Ipv6Header>(&fixed, 0) else {
+        let Ok(header) = Ipv6Header::ref_from_bytes(&fixed) else {
             return;
         };
         let source = header.source();

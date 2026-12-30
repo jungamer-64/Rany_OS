@@ -3,6 +3,7 @@
 // ============================================================================
 
 use super::*;
+use zerocopy::FromBytes as _;
 
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
@@ -26,8 +27,8 @@ pub fn test_arp_cache() {
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 pub fn test_arp_packet() {
     let mut buffer = [0u8; ArpPacket::SIZE];
-    let packet = crate::util::get_mut_ref::<ArpPacket>(&mut buffer, 0)
-        .expect("Arp packet mutable slice out of bounds");
+    let packet =
+        ArpPacket::mut_from_bytes(&mut buffer).expect("Arp packet mutable slice out of bounds");
 
     let sender_mac = MacAddress::from_octets(0x00, 0x11, 0x22, 0x33, 0x44, 0x55);
     let sender_ip = Ipv4Address::from_octets(192, 168, 1, 1);
@@ -54,7 +55,7 @@ pub fn test_processor_ignores_unrequested_reply() {
     let sender_mac = MacAddress::from_octets(0xa, 0xb, 0xc, 0xd, 0xe, 0xf);
 
     let mut buf = [0u8; ArpPacket::SIZE];
-    let packet = crate::util::get_mut_ref::<ArpPacket>(&mut buf, 0).unwrap();
+    let packet = ArpPacket::mut_from_bytes(&mut buf).unwrap();
     packet.init_reply(
         sender_mac,
         sender_ip,

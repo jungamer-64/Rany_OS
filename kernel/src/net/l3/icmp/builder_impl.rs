@@ -3,6 +3,7 @@
 // ============================================================================
 
 use super::*;
+use zerocopy::FromBytes as _;
 
 impl<'a> IcmpBuilder<'a> {
     /// Create a new ICMP builder
@@ -18,8 +19,9 @@ impl<'a> IcmpBuilder<'a> {
 
     /// Get mutable header
     pub fn header_mut(&mut self) -> &mut IcmpHeader {
-        crate::util::get_mut_ref::<IcmpHeader>(self.buffer, 0)
-            .expect("Icmp header mutable slice out of bounds")
+        IcmpHeader::mut_from_prefix(self.buffer)
+            .expect("builder reserves the complete IcmpHeader at construction")
+            .0
     }
 
     /// Set message type
@@ -73,8 +75,9 @@ impl<'a> IcmpEchoBuilder<'a> {
 
     /// Get mutable header
     pub fn header_mut(&mut self) -> &mut IcmpEchoHeader {
-        crate::util::get_mut_ref::<IcmpEchoHeader>(self.buffer, 0)
-            .expect("Icmp echo header mutable slice out of bounds")
+        IcmpEchoHeader::mut_from_prefix(self.buffer)
+            .expect("builder reserves the complete IcmpEchoHeader at construction")
+            .0
     }
 
     /// Build echo request

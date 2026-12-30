@@ -15,6 +15,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
+use zerocopy::FromBytes as _;
 
 use super::icmpv6::Icmpv6Type;
 use super::ipv4::IpProtocol;
@@ -334,8 +335,17 @@ impl fmt::Display for Ipv6Address {
 pub const IPV6_HEADER_SIZE: usize = 40;
 
 /// IPv6 header (RFC 8200, 40 bytes fixed)
-#[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::KnownLayout,
+    zerocopy::Immutable,
+    zerocopy::Unaligned,
+)]
+#[repr(C)]
 pub struct Ipv6Header {
     /// Version (4 bits) + Traffic Class (8 bits) + Flow Label (20 bits)
     pub version_tc_fl: [u8; 4],
@@ -441,7 +451,7 @@ impl<'a> Ipv6Packet<'a> {
             return None;
         }
 
-        let header = crate::util::get_ref::<Ipv6Header>(data, 0)?;
+        let (header, _) = Ipv6Header::ref_from_prefix(data).ok()?;
         Some(Self { header })
     }
 
@@ -487,7 +497,9 @@ impl<'a> Ipv6PacketMut<'a> {
     /// Get mutable header reference
     #[inline]
     pub fn header_mut(&mut self) -> Option<&mut Ipv6Header> {
-        crate::util::get_mut_ref::<Ipv6Header>(self.data, 0)
+        Ipv6Header::mut_from_prefix(self.data)
+            .ok()
+            .map(|(header, _)| header)
     }
 
     /// Set source address

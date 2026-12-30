@@ -60,8 +60,17 @@ pub enum IpProtocol {
 }
 
 /// IPv4 header (20-60 bytes)
-#[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::KnownLayout,
+    zerocopy::Immutable,
+    zerocopy::Unaligned,
+)]
+#[repr(C)]
 pub struct Ipv4Header {
     /// Version (4 bits) + IHL (4 bits)
     pub version_ihl: u8,

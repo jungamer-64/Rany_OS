@@ -153,8 +153,17 @@ impl From<u8> for RedirectCode {
 }
 
 /// ICMP header
-#[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::KnownLayout,
+    zerocopy::Immutable,
+    zerocopy::Unaligned,
+)]
+#[repr(C)]
 pub struct IcmpHeader {
     /// Message type
     pub icmp_type: u8,
@@ -185,8 +194,17 @@ impl IcmpHeader {
 }
 
 /// ICMP Echo (ping/pong) header extension
-#[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::KnownLayout,
+    zerocopy::Immutable,
+    zerocopy::Unaligned,
+)]
+#[repr(C)]
 pub struct IcmpEchoHeader {
     /// Base ICMP header
     pub base: IcmpHeader,

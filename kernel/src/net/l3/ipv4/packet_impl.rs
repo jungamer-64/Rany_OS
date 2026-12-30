@@ -3,12 +3,13 @@
 // ============================================================================
 
 use super::*;
+use zerocopy::FromBytes as _;
 
 impl Ipv4Header {
     /// Check a complete header read from a possibly segmented packet.
     /// The available packet length includes any bytes beyond this prefix.
     pub(crate) fn parse_prefix(prefix: &[u8], available_packet_len: usize) -> Option<&Self> {
-        let header = crate::util::get_ref::<Self>(prefix, 0)?;
+        let (header, _) = Self::ref_from_prefix(prefix).ok()?;
         let header_len = header.header_len();
         let total_len = usize::from(header.total_length());
         (header.version() == 4
@@ -46,7 +47,9 @@ impl<'a> Ipv4PacketMut<'a> {
 
     /// Get mutable header
     pub fn header_mut(&mut self) -> Option<&mut Ipv4Header> {
-        crate::util::get_mut_ref::<Ipv4Header>(self.data, 0)
+        Ipv4Header::mut_from_prefix(self.data)
+            .ok()
+            .map(|(header, _)| header)
     }
 
     /// Initialize header with default values
@@ -194,10 +197,10 @@ impl<'a> Ipv4PacketMut<'a> {
 
     /// Get total packet length
     pub fn total_len(&self) -> usize {
-        // Use safe helper to read header; buffer length was validated in new()
-        let declared_len = crate::util::get_ref::<Ipv4Header>(self.data, 0)
-            .map(|h| h.total_length() as usize)
-            .unwrap_or(Ipv4Header::MIN_SIZE);
+        let declared_len = Ipv4Header::ref_from_prefix(self.data)
+            .map_or(Ipv4Header::MIN_SIZE, |(header, _)| {
+                usize::from(header.total_length())
+            });
 
         // SECURITY: slice indexing の panic を防ぐため physical buffer size へ clamp する。
         core::cmp::min(declared_len, self.data.len())

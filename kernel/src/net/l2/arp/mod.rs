@@ -77,8 +77,17 @@ impl From<ArpOperation> for u16 {
 }
 
 /// ARP packet header for IPv4 over Ethernet
-#[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::KnownLayout,
+    zerocopy::Immutable,
+    zerocopy::Unaligned,
+)]
+#[repr(C)]
 pub struct ArpPacket {
     /// Hardware type (big-endian)
     pub hardware_type: [u8; 2],

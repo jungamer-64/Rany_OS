@@ -18,6 +18,7 @@ use core::marker::PhantomData;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use zerocopy::FromBytes as _;
 
 use crate::net::datapath::mempool::PacketRef;
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId};
@@ -941,10 +942,11 @@ fn uses_bootstrap_stack(command: &RuntimeCommand) -> bool {
             };
             match frame.network_payload() {
                 Some((EtherType::Arp, _)) => true,
-                Some((EtherType::Ipv4, ip)) => crate::util::get_ref::<Ipv4Header>(ip, 0)
-                    .is_some_and(|header| {
+                Some((EtherType::Ipv4, ip)) => {
+                    Ipv4Header::ref_from_prefix(ip).is_ok_and(|(header, _)| {
                         header.version() == 4 && header.protocol() == IpProtocol::Igmp
-                    }),
+                    })
+                }
                 _ => false,
             }
         }

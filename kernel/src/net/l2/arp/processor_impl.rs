@@ -3,6 +3,7 @@
 // ============================================================================
 
 use super::*;
+use zerocopy::FromBytes as _;
 
 // ============================================================================
 // ARP フラップダンプニング
@@ -73,18 +74,9 @@ impl ArpProcessor {
 
     /// Process an incoming ARP packet
     pub fn process(&self, data: &[u8], current_time: u64, src_mac: MacAddress) -> ArpResult {
-        if data.len() < ArpPacket::SIZE {
+        let Ok((packet, _)) = ArpPacket::ref_from_prefix(data) else {
             return ArpResult::Invalid;
-        }
-
-        // SAFETY: We checked the length.  Instead of holding a reference to a
-        // packed struct (which may generate unaligned loads), copy the header to
-        // an owned value via `read_unaligned`.  That way we avoid any hardware
-        // alignment faults on platforms like ARM.
-        let packet_ref =
-            crate::util::get_ref::<ArpPacket>(data, 0).expect("ARP packet slice out of bounds");
-        let packet: ArpPacket = unsafe { core::ptr::read_unaligned(packet_ref) };
-
+        };
         if !packet.is_valid() {
             return ArpResult::Invalid;
         }
@@ -201,13 +193,7 @@ impl ArpProcessor {
 
     /// Build an ARP request packet
     pub fn build_request(&self, buffer: &mut [u8], target_ip: Ipv4Address) -> Option<usize> {
-        if buffer.len() < ArpPacket::SIZE {
-            return None;
-        }
-
-        // SAFETY: Buffer is large enough
-        let packet = crate::util::get_mut_ref::<ArpPacket>(buffer, 0)
-            .expect("ARP packet slice out of bounds");
+        let (packet, _) = ArpPacket::mut_from_prefix(buffer).ok()?;
 
         packet.init_request(self.local_mac, self.local_ip, target_ip);
         Some(ArpPacket::SIZE)
@@ -220,13 +206,7 @@ impl ArpProcessor {
         target_mac: MacAddress,
         target_ip: Ipv4Address,
     ) -> Option<usize> {
-        if buffer.len() < ArpPacket::SIZE {
-            return None;
-        }
-
-        // SAFETY: Buffer is large enough
-        let packet = crate::util::get_mut_ref::<ArpPacket>(buffer, 0)
-            .expect("ARP packet slice out of bounds");
+        let (packet, _) = ArpPacket::mut_from_prefix(buffer).ok()?;
 
         packet.init_reply(self.local_mac, self.local_ip, target_mac, target_ip);
         Some(ArpPacket::SIZE)
@@ -237,12 +217,7 @@ impl ArpProcessor {
     /// Gratuitous ARP is an ARP request where sender IP = target IP.
     /// Used to announce address changes and update caches on the network.
     pub fn build_gratuitous(&self, buffer: &mut [u8]) -> Option<usize> {
-        if buffer.len() < ArpPacket::SIZE {
-            return None;
-        }
-
-        let packet = crate::util::get_mut_ref::<ArpPacket>(buffer, 0)
-            .expect("ARP packet slice out of bounds");
+        let (packet, _) = ArpPacket::mut_from_prefix(buffer).ok()?;
 
         // Gratuitous: request where sender_ip == target_ip, target_mac = broadcast
         packet.init_request(self.local_mac, self.local_ip, self.local_ip);
@@ -254,12 +229,7 @@ impl ArpProcessor {
     /// ARP probe is used for Duplicate Address Detection (DAD).
     /// sender_ip = 0.0.0.0, target_ip = address being probed.
     pub fn build_probe(&self, buffer: &mut [u8], probe_ip: Ipv4Address) -> Option<usize> {
-        if buffer.len() < ArpPacket::SIZE {
-            return None;
-        }
-
-        let packet = crate::util::get_mut_ref::<ArpPacket>(buffer, 0)
-            .expect("ARP packet slice out of bounds");
+        let (packet, _) = ArpPacket::mut_from_prefix(buffer).ok()?;
 
         // Probe: sender_ip = 0.0.0.0 to avoid polluting caches
         packet.init_request(self.local_mac, Ipv4Address::ANY, probe_ip);
@@ -287,6 +257,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arp_request_is_bounded_by_the_wire_header_even_at_odd_offsets() {
+        let mac = MacAddress::new([2, 3, 4, 5, 6, 7]);
+        let proc = ArpProcessor::new(mac, Ipv4Address::new([192, 0, 2, 1]));
+        let target = Ipv4Address::new([192, 0, 2, 2]);
+        let mut wire = [0xa5; 30];
+        assert_eq!(proc.build_request(&mut wire[1..28], target), None);
+        assert_eq!(wire, [0xa5; 30]);
+        assert_eq!(proc.build_request(&mut wire[1..], target), Some(28));
+        assert_eq!(
+            wire,
+            [
+                0xa5, 0, 1, 8, 0, 6, 4, 0, 1, 2, 3, 4, 5, 6, 7, 192, 0, 2, 1, 0, 0, 0, 0, 0, 0,
+                192, 0, 2, 2, 0xa5,
+            ]
+        );
+        assert_eq!(proc.process(&wire[1..28], 0, mac), ArpResult::Invalid);
+    }
+
+    #[test]
     fn test_arp_probe_response_and_conflict_defense() {
         let our_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
         let our_ip = Ipv4Address::new([192, 168, 1, 100]);
@@ -295,7 +284,7 @@ mod tests {
         let probe_sender_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
         let mut buf = [0u8; 28];
         {
-            let pkt = crate::util::get_mut_ref::<ArpPacket>(&mut buf, 0).unwrap();
+            let pkt = ArpPacket::mut_from_bytes(&mut buf).unwrap();
             pkt.init_request(probe_sender_mac, Ipv4Address::ANY, our_ip);
         }
 
@@ -312,7 +301,7 @@ mod tests {
         // IP Conflict: Another host claims our IP with different MAC
         let conflict_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x03]);
         {
-            let pkt = crate::util::get_mut_ref::<ArpPacket>(&mut buf, 0).unwrap();
+            let pkt = ArpPacket::mut_from_bytes(&mut buf).unwrap();
             pkt.init_request(conflict_mac, our_ip, our_ip);
         }
 
