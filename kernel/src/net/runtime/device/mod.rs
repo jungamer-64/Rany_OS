@@ -3,10 +3,16 @@
 // ============================================================================
 //! Shared network port runtime.
 //!
-//! This layer owns port registration, interface binding, TX admission, ISR-safe
+//! This layer owns port registration, interface binding, TX scheduling, ISR-safe
 //! event delivery, and the runtime object exposed to driver adapters.
 
 extern crate alloc;
+
+mod checksum;
+use crate::resource_registry::tx::{
+    NetPortTx, PortIo, TX_SUBMISSION_BATCH, TxAdmissionCause, TxAdmissionError, TxCompletionError,
+    TxFrame, TxLeaseStats,
+};
 
 use crate::net::l2::ethernet::MacAddress as StackMacAddress;
 use crate::net::l3::ipv4::Ipv4Config;
@@ -31,7 +37,7 @@ use kernel_api::service::netdev::{
     NetDevicePort, NetDriverEvent, NetLogLevel, NetPortId, NetPortRegistration,
     NetPortRuntimeCookie, NetPortRuntimeHandle, NetPortRuntimeOps, NetPortStats, NetTxMeta,
     PrimaryPortPolicy, ReceivedPacket, RxBuffer, RxLeaseError, RxSubmitError, TxDeviceOutcome,
-    TxLeaseId, TxPacketSubmission,
+    TxLeaseId,
 };
 
 const NET_DEVICE_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -234,6 +240,7 @@ fn runtime_complete_tx_lease(
     let handle = port_handle_for_callback(context, port_id).ok_or("device port not registered")?;
     // A stopping port retains its submitted leases for terminal callbacks.
     handle
+        .io
         .tx
         .complete(lease_id, outcome)
         .map_err(TxCompletionError::as_str)
@@ -375,10 +382,9 @@ impl PortLifecycle {
 }
 
 pub struct NetDeviceHandle {
-    driver: Box<dyn NetDevicePort>,
+    io: PortIo,
     binding: NetDeviceBinding,
     runtime: NetPortRuntimeHandle,
-    tx: NetPortTx,
     rx_pool: crate::resource_registry::packet_pool::PacketPool,
     event_sink: Box<NetEventSink>,
     interrupt_moderation: bool,
@@ -400,7 +406,7 @@ impl NetDeviceHandle {
         let tx = match NetPortTx::new(
             usize::from(info.max_tx_segments.get()),
             usize::from(info.queue_pairs),
-            tx::TxChecksumOffload::from_port_flags(info.flags),
+            checksum::plan(info.flags),
         ) {
             Ok(tx) => tx,
             Err(_) => return Err((driver, "TX lease storage allocation failed")),
@@ -424,10 +430,9 @@ impl NetDeviceHandle {
             Err(cause) => return Err((driver, cause)),
         };
         Ok(Self {
-            driver,
+            io: PortIo::new(driver, tx),
             runtime: runtime_handle_for_port(context, binding.port_id),
             binding,
-            tx,
             rx_pool,
             event_sink,
             interrupt_moderation: info.flags & NETDEV_FLAG_INTERRUPT_MODERATION != 0,
@@ -478,28 +483,28 @@ impl NetDeviceHandle {
         if self.lifecycle() != PortLifecycle::Running {
             return Err(TxAdmissionError::new(TxAdmissionCause::PortStopped, frame));
         }
-        self.tx.admit(frame, meta)
+        self.io.tx.admit(frame, meta)
     }
 
     pub(crate) fn tx_stats(&self) -> TxLeaseStats {
-        self.tx.stats()
+        self.io.tx.stats()
     }
 
     pub(crate) const fn max_tx_segments(&self) -> usize {
-        self.tx.max_segments()
+        self.io.tx.max_segments()
     }
 
     pub const fn binding(&self) -> NetDeviceBinding {
         self.binding
     }
 
-    pub fn driver(&self) -> &dyn NetDevicePort {
-        self.driver.as_ref()
+    fn driver(&self) -> &dyn kernel_api::service::netdev::NetPortControl {
+        self.io.control()
     }
 
     fn info_in(&self, runtime: NetRuntimeHandle) -> NetDeviceInfo {
         let binding = self.binding();
-        let mut info = self.driver.info();
+        let mut info = self.driver().info();
         info.port_id = binding.port_id;
         info.if_id = Some(binding.if_id.0);
         info.flags |= NETDEV_FLAG_BOUND_PORT;
@@ -545,7 +550,7 @@ impl NetDeviceHandle {
                 Ordering::Acquire,
             )
             .map_err(|_| kernel_api::error::KapiError::Busy)?;
-        self.tx.close_and_release_queued();
+        self.io.tx.close_and_release_queued();
         self.event_sink.wake();
         Ok(PortShutdown(self))
     }
@@ -562,9 +567,8 @@ impl PortShutdown<'_> {
             .driver_gate
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        let result = handle.driver.stop();
+        let result = handle.io.stop();
         let state = if result.is_ok() {
-            handle.tx.release_after_stop();
             PortLifecycle::Stopped
         } else {
             PortLifecycle::StopFailed
@@ -592,7 +596,7 @@ fn with_port_handle_in<R>(
 /// port until stop closes admission and wakes it. The driver adapter enters
 /// its own domain at each device call while these workers stay kernel-owned.
 fn start_port_workers(handle: &Arc<NetDeviceHandle>) -> Result<(), &'static str> {
-    for queue in 0..handle.tx.queue_count() {
+    for queue in 0..handle.io.tx.queue_count() {
         crate::task::spawn_in_domain(
             tx_worker(Arc::clone(handle), queue),
             crate::task::TaskOptions::any(),
@@ -627,7 +631,7 @@ impl DeviceQueueWaitFuture<'_> {
         match self.handle.lifecycle() {
             PortLifecycle::Starting => false,
             PortLifecycle::Running => match self.kind {
-                DeviceQueueKind::Tx(queue) => self.handle.tx.has_queued(queue),
+                DeviceQueueKind::Tx(queue) => self.handle.io.tx.has_queued(queue),
                 DeviceQueueKind::Event => !self.handle.event_sink.is_empty(),
                 DeviceQueueKind::PortStart => true,
             },
@@ -644,7 +648,7 @@ impl Future for DeviceQueueWaitFuture<'_> {
             return Poll::Ready(());
         }
         match self.kind {
-            DeviceQueueKind::Tx(queue) => self.handle.tx.register_waker(queue, cx.waker()),
+            DeviceQueueKind::Tx(queue) => self.handle.io.tx.register_waker(queue, cx.waker()),
             DeviceQueueKind::Event | DeviceQueueKind::PortStart => {
                 self.handle.event_sink.waker.register(cx.waker())
             }
@@ -669,6 +673,9 @@ async fn tx_worker(handle: Arc<NetDeviceHandle>, queue: usize) {
                 .driver_gate
                 .read()
                 .unwrap_or_else(|error| error.into_inner());
+            handle
+                .io
+                .drive(queue, || handle.lifecycle() == PortLifecycle::Running)
         };
         if processed == 0 {
             DeviceQueueWaitFuture {
@@ -709,13 +716,13 @@ fn poll_port(
     last_counts: &mut Option<(u64, u64)>,
 ) -> Result<bool, &'static str> {
     let packet_counts = || {
-        let stats = handle.driver.stats();
+        let stats = handle.driver().stats();
         (stats.rx_packets, stats.tx_packets)
     };
     let mut previous = last_counts.unwrap_or_else(packet_counts);
     let mut made_progress = false;
     for _ in 0..rounds {
-        handle.driver.poll(handle.binding.if_id.0)?;
+        handle.driver().poll(handle.binding.if_id.0)?;
         let current = packet_counts();
         *last_counts = Some(current);
         if current == previous {
@@ -728,10 +735,10 @@ fn poll_port(
 }
 
 fn rearm_port(handle: &NetDeviceHandle) -> Result<(), &'static str> {
-    handle.driver.set_interrupts_enabled(true)?;
+    handle.driver().set_interrupts_enabled(true)?;
     // A completion may have arrived after the last empty poll, while
     // interrupts were still suppressed. Observe it with delivery armed.
-    handle.driver.poll(handle.binding.if_id.0)
+    handle.driver().poll(handle.binding.if_id.0)
 }
 
 async fn event_worker(handle: Arc<NetDeviceHandle>) {
@@ -821,8 +828,8 @@ async fn event_worker(handle: Arc<NetDeviceHandle>) {
                         *interval_ms = ACTIVE_PORT_POLL_MS;
                     }
                     match event {
-                        NetDriverEvent::Poll => handle.driver.poll(binding.if_id.0),
-                        _ => handle.driver.handle_event(binding.if_id.0, event),
+                        NetDriverEvent::Poll => handle.driver().poll(binding.if_id.0),
+                        _ => handle.driver().handle_event(binding.if_id.0, event),
                     }
                 }
                 PortWork::AdaptivePoll => {
@@ -843,7 +850,7 @@ async fn event_worker(handle: Arc<NetDeviceHandle>) {
                         }
                         PortEventMode::InterruptsArmed | PortEventMode::BusyPolling => {
                             let start = if matches!(mode, PortEventMode::InterruptsArmed) {
-                                handle.driver.set_interrupts_enabled(false)
+                                handle.driver().set_interrupts_enabled(false)
                             } else {
                                 Ok(())
                             };
@@ -1170,7 +1177,7 @@ fn register_port_with_policy_in(
     }
 
     let startup = start_port_workers(&handle)
-        .and_then(|()| handle.driver.start(handle.runtime))
+        .and_then(|()| handle.driver().start(handle.runtime))
         .and_then(|()| handle.publish_running(runtime, config));
     if let Err(cause) = startup {
         return Err(finish_failed_registration(runtime, &handle, cause));
@@ -1198,7 +1205,7 @@ fn prepare_port_registration(
                 .map_err(|(_, cause)| cause)?;
         // Finish allocating the private owner before the first driver bind.
         let handle = Arc::try_new(handle).map_err(|_| "network port handle allocation failed")?;
-        handle.driver.bind(if_id.0)?;
+        handle.driver().bind(if_id.0)?;
         Ok(handle)
     })();
     if prepared.is_err() {

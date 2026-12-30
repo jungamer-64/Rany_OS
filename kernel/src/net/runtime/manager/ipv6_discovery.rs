@@ -6,7 +6,7 @@ use crate::net::l3::ipv6::address_state::{
     MAX_IPV6_ADDRESSES, expiration_at,
 };
 use crate::net::l3::ndp::NdpOption;
-use crate::net::runtime::device::tx::TxReceipt;
+use crate::resource_registry::tx::TxReceipt;
 
 const MAX_ON_LINK_PREFIXES: usize = 8;
 const MAX_ADVERTISED_ROUTERS: usize = 4;

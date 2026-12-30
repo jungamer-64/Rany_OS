@@ -1048,10 +1048,8 @@ unsafe impl NetDevicePort for NetdevPortAdapter {
             .map_err(|_| "network callback owner is not runnable")?;
         // Submissions on different TX queues run concurrently; each builds
         // its descriptors in its own bounded array.
-        let mut abi_segments = arrayvec::ArrayVec::<
-            AbiNetTxSegment,
-            { net_device_runtime::TX_FRAME_MAX_SEGMENTS },
-        >::new();
+        let mut abi_segments =
+            arrayvec::ArrayVec::<AbiNetTxSegment, { tx::TX_FRAME_MAX_SEGMENTS }>::new();
         if submission.regions().len() > usize::from(self.max_tx_segments.get()) {
             return Err("standalone netdev TX segment limit exceeded");
         }

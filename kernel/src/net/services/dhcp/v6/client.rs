@@ -730,8 +730,8 @@ pub(crate) mod tests {
 
     #[cfg(all(feature = "qemu-test-export", target_os = "none"))]
     fn assign_link_local(client: &DhcpV6Client) {
-        use crate::net::runtime::device::tx::TxReceipt;
         use crate::net::runtime::manager::DadEvent;
+        use crate::resource_registry::tx::TxReceipt;
         use kernel_api::service::netdev::TxDeviceOutcome;
 
         set_up(client);

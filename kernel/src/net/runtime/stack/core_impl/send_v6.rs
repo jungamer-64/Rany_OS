@@ -12,9 +12,9 @@
 
 use super::*;
 use crate::net::l4::udp::{build_datagram, datagram_length};
-use crate::net::runtime::device::tx::TxReporter;
 use crate::net::runtime::manager::Ipv6Path;
 use crate::net::types::{InterfaceScope, NetworkError};
+use crate::resource_registry::tx::TxReporter;
 use core::sync::atomic::AtomicU32;
 
 fn set_packet_visible_len(
@@ -855,8 +855,8 @@ fn ndp_link_epoch_scopes_neighbors_retries_pending_data_and_peer_updates() {
     use crate::net::l4::udp::{UdpPayload, UdpPorts};
     use crate::net::runtime::command::{ControlCommand, RuntimeCommand};
     use crate::net::runtime::command_handler::{EventHandleResult, RuntimeCommandHandler};
-    use crate::net::runtime::device::tx::TxReceipt;
     use crate::net::runtime::manager::{self, DadEvent, LinkState, PrimaryPreference};
+    use crate::resource_registry::tx::TxReceipt;
     use kernel_api::service::netdev::TxDeviceOutcome;
 
     let runtime = crate::net::runtime::context::tests::runtime_fixture();

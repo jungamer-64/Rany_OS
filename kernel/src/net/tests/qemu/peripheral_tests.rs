@@ -1245,7 +1245,7 @@ fn run_fake_ports_smp_flow_failover() -> Option<()> {
     crate::net::runtime::device::transmit_frame_in(
         runtime,
         if_a,
-        crate::net::runtime::device::TxFrame::whole(stopped_tx),
+        crate::resource_registry::tx::TxFrame::whole(stopped_tx),
         NetTxMeta::default(),
     )
     .is_err()

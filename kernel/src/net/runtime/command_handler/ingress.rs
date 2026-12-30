@@ -567,13 +567,13 @@ fn direct_and_reassembled_ipv6_recheck_the_destination_after_address_expiry() {
     use crate::net::l4::udp::{UdpEndpoint, UdpPayload};
     use crate::net::payload::PacketPayloadView;
     use crate::net::runtime::command::{IngressCommand, RuntimeCommand};
-    use crate::net::runtime::device::tx::TxReceipt;
     use crate::net::runtime::manager::{self, DadEvent, LinkState, PrimaryPreference};
     use crate::net::runtime::stack::NetworkConfig;
     use crate::net::security::firewall::{
         FirewallAction, FirewallDirection, set_default_policy_in,
     };
     use crate::net::types::InterfaceScope;
+    use crate::resource_registry::tx::TxReceipt;
     use core::sync::atomic::Ordering;
     use kernel_api::service::netdev::TxDeviceOutcome;
 

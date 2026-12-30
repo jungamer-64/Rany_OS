@@ -6,7 +6,7 @@ use crate::net::l4::tcp::segment::{TcpSegmentBuilder, send_tcp_segment_payload_i
 use crate::net::l4::tcp::tcb::tcp_flags;
 use crate::net::l4::types::EndpointAddr;
 use crate::net::payload::{GeneratedPacketWriter, PacketPayloadView};
-use crate::net::runtime::device::TxBody;
+use crate::resource_registry::tx::TxBody;
 use kernel_api::resource::net::DEFAULT_PACKET_HEADROOM;
 use kernel_api::resource::net::PacketPayload;
 

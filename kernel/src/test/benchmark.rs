@@ -1039,7 +1039,7 @@ async fn send_benchmark_tcp_burst(
             if_id,
             local,
             remote,
-            crate::net::runtime::device::TxBody::Owned(segment),
+            crate::resource_registry::tx::TxBody::Owned(segment),
         )
         .map_err(|_| "network benchmark TCP send was not admitted")?;
     }

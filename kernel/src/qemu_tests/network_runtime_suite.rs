@@ -1,10 +1,7 @@
-use crate::net::runtime::device::tx::{TxObservation, TxReceipt};
-use crate::net::runtime::device::{
-    TxAdmissionCause, TxBody, TxFrame, list_port_infos_in, port_max_tx_segments_in,
-    transmit_frame_in,
-};
+use crate::net::runtime::device::{list_port_infos_in, port_max_tx_segments_in, transmit_frame_in};
 use crate::net::runtime::manager::{NetIfId, is_interface_operational_in};
 use crate::net::runtime::{NetRuntimeHandle, default_runtime};
+use crate::resource_registry::tx::{TxAdmissionCause, TxBody, TxFrame, TxObservation, TxReceipt};
 use crate::task::{TimeoutResult, with_timeout};
 use alloc::vec::Vec;
 use kernel_api::resource::net::PacketPayload;

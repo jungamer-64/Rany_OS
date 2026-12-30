@@ -1,11 +1,12 @@
-use super::tx::{self, NetPortTx};
 use super::*;
 use crate::net::runtime::NetRuntimeHandle;
+use crate::resource_registry::tx::{self, NetPortTx, TxBody, TxSubmissionOutcome};
 use alloc::task::Wake;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
 use kernel_api::resource::net::{PacketByteCount, PacketPayload, PacketRef};
 use kernel_api::service::netdev::NetRxMeta;
+use kernel_api::service::netdev::TxPacketSubmission;
 use kernel_api::service::netdev::{NetPortControl, SoftwarePort};
 
 struct WakeCounter(AtomicUsize);
@@ -875,15 +876,58 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
     assert!(unregister_test_port(runtime, if_id));
 }
 
+fn checksum_offload_seeds_only_admitted_frames(_runtime: NetRuntimeHandle) {
+    let tx = NetPortTx::new(
+        1,
+        1,
+        checksum::plan(kernel_api::service::netdev::NETDEV_FLAG_TX_CSUM_PARTIAL),
+    )
+    .expect("TX queue");
+    let frame = || {
+        let mut packet = packet_fixture(54);
+        let bytes = packet.data_mut();
+        bytes.fill(0);
+        bytes[12..14].copy_from_slice(&[0x08, 0x00]);
+        bytes[14] = 0x45;
+        bytes[16..18].copy_from_slice(&40u16.to_be_bytes());
+        bytes[23] = 6;
+        bytes[26..34].copy_from_slice(&[192, 0, 2, 1, 198, 51, 100, 2]);
+        bytes[46] = 0x50;
+        bytes[50..52].copy_from_slice(&[0x12, 0x34]);
+        TxFrame::whole(PacketPayload::try_single(packet).expect("TCP frame"))
+    };
+    assert!(tx.admit(frame(), NetTxMeta::default()).is_ok());
+    assert_eq!(
+        tx.submit_batch(0, |submission, meta| {
+            let id = submission.lease_id();
+            assert_eq!(meta.checksum_start, Some(34));
+            assert_eq!(meta.checksum_offset, Some(16));
+            let bytes = submission.chunks().next().unwrap();
+            assert_eq!(bytes[50..52], [0xec, 0x51]);
+            tx.complete(id, TxDeviceOutcome::Transmitted)
+                .expect("completion");
+            TxSubmissionOutcome::Accepted
+        }),
+        1
+    );
+    tx.close_and_release_queued();
+    let rejected = tx
+        .admit(frame(), NetTxMeta::default())
+        .expect_err("closed queue");
+    let (_, body) = rejected.into_frame().into_parts();
+    assert_eq!(body.payload().segments()[0].data()[50..52], [0x12, 0x34]);
+}
+
 fn port_tx(max_segments: usize) -> NetPortTx {
-    NetPortTx::new(max_segments, 1, tx::TxChecksumOffload::Disabled).expect("test TX lease storage")
+    NetPortTx::new(max_segments, 1, None).expect("test TX lease storage")
 }
 
 /// Submit the oldest queued lease and let the fake device accept it.
 fn accept_next(tx: &NetPortTx) -> TxLeaseId {
     let mut lease_id = None;
     assert_eq!(
-        tx.submit_batch(0, |id, _, _| {
+        tx.submit_batch(0, |submission, _| {
+            let id = submission.lease_id();
             assert!(lease_id.replace(id).is_none());
             TxSubmissionOutcome::Accepted
         }),
@@ -906,7 +950,9 @@ fn admitted_frame_regions_follow_header_then_body(_runtime: NetRuntimeHandle) {
     .expect("admitted frame");
     let mut lease_id = None;
     assert_eq!(
-        tx.submit_batch(0, |id, regions, _| {
+        tx.submit_batch(0, |submission, _| {
+            let id = submission.lease_id();
+            let regions = submission.regions();
             lease_id = Some(id);
             let layout: Vec<_> = regions
                 .iter()
@@ -947,12 +993,12 @@ fn small_leading_body_segment_moves_into_header_to_fit_fanout(_runtime: NetRunti
     .ok()
     .expect("coalesced frame fits two descriptors");
     assert_eq!(
-        tx.submit_batch(0, |_, regions, _| {
+        tx.submit_batch(0, |submission, _| {
+            let regions = submission.regions();
             assert_eq!(regions.len(), 2);
             assert_eq!(regions[0].physical_address(), expected_addresses[0]);
             assert_eq!(regions[0].len().get(), 18);
-            // SAFETY: the fixture region is initialized and no device accesses it.
-            let moved = unsafe { core::slice::from_raw_parts(regions[0].cpu_ptr().add(14), 4) };
+            let moved = &submission.chunks().next().unwrap()[14..18];
             assert_eq!(moved, b"tcph");
             assert_eq!(regions[1].physical_address(), expected_addresses[1]);
             TxSubmissionOutcome::Rejected
@@ -999,7 +1045,7 @@ fn frame_beyond_fanout_is_returned_unchanged(_runtime: NetRuntimeHandle) {
     assert_eq!(header.as_ref().map(PacketRef::len), Some(14));
     assert_eq!(body.total_len(), 32);
     assert_eq!(
-        tx.submit_batch(0, |_, _, _| panic!("rejected frame must not be queued")),
+        tx.submit_batch(0, |_, _| panic!("rejected frame must not be queued")),
         0
     );
     drop((header, body));
@@ -1036,7 +1082,8 @@ fn synchronous_completion_releases_backing_after_the_descriptor_visit(_runtime: 
         .expect("admitted frame");
     let mut lease_id = None;
     assert_eq!(
-        tx.submit_batch(0, |id, _, _| {
+        tx.submit_batch(0, |submission, _| {
+            let id = submission.lease_id();
             lease_id = Some(id);
             tx.complete(id, TxDeviceOutcome::Transmitted)
                 .expect("completion during submission");
@@ -1066,7 +1113,8 @@ fn driver_rejection_releases_backing_without_a_completion(_runtime: NetRuntimeHa
         .ok()
         .expect("admitted frame");
     assert_eq!(
-        tx.submit_batch(0, |lease_id, _, _| {
+        tx.submit_batch(0, |submission, _| {
+            let lease_id = submission.lease_id();
             assert_eq!(tx.complete(lease_id, TxDeviceOutcome::Transmitted), Ok(()));
             TxSubmissionOutcome::Rejected
         }),
@@ -1092,28 +1140,29 @@ fn tx_batch_preserves_queue_order_and_individual_outcomes(_runtime: NetRuntimeHa
 
     let mut index = 0;
     let mut delayed = None;
-    let mut submit =
-        |id, regions: &[kernel_api::resource::net::PacketDmaRegion], meta: NetTxMeta| {
-            assert_eq!(meta.queue_index, Some(0));
-            assert_eq!(
-                regions[0].physical_address().as_u64(),
-                releases.address(index)
-            );
-            let outcome = match index {
-                0 => {
-                    delayed = Some(id);
-                    TxSubmissionOutcome::Accepted
-                }
-                1 => TxSubmissionOutcome::Rejected,
-                _ => {
-                    tx.complete(id, TxDeviceOutcome::Transmitted)
-                        .expect("synchronous completion");
-                    TxSubmissionOutcome::Accepted
-                }
-            };
-            index += 1;
-            outcome
+    let mut submit = |submission: TxPacketSubmission<'_>, meta: NetTxMeta| {
+        let id = submission.lease_id();
+        let regions = submission.regions();
+        assert_eq!(meta.queue_index, Some(0));
+        assert_eq!(
+            regions[0].physical_address().as_u64(),
+            releases.address(index)
+        );
+        let outcome = match index {
+            0 => {
+                delayed = Some(id);
+                TxSubmissionOutcome::Accepted
+            }
+            1 => TxSubmissionOutcome::Rejected,
+            _ => {
+                tx.complete(id, TxDeviceOutcome::Transmitted)
+                    .expect("synchronous completion");
+                TxSubmissionOutcome::Accepted
+            }
         };
+        index += 1;
+        outcome
+    };
     assert_eq!(tx.submit_batch(0, &mut submit), TX_SUBMISSION_BATCH);
     assert_eq!(releases.retired(), TX_SUBMISSION_BATCH - 1);
     assert_eq!(tx.submit_batch(0, submit), 2);
@@ -1154,7 +1203,7 @@ fn stop_during_tx_batch_releases_only_unsubmitted_leases(runtime: NetRuntimeHand
             .read()
             .unwrap_or_else(|error| error.into_inner());
         assert_eq!(
-            handle.tx.submit_batch(0, |_, _, _| {
+            handle.io.tx.submit_batch(0, |_, _| {
                 offered += 1;
                 if offered == 1 {
                     TxSubmissionOutcome::Accepted
@@ -1170,7 +1219,7 @@ fn stop_during_tx_batch_releases_only_unsubmitted_leases(runtime: NetRuntimeHand
             2
         );
     }
-    assert!(!handle.tx.has_queued(0));
+    assert!(!handle.io.tx.has_queued(0));
     assert_eq!(releases.retired(), FRAMES - 1);
     let stats = handle.tx_stats();
     assert_eq!(stats.released_unsubmitted, (FRAMES - 1) as u64);
@@ -1215,8 +1264,10 @@ fn tx_wakes_parked_worker_when_the_queue_becomes_nonempty(runtime: NetRuntimeHan
         assert_eq!(counter.0.load(Ordering::Relaxed), expected_wakes);
         assert!(Pin::new(&mut wait).poll(&mut context).is_ready());
         assert_eq!(
-            handle.tx.submit_batch(0, |lease, _, _| {
+            handle.io.tx.submit_batch(0, |submission, _| {
+                let lease = submission.lease_id();
                 handle
+                    .io
                     .tx
                     .complete(lease, TxDeviceOutcome::Transmitted)
                     .expect("synchronous completion");
@@ -1265,7 +1316,7 @@ fn completion_of_another_ports_lease_is_rejected(_runtime: NetRuntimeHandle) {
 }
 
 fn concurrent_tx_batches_keep_their_own_completion_prefix(_runtime: NetRuntimeHandle) {
-    let tx = NetPortTx::new(8, 2, tx::TxChecksumOffload::Disabled).expect("two TX queues");
+    let tx = NetPortTx::new(8, 2, None).expect("two TX queues");
     let releases = Backings::default();
     for index in 0..=TX_SUBMISSION_BATCH {
         let packet = releases.packet(8);
@@ -1278,11 +1329,13 @@ fn concurrent_tx_batches_keep_their_own_completion_prefix(_runtime: NetRuntimeHa
     }
     let mut offered = 0;
     assert_eq!(
-        tx.submit_batch(0, |id, _, _| {
+        tx.submit_batch(0, |submission, _| {
+            let id = submission.lease_id();
             offered += 1;
             if offered == TX_SUBMISSION_BATCH {
                 assert_eq!(
-                    tx.submit_batch(1, |other, _, _| {
+                    tx.submit_batch(1, |submission, _| {
+                        let other = submission.lease_id();
                         tx.complete(other, TxDeviceOutcome::Transmitted)
                             .expect("other queue can finish within this queue's offer");
                         TxSubmissionOutcome::Accepted
@@ -1339,7 +1392,7 @@ fn successful_stop_releases_queued_and_device_owned_leases_after_quiesce(
         .transmit(TxFrame::whole(owned_payload), NetTxMeta::default())
         .ok()
         .expect("first frame admitted");
-    let _device_owned = accept_next(&handle.tx);
+    let _device_owned = accept_next(&handle.io.tx);
 
     let queued_releases = Backings::default();
     let queued_payload =
@@ -1387,7 +1440,7 @@ fn failed_stop_keeps_device_owned_lease_until_completion(runtime: NetRuntimeHand
         .transmit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
         .expect("frame admitted");
-    let lease_id = accept_next(&handle.tx);
+    let lease_id = accept_next(&handle.io.tx);
 
     assert_eq!(
         handle
@@ -1398,6 +1451,7 @@ fn failed_stop_keeps_device_owned_lease_until_completion(runtime: NetRuntimeHand
     );
     assert_eq!(releases.retired(), 0);
     handle
+        .io
         .tx
         .complete(lease_id, TxDeviceOutcome::OutcomeUnknown)
         .expect("late completion of a retained lease");
@@ -1532,7 +1586,7 @@ pub(crate) async fn device_ownership() -> bool {
         ),
         (
             "checksum_offload_seeds_only_admitted_frames",
-            tx::tests::checksum_offload_seeds_only_admitted_frames,
+            checksum_offload_seeds_only_admitted_frames,
         ),
         (
             "retained_body_outlives_its_owner_until_completion",

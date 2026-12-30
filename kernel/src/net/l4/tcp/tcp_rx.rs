@@ -39,9 +39,9 @@ use crate::net::l4::types::{
 };
 use crate::net::payload::{FixedPayloadBytes, OwnedPayloadWindow};
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::device::TxBody;
 use crate::net::runtime::manager::NetIfId;
 use crate::net::runtime::transport::tcp_table_in;
+use crate::resource_registry::tx::TxBody;
 use crate::sync::PoisonLock;
 use kernel_api::resource::net::PacketPayload;
 

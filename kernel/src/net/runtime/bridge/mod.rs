@@ -109,9 +109,9 @@ fn count_interface_packet_in(
 pub(crate) fn transmit_from_stack_in(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
-    frame: device::TxFrame,
+    frame: crate::resource_registry::tx::TxFrame,
     meta: kernel_api::service::netdev::NetTxMeta,
-) -> Result<(), device::TxAdmissionError> {
+) -> Result<(), crate::resource_registry::tx::TxAdmissionError> {
     let frame_len = frame.total_len();
     let admitted = device::transmit_frame_in(runtime, if_id, frame, meta);
     let observability = observability_in(runtime);

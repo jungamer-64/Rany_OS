@@ -5,8 +5,8 @@
 use super::NetIfId;
 use super::*;
 use crate::net::payload::PacketPayloadView;
-use crate::net::runtime::device::{TxAdmissionError, TxBody, TxFrame};
 use crate::net::types::NetworkError;
+use crate::resource_registry::tx::{TxAdmissionError, TxBody, TxFrame};
 use kernel_api::resource::net::{PacketByteCount, PacketPayload, PacketRef, RetainedPayloadFront};
 
 /// The original datagram must fit the IPv4 total-length field even when
@@ -451,7 +451,7 @@ impl NetworkStack {
             Ok(()) => Ok(()),
             Err(error) => {
                 let cause = match error.cause() {
-                    crate::net::runtime::device::TxAdmissionCause::TooManySegments => {
+                    crate::resource_registry::tx::TxAdmissionCause::TooManySegments => {
                         crate::net::types::NetworkError::BufferTooSmall
                     }
                     _ => crate::net::types::NetworkError::TransmitFailed,
@@ -580,7 +580,7 @@ impl NetworkStack {
             Ok(()) => Ok(()),
             Err(error) => {
                 let cause = match error.cause() {
-                    crate::net::runtime::device::TxAdmissionCause::TooManySegments => {
+                    crate::resource_registry::tx::TxAdmissionCause::TooManySegments => {
                         crate::net::types::NetworkError::BufferTooSmall
                     }
                     _ => crate::net::types::NetworkError::TransmitFailed,
@@ -1040,7 +1040,8 @@ impl NetworkStack {
                 .map_err(|_| NetworkError::ResourceExhausted)?;
             let packet = NdpProcessor::build_dad_ns(self.runtime, address, &nonce)
                 .ok_or(NetworkError::ResourceExhausted)?;
-            let (receipt, reporter) = crate::net::runtime::device::tx::TxReceipt::reserve()?;
+            let (receipt, reporter) = crate::resource_registry::tx::TxReceipt::reserve()
+                .map_err(|_| crate::net::types::NetworkError::ResourceExhausted)?;
             if manager::update_ipv6_dad_in(
                 self.runtime,
                 if_id,

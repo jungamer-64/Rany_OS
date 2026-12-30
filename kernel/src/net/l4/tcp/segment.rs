@@ -7,7 +7,7 @@
 
 use super::tcb::tcp_flags;
 use crate::net::l4::types::{EndpointAddr, EndpointError};
-use crate::net::runtime::device::TxBody;
+use crate::resource_registry::tx::TxBody;
 use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketByteCount, PacketPayload};
 
 #[inline]

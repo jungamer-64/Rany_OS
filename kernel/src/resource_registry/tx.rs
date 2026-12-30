@@ -20,10 +20,9 @@
 
 extern crate alloc;
 
-use crate::net::l3::ipv4::{IpProtocol, Ipv4Address, pseudo_header_checksum};
-use crate::net::l3::ipv6::{Ipv6Address, ipv6_pseudo_header_checksum};
 use crate::sync::PoisonLock;
 use crate::sync::atomic_waker::AtomicWaker;
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -37,7 +36,7 @@ use kernel_api::resource::net::{
     RetainedPayload, RetainedPayloadFront,
 };
 use kernel_api::service::netdev::{
-    NETDEV_FLAG_TX_CSUM_OFFLOAD, NETDEV_FLAG_TX_CSUM_PARTIAL, NetTxMeta, TxDeviceOutcome, TxLeaseId,
+    NetDevicePort, NetPortControl, NetTxMeta, TxDeviceOutcome, TxLeaseId, TxPacketSubmission,
 };
 
 /// Number of frames a port may hold between admission and completion.
@@ -61,7 +60,7 @@ const TX_HEADER_COALESCE_MAX: usize = 64;
 /// Upper bound on the TX queues a port drives, independent of the device.
 pub(crate) const TX_MAX_QUEUES: usize = 8;
 
-pub(super) const TX_SUBMISSION_BATCH: usize = 16;
+pub(crate) const TX_SUBMISSION_BATCH: usize = 16;
 
 /// L3 body of a frame.
 #[derive(Debug)]
@@ -136,9 +135,9 @@ pub(crate) enum TxObservation {
 pub(crate) struct TxReceipt(Arc<Mutex<TxObservation>>);
 
 impl TxReceipt {
-    pub(crate) fn reserve() -> Result<(Self, TxReporter), crate::net::types::NetworkError> {
-        let status = Arc::try_new(Mutex::new(TxObservation::Pending))
-            .map_err(|_| crate::net::types::NetworkError::ResourceExhausted)?;
+    pub(crate) fn reserve() -> Result<(Self, TxReporter), TxPortAllocationError> {
+        let status =
+            Arc::try_new(Mutex::new(TxObservation::Pending)).map_err(|_| TxPortAllocationError)?;
         Ok((Self(Arc::clone(&status)), TxReporter(Some(status))))
     }
 
@@ -484,111 +483,16 @@ pub(crate) struct NetPortTx {
     slab: PoisonLock<TxSlab>,
     queues: Vec<TxQueueWorker>,
     max_segments: usize,
-    checksum: TxChecksumOffload,
+    checksum: Option<ChecksumPlan>,
     counters: TxLeaseCounters,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum TxChecksumOffload {
-    Disabled,
-    Transport,
-    Partial,
-}
+pub(crate) type ChecksumPlan = fn(&[u8]) -> Option<TxChecksumPreparation>;
 
-impl TxChecksumOffload {
-    pub(super) const fn from_port_flags(flags: u32) -> Self {
-        if flags & NETDEV_FLAG_TX_CSUM_PARTIAL != 0 {
-            Self::Partial
-        } else if flags & NETDEV_FLAG_TX_CSUM_OFFLOAD != 0 {
-            Self::Transport
-        } else {
-            Self::Disabled
-        }
-    }
-
-    fn prepare(self, frame: &TxFrame) -> Option<TxChecksumPreparation> {
-        if matches!(self, Self::Disabled) || frame.header.is_some() {
-            return None;
-        }
-        let TxBody::Owned(payload) = &frame.body else {
-            return None;
-        };
-        let [segment] = payload.segments() else {
-            return None;
-        };
-        let bytes = segment.data();
-        let protocol_at = |offset| match *bytes.get(offset)? {
-            6 => Some(IpProtocol::Tcp),
-            17 => Some(IpProtocol::Udp),
-            _ => None,
-        };
-        let (start, length, protocol, sum) = match (bytes.get(12..14)?, bytes.get(14)? >> 4) {
-            ([0x08, 0x00], 4) if bytes.len() >= 34 => {
-                let ihl = usize::from(bytes[14] & 0x0f) * 4;
-                let total = u16::from_be_bytes([bytes[16], bytes[17]]);
-                let fragment = u16::from_be_bytes([bytes[20], bytes[21]]);
-                if ihl < 20 || fragment & 0x3fff != 0 {
-                    return None;
-                }
-                let length = total.checked_sub(ihl as u16)?;
-                let protocol = protocol_at(23)?;
-                let sum = pseudo_header_checksum(
-                    Ipv4Address::new(bytes[26..30].try_into().ok()?),
-                    Ipv4Address::new(bytes[30..34].try_into().ok()?),
-                    protocol,
-                    length,
-                );
-                (14 + ihl, length, protocol, sum)
-            }
-            ([0x86, 0xdd], 6) if bytes.len() >= 54 => {
-                let length = u16::from_be_bytes([bytes[18], bytes[19]]);
-                let protocol = protocol_at(20)?;
-                let sum = ipv6_pseudo_header_checksum(
-                    &Ipv6Address::new(bytes[22..38].try_into().ok()?),
-                    &Ipv6Address::new(bytes[38..54].try_into().ok()?),
-                    protocol,
-                    u32::from(length),
-                );
-                (54, length, protocol, sum)
-            }
-            _ => return None,
-        };
-        // Partial offload covers every byte after start, including any
-        // trailing data. Require an exact transport span.
-        let transport = bytes.get(start..)?;
-        if transport.len() != usize::from(length) {
-            return None;
-        }
-        let offset: u16 = match protocol {
-            IpProtocol::Tcp if transport.len() >= 20 => 16,
-            IpProtocol::Udp
-                if transport.len() >= 8
-                    && u16::from_be_bytes([transport[4], transport[5]]) == length =>
-            {
-                6
-            }
-            _ => return None,
-        };
-        let seed = match self {
-            Self::Partial => {
-                let sum = (sum & 0xffff) + (sum >> 16);
-                ((sum & 0xffff) + (sum >> 16)) as u16
-            }
-            Self::Transport => 0,
-            Self::Disabled => return None,
-        };
-        Some(TxChecksumPreparation {
-            start: u16::try_from(start).ok()?,
-            offset,
-            seed,
-        })
-    }
-}
-
-struct TxChecksumPreparation {
-    start: u16,
-    offset: u16,
-    seed: u16,
+pub(crate) struct TxChecksumPreparation {
+    pub(crate) start: u16,
+    pub(crate) offset: u16,
+    pub(crate) seed: u16,
 }
 
 impl TxChecksumPreparation {
@@ -620,7 +524,7 @@ impl NetPortTx {
     pub(crate) fn new(
         device_max_segments: usize,
         device_queues: usize,
-        checksum: TxChecksumOffload,
+        checksum: Option<ChecksumPlan>,
     ) -> Result<Self, TxPortAllocationError> {
         let queues = device_queues.clamp(1, TX_MAX_QUEUES);
         let mut slots = Vec::new();
@@ -705,7 +609,15 @@ impl NetPortTx {
         mut meta: NetTxMeta,
     ) -> Result<(), TxAdmissionError> {
         let checksum = if meta.checksum_start.is_none() && meta.checksum_offset.is_none() {
-            self.checksum.prepare(&frame)
+            match (&frame.header, &frame.body, self.checksum) {
+                (None, TxBody::Owned(payload), Some(prepare)) => match payload.segments() {
+                    [segment] => prepare(segment.data()).filter(|plan| {
+                        usize::from(plan.start) + usize::from(plan.offset) + 2 <= segment.len()
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            }
         } else {
             None
         };
@@ -789,7 +701,7 @@ impl NetPortTx {
     /// The port worker holds the driver gate from the first offer through
     /// publication. No lease-table lock is held during a driver call, which
     /// may complete the current lease synchronously.
-    fn dispatch_batch(
+    pub(crate) fn submit_batch(
         &self,
         queue: usize,
         mut submit: impl FnMut(TxPacketSubmission<'_>, NetTxMeta) -> TxSubmissionOutcome,
@@ -802,7 +714,13 @@ impl NetPortTx {
             self.queues[queue]
                 .offered
                 .store(submitted.len() + 1, Ordering::Release);
-            let outcome = submit(lease.id, &lease.regions, meta);
+            // SAFETY: admission consumed all writable windows or retained
+            // immutable payloads. The offered cursor publishes exactly this
+            // lease. The batch holds its regions through return, including
+            // when a synchronous completion already arrived.
+            let submission = unsafe { TxPacketSubmission::new(lease.id, &lease.regions) }
+                .expect("admission requires a nonempty frame");
+            let outcome = submit(submission, meta);
             let stopping = matches!(outcome, TxSubmissionOutcome::PortStopping);
             submitted.push((lease, outcome));
             if stopping {
@@ -938,7 +856,7 @@ impl NetPortTx {
     /// Release every accepted lease after the driver proved that device
     /// access to them has ended. A lease still being submitted is released by
     /// its worker when the submission returns.
-    pub(crate) fn release_after_stop(&self) {
+    fn release_after_stop(&self) {
         let mut slab = self.slab.lock().unwrap_or_else(|error| error.into_inner());
         for index in 0..slab.slots.len() as u32 {
             if matches!(
@@ -969,17 +887,60 @@ impl NetPortTx {
     }
 }
 
+/// Binds a lease table to the one device allowed to consume its submissions.
+/// The runtime serializes stop against outstanding driver calls with its
+/// per-port gate. Completions can re-enter the lease table during either call.
+pub(crate) struct PortIo {
+    driver: Box<dyn NetDevicePort>,
+    pub(crate) tx: NetPortTx,
+}
+
+impl PortIo {
+    pub(crate) fn new(driver: Box<dyn NetDevicePort>, tx: NetPortTx) -> Self {
+        Self { driver, tx }
+    }
+
+    pub(crate) fn control(&self) -> &dyn NetPortControl {
+        self.driver.as_ref()
+    }
+
+    pub(crate) fn drive(&self, queue: usize, running: impl Fn() -> bool) -> usize {
+        self.tx.submit_batch(queue, |submission, meta| {
+            if !running() {
+                return TxSubmissionOutcome::PortStopping;
+            }
+            // SAFETY: the table and driver were bound before registration.
+            // The worker holds the driver gate, and the table retains accepted
+            // regions until the matching completion or a successful stop.
+            match unsafe { self.driver.submit_tx_chain(submission, meta) } {
+                Ok(()) => TxSubmissionOutcome::Accepted,
+                Err(cause) => {
+                    log::warn!(target: "net::device", "device port={} TX submission failed: {}",
+                        self.driver.info().port_id.as_u64(), cause);
+                    TxSubmissionOutcome::Rejected
+                }
+            }
+        })
+    }
+
+    pub(crate) fn stop(&self) -> kernel_api::error::KapiResult<()> {
+        self.driver.stop()?;
+        self.tx.release_after_stop();
+        Ok(())
+    }
+}
+
 #[cfg(feature = "qemu-test-export")]
-pub(super) mod tests {
-    use super::super::qemu_tests::packet_fixture;
+pub(crate) mod tests {
     use super::*;
     use crate::net::runtime::NetRuntimeHandle;
 
-    pub(in crate::net::runtime::device) fn queued_lease_cannot_be_completed_before_submission(
-        _runtime: NetRuntimeHandle,
-    ) {
-        let tx = NetPortTx::new(8, 1, TxChecksumOffload::Disabled).expect("TX queue");
-        let payload = PacketPayload::try_single(packet_fixture(8)).expect("payload");
+    pub(crate) fn queued_lease_cannot_be_completed_before_submission(_runtime: NetRuntimeHandle) {
+        let tx = NetPortTx::new(8, 1, None).expect("TX queue");
+        let mut packet =
+            crate::resource_registry::packet_pool::allocate_packet_backing(8, 0).unwrap();
+        packet.try_resize(8).unwrap();
+        let payload = PacketPayload::try_single(packet).expect("payload");
         assert!(
             tx.admit(TxFrame::whole(payload), NetTxMeta::default())
                 .is_ok()
@@ -997,7 +958,8 @@ pub(super) mod tests {
             Err(TxCompletionError::NotSubmitted)
         );
         assert_eq!(
-            tx.submit_batch(0, |id, _, _| {
+            tx.submit_batch(0, |submission, _| {
+                let id = submission.lease_id();
                 assert_eq!(id, queued);
                 tx.complete(id, TxDeviceOutcome::Transmitted)
                     .expect("completion of the offered lease");
@@ -1005,44 +967,5 @@ pub(super) mod tests {
             }),
             1
         );
-    }
-
-    pub(in crate::net::runtime::device) fn checksum_offload_seeds_only_admitted_frames(
-        _runtime: NetRuntimeHandle,
-    ) {
-        let tx = NetPortTx::new(1, 1, TxChecksumOffload::Partial).expect("TX queue");
-        let frame = || {
-            let mut packet = packet_fixture(54);
-            let bytes = packet.data_mut();
-            bytes.fill(0);
-            bytes[12..14].copy_from_slice(&[0x08, 0x00]);
-            bytes[14] = 0x45;
-            bytes[16..18].copy_from_slice(&40u16.to_be_bytes());
-            bytes[23] = 6;
-            bytes[26..34].copy_from_slice(&[192, 0, 2, 1, 198, 51, 100, 2]);
-            bytes[46] = 0x50;
-            bytes[50..52].copy_from_slice(&[0x12, 0x34]);
-            TxFrame::whole(PacketPayload::try_single(packet).expect("TCP frame"))
-        };
-        assert!(tx.admit(frame(), NetTxMeta::default()).is_ok());
-        assert_eq!(
-            tx.submit_batch(0, |id, regions, meta| {
-                assert_eq!(meta.checksum_start, Some(34));
-                assert_eq!(meta.checksum_offset, Some(16));
-                // SAFETY: submission holds the initialized frame bytes through this visit.
-                let bytes = unsafe { core::slice::from_raw_parts(regions[0].cpu_ptr(), 54) };
-                assert_eq!(bytes[50..52], [0xec, 0x51]);
-                tx.complete(id, TxDeviceOutcome::Transmitted)
-                    .expect("completion");
-                TxSubmissionOutcome::Accepted
-            }),
-            1
-        );
-        tx.close_and_release_queued();
-        let rejected = tx
-            .admit(frame(), NetTxMeta::default())
-            .expect_err("closed queue");
-        let (_, body) = rejected.into_frame().into_parts();
-        assert_eq!(body.payload().segments()[0].data()[50..52], [0x12, 0x34]);
     }
 }

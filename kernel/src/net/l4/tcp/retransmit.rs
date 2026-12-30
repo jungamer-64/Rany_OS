@@ -15,9 +15,9 @@ use super::tcb::TcpFlowKey;
 use super::timer_wheel::TimingWheel;
 use crate::net::l4::types::{EndpointAddr, EndpointError, conn_key_hash, seq_leq as seq_leq_fn};
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::device::TxBody;
 use crate::net::runtime::manager::NetIfId;
 use crate::net::runtime::transport::{tcp_runtime_in, tcp_table_in};
+use crate::resource_registry::tx::TxBody;
 
 /// 未確認セグメント（再送用）
 #[derive(Debug)]

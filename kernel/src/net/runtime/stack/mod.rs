@@ -131,9 +131,9 @@ impl NetworkStats {
 pub(crate) type TransmitFn = fn(
     NetRuntimeHandle,
     NetIfId,
-    crate::net::runtime::device::TxFrame,
+    crate::resource_registry::tx::TxFrame,
     NetTxMeta,
-) -> Result<(), crate::net::runtime::device::TxAdmissionError>;
+) -> Result<(), crate::resource_registry::tx::TxAdmissionError>;
 
 // ICMP Redirect Cache Entry
 #[derive(Debug)]
@@ -422,7 +422,7 @@ pub(crate) enum PendingIpv6Payload {
         data: crate::net::l4::udp::UdpPayload,
     },
     Tcp {
-        segment: crate::net::runtime::device::TxBody,
+        segment: crate::resource_registry::tx::TxBody,
     },
 }
 
@@ -557,7 +557,7 @@ pub(crate) enum PendingIpv4Payload {
     },
     Tcp {
         ttl: u8,
-        segment: crate::net::runtime::device::TxBody,
+        segment: crate::resource_registry::tx::TxBody,
     },
     Raw(PacketPayload),
 }

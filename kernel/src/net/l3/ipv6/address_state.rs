@@ -1,5 +1,5 @@
 use super::Ipv6Address;
-use crate::net::runtime::device::tx::{TxObservation, TxReceipt};
+use crate::resource_registry::tx::{TxObservation, TxReceipt};
 
 pub(crate) const MAX_IPV6_ADDRESSES: usize = 9;
 const DAD_RETRANS_TIMER_MS: u64 = 1000;

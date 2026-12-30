@@ -22,9 +22,9 @@ use zerocopy::FromBytes as _;
 
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId};
 use crate::net::l4::udp::UdpPorts;
-use crate::net::runtime::device::TxBody;
 use crate::net::runtime::manager::NetIfId;
 use crate::net::types::InterfaceScope;
+use crate::resource_registry::tx::TxBody;
 use kernel_api::resource::net::PacketPayload;
 use kernel_api::resource::net::PacketRef;
 use kernel_api::service::netdev::RxSubmitError;

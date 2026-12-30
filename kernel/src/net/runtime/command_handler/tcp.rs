@@ -11,8 +11,8 @@ use crate::net::l4::tcp::segment::{TcpSegmentBuilder, send_tcp_segment_payload_i
 use crate::net::l4::tcp::tcb::{TcpConnectionState, TcpControlBlock, TcpControlBlockSnapshot};
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId, SocketResult};
 use crate::net::runtime::NetRuntimeHandle;
-use crate::net::runtime::device::TxBody;
 use crate::net::runtime::transport::tcp_table_in;
+use crate::resource_registry::tx::TxBody;
 use kernel_api::resource::net::PacketPayload;
 
 impl RuntimeCommandHandler {

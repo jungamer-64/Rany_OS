@@ -384,18 +384,14 @@ fn complete_probe(
     _: NetIfId,
     frame: TxFrame,
     meta: kernel_api::service::netdev::NetTxMeta,
-) -> Result<(), crate::net::runtime::device::TxAdmissionError> {
-    use crate::net::runtime::device::tx::{NetPortTx, TxSubmissionOutcome};
+) -> Result<(), crate::resource_registry::tx::TxAdmissionError> {
+    use crate::resource_registry::tx::{NetPortTx, TxSubmissionOutcome};
     use kernel_api::service::netdev::TxDeviceOutcome;
-    let tx = NetPortTx::new(
-        4,
-        1,
-        crate::net::runtime::device::tx::TxChecksumOffload::Disabled,
-    )
-    .expect("fake port TX");
+    let tx = NetPortTx::new(4, 1, None).expect("fake port TX");
     tx.admit(frame, meta)?;
     assert_eq!(
-        tx.submit_batch(0, |lease, _, _| {
+        tx.submit_batch(0, |submission, _| {
+            let lease = submission.lease_id();
             tx.complete(lease, TxDeviceOutcome::Transmitted)
                 .expect("DAD TX completion");
             TxSubmissionOutcome::Accepted
@@ -630,9 +626,9 @@ fn ipv6_udp_waits_for_the_gateway_and_preserves_the_ip_destination() {
     use crate::net::l3::ipv6::address_state::AddressLifetimes;
     use crate::net::l4::udp::UdpPorts;
     use crate::net::payload::{GeneratedPacketWriter, PacketPayloadView};
-    use crate::net::runtime::device::{TxAdmissionError, TxFrame};
     use crate::net::runtime::manager::{self, PrimaryPreference};
     use crate::net::types::InterfaceScope;
+    use crate::resource_registry::tx::{TxAdmissionError, TxFrame};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use kernel_api::service::netdev::NetTxMeta;
 

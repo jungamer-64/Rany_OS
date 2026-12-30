@@ -16,9 +16,9 @@ use crate::net::runtime::command::{
     command_resources_for_cpu_in,
 };
 use crate::net::runtime::context::NetCpuResources;
-use crate::net::runtime::device::TxBody;
 use crate::net::runtime::manager::NetIfId;
 use crate::net::runtime::transport::tcp_table_in;
+use crate::resource_registry::tx::TxBody;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};

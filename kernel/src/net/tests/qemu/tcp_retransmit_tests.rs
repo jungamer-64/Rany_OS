@@ -12,8 +12,8 @@ use crate::net::runtime::command::{
     ControlCommand, RawIpv4Transport, RawSendCommand, RuntimeCommand, RuntimeCommandQueue,
     TransportCommand, command_resources_for_cpu_in, try_enqueue_command_in,
 };
-use crate::net::runtime::device::TxBody;
 use crate::net::runtime::manager::NetIfId;
+use crate::resource_registry::tx::TxBody;
 
 fn take_sent_segment(queue: &RuntimeCommandQueue) -> TxBody {
     match queue.recv().expect("accepted TCP request") {
