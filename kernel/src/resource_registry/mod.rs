@@ -699,8 +699,29 @@ enum RxLeaseAdmissionError {
     Allocation,
 }
 
+// A range belongs to exactly one table. IDs cannot repeat after port
+// replacement, even when a slot index is reused on a different port.
+static NEXT_RX_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 impl RxLeaseTable {
+    fn generation(&mut self) -> Result<u64, RxLeaseAdmissionError> {
+        const BATCH: u64 = 1 << 16;
+        const END: u64 = 1 << (64 - ABI_RX_LEASE_INDEX_BITS);
+        if self.generations.is_empty() {
+            let start = NEXT_RX_GENERATION
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                    (next < END).then_some((next + BATCH).min(END))
+                })
+                .map_err(|_| RxLeaseAdmissionError::Exhausted)?;
+            self.generations = start..(start + BATCH).min(END);
+        }
+        self.generations
+            .next()
+            .ok_or(RxLeaseAdmissionError::Exhausted)
+    }
+
     fn admit(&mut self, buffer: RxBuffer) -> Result<NonZeroU64, RxLeaseAdmissionError> {
+        let generation = self.generation()?;
         let index = if let Some(index) = self.free.pop() {
             usize::from(index)
         } else {
@@ -716,113 +737,143 @@ impl RxLeaseTable {
             self.free
                 .try_reserve(index + 1)
                 .map_err(|_| RxLeaseAdmissionError::Allocation)?;
-            self.slots.push(RxLeaseSlot {
-                generation: 0,
-                buffer: None,
-            });
+            self.slots.push(RxLeaseSlot { active: None });
             index
         };
+        let raw = (generation << ABI_RX_LEASE_INDEX_BITS) | (index as u64 + 1);
+        let id = NonZeroU64::new(raw).expect("one-based RX slot");
+        self.slots[index].active = Some((id, buffer));
+        Ok(id)
+    }
 
+    fn claim(&mut self, id: NonZeroU64) -> Option<RxBuffer> {
+        let index = (id.get() & ABI_RX_LEASE_INDEX_MASK).checked_sub(1)? as u16;
+        let slot = self.slots.get_mut(usize::from(index))?;
+        if slot.active.as_ref()?.0 != id {
+            return None;
+        }
+        let (_, buffer) = slot.active.take()?;
+        self.free.push(index);
+        Some(buffer)
+    }
+
+    fn consume(&mut self, lease: &mut AbiRxLease) -> Option<RxBuffer> {
+        let buffer = self.claim(lease.lease_id()?)?;
+        *lease = AbiRxLease::default();
+        Some(buffer)
     }
 }
 
-extern "C" fn runtime_lease_rx_buffer(runtime_cookie: u64, out_lease: *mut AbiRxLease) -> i32 {
+impl NetRuntimeState {
+    /// # Safety
+    /// The cookie must be the unmodified value from a live port's callback
+    /// table. The borrow ends before the callback returns to its driver.
+    unsafe fn callback<'call>(cookie: u64) -> Option<&'call Self> {
+        let addr = usize::try_from(cookie).ok()?;
+        // SAFETY: start exposes this stable Arc allocation before publishing
+        // the table. Stop cannot retire it while a callback is running.
+        unsafe { core::ptr::with_exposed_provenance::<Self>(addr).as_ref() }
+    }
+
+    fn take_rx(&self, lease: &mut AbiRxLease) -> Option<RxBuffer> {
+        self.rx_leases
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .consume(lease)
+    }
+}
+
+/// # Safety
+/// Pass the live cookie supplied to this port. The output slot must be writable for one lease.
+unsafe extern "C" fn runtime_lease_rx_buffer(
+    runtime_cookie: u64,
+    out_lease: *mut AbiRxLease,
+) -> i32 {
     if out_lease.is_null() {
         return AbiErrorCode::InvalidParam as i32;
     }
-    let Some(cookie) = NetRuntimeStateCookie::from_raw(runtime_cookie) else {
+    // SAFETY: RX admission runs on the start binding that owns this mapping cache.
+    let Some(state) = (unsafe { NetRuntimeState::callback(runtime_cookie) }) else {
         return AbiErrorCode::InvalidParam as i32;
     };
-    cookie.with_state(|state| {
-        let buffer = match state.runtime.try_lease_rx_buffer() {
-            Ok(buffer) => buffer,
-            Err(RxLeaseError::PoolExhausted) => return AbiErrorCode::ResourceExhausted as i32,
-            Err(RxLeaseError::PortUnavailable) => return AbiErrorCode::DeviceNotFound as i32,
-            Err(RxLeaseError::BufferUnavailable) => return AbiErrorCode::IoError as i32,
-        };
-        let writable = buffer.writable_region();
-        let device_addr = match state
-            .dma_mappings
-            .map_region(writable, PacketDmaAccess::DeviceReadWrite)
-        {
-            Ok(device_addr) => device_addr,
-            Err(cause) => return cause.abi_status() as i32,
-        };
-        let region = AbiRxWritableRegion {
-            cpu_ptr: writable.cpu_ptr().cast_mut(),
-            device_addr,
-            writable_len: writable.len().get(),
-        };
-        let lease_id = match state
-            .rx_leases
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .admit(buffer)
-        {
-            Ok(lease_id) => lease_id,
-            Err(RxLeaseAdmissionError::Exhausted) => return AbiErrorCode::DeviceBusy as i32,
-            Err(RxLeaseAdmissionError::Allocation) => return AbiErrorCode::OutOfMemory as i32,
-        };
-        let Some(lease) = AbiRxLease::new(lease_id, region) else {
-            let _ = state
-                .rx_leases
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .claim(lease_id);
-            return AbiErrorCode::InvalidParam as i32;
-        };
-        unsafe {
-            *out_lease = lease;
-        }
-        AbiErrorCode::Success as i32
-    })
-}
-
-extern "C" fn runtime_release_rx_buffer(runtime_cookie: u64, lease: *mut AbiRxLease) -> i32 {
-    let Some(cookie) = NetRuntimeStateCookie::from_raw(runtime_cookie) else {
-        return AbiErrorCode::InvalidParam as i32;
+    let buffer = match state.runtime.try_lease_rx_buffer() {
+        Ok(buffer) => buffer,
+        Err(RxLeaseError::PoolExhausted) => return AbiErrorCode::ResourceExhausted as i32,
+        Err(RxLeaseError::PortUnavailable) => return AbiErrorCode::DeviceNotFound as i32,
+        Err(RxLeaseError::BufferUnavailable) => return AbiErrorCode::IoError as i32,
     };
-    let Some(lease) = (unsafe { AbiRxLease::take(lease) }) else {
-        return AbiErrorCode::InvalidParam as i32;
+    let writable = buffer.writable_region();
+    let device_addr = match state
+        .dma_mappings
+        .map_region(writable, PacketDmaAccess::DeviceReadWrite)
+    {
+        Ok(device_addr) => device_addr,
+        Err(cause) => return cause.abi_status() as i32,
     };
-    let Some(lease_id) = lease.lease_id() else {
-        return AbiErrorCode::InvalidParam as i32;
+    let region = AbiRxWritableRegion {
+        cpu_ptr: writable.cpu_ptr().cast_mut(),
+        device_addr,
+        writable_len: writable.len().get(),
     };
-    cookie.with_state(|state| {
-        // Release the lease table lock before the buffer can return to its pool.
-        let claimed = state
+    let lease_id = match state
+        .rx_leases
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .admit(buffer)
+    {
+        Ok(lease_id) => lease_id,
+        Err(RxLeaseAdmissionError::Exhausted) => return AbiErrorCode::DeviceBusy as i32,
+        Err(RxLeaseAdmissionError::Allocation) => return AbiErrorCode::OutOfMemory as i32,
+    };
+    let Some(lease) = AbiRxLease::new(lease_id, region) else {
+        let _ = state
             .rx_leases
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .claim(lease_id);
-        match claimed {
-            Some(_) => AbiErrorCode::Success as i32,
-            None => AbiErrorCode::InvalidParam as i32,
-        }
-    })
+        return AbiErrorCode::InvalidParam as i32;
+    };
+    // SAFETY: the driver provided a non-null, writable output slot. The table now owns the matching buffer.
+    unsafe {
+        *out_lease = lease;
+    }
+    AbiErrorCode::Success as i32
 }
 
-extern "C" fn runtime_submit_rx_buffer(
+/// # Safety
+/// Pass the live cookie supplied to this port. The exclusive wire slot must refer to quiescent storage.
+unsafe extern "C" fn runtime_release_rx_buffer(runtime_cookie: u64, lease: *mut AbiRxLease) -> i32 {
+    // SAFETY: The release callback runs before retirement of the lending port.
+    let Some(state) = (unsafe { NetRuntimeState::callback(runtime_cookie) }) else {
+        return AbiErrorCode::InvalidParam as i32;
+    };
+    // SAFETY: the release callback has exclusive access to the wire slot.
+    let Some(lease) = (unsafe { lease.as_mut() }) else {
+        return AbiErrorCode::InvalidParam as i32;
+    };
+    match state.take_rx(lease) {
+        Some(_) => AbiErrorCode::Success as i32,
+        None => AbiErrorCode::InvalidParam as i32,
+    }
+}
+
+/// # Safety
+/// Pass the live cookie supplied to this port. DMA must have ended and initialized the reported frame in this exclusive lease.
+unsafe extern "C" fn runtime_submit_rx_buffer(
     runtime_cookie: u64,
     lease: *mut AbiRxLease,
     meta: AbiNetRxMeta,
 ) -> i32 {
-    let Some(cookie) = NetRuntimeStateCookie::from_raw(runtime_cookie) else {
+    // SAFETY: The publishing port must retain its own RX table until submit returns.
+    let Some(state) = (unsafe { NetRuntimeState::callback(runtime_cookie) }) else {
         return AbiErrorCode::InvalidParam as i32;
     };
-    let Some(lease) = (unsafe { AbiRxLease::take(lease) }) else {
+    // SAFETY: submit transfers exclusive access to the wire slot. A failed
+    // identity check leaves it intact; layout rejection after claim consumes it.
+    let Some(lease) = (unsafe { lease.as_mut() }) else {
         return AbiErrorCode::InvalidParam as i32;
     };
-    let Some(lease_id) = lease.lease_id() else {
-        return AbiErrorCode::InvalidParam as i32;
-    };
-    let Some(buffer) = cookie.with_state(|state| {
-        state
-            .rx_leases
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .claim(lease_id)
-    }) else {
+    let Some(buffer) = state.take_rx(lease) else {
         return AbiErrorCode::InvalidParam as i32;
     };
     let layout = meta.layout();
@@ -845,26 +896,27 @@ extern "C" fn runtime_submit_rx_buffer(
         Ok(received) => received,
         Err(_) => return AbiErrorCode::InvalidParam as i32,
     };
-    cookie.with_state(|state| {
-        let status = match state.runtime.submit_rx(received) {
-            Ok(()) => AbiErrorCode::Success,
-            Err(RxSubmitError::InvalidFrame) => AbiErrorCode::InvalidParam,
-            Err(RxSubmitError::QueueFull) => AbiErrorCode::ResourceExhausted,
-            Err(RxSubmitError::QueueContended) => AbiErrorCode::DeviceBusy,
-            Err(RxSubmitError::PortUnavailable) => AbiErrorCode::DeviceNotFound,
-            Err(
-                RxSubmitError::QueueUnavailable
-                | RxSubmitError::QueueClosed
-                | RxSubmitError::PortStopped
-                | RxSubmitError::InterfaceDown,
-            ) => AbiErrorCode::NotInitialized,
-        };
-        status as i32
-    })
+    let status = match state.runtime.submit_rx(received) {
+        Ok(()) => AbiErrorCode::Success,
+        Err(RxSubmitError::InvalidFrame) => AbiErrorCode::InvalidParam,
+        Err(RxSubmitError::QueueFull) => AbiErrorCode::ResourceExhausted,
+        Err(RxSubmitError::QueueContended) => AbiErrorCode::DeviceBusy,
+        Err(RxSubmitError::PortUnavailable) => AbiErrorCode::DeviceNotFound,
+        Err(
+            RxSubmitError::QueueUnavailable
+            | RxSubmitError::QueueClosed
+            | RxSubmitError::PortStopped
+            | RxSubmitError::InterfaceDown,
+        ) => AbiErrorCode::NotInitialized,
+    };
+    status as i32
 }
 
-extern "C" fn runtime_schedule_event(runtime_cookie: u64, event: AbiNetDriverEvent) -> i32 {
-    let Some(cookie) = NetRuntimeStateCookie::from_raw(runtime_cookie) else {
+/// # Safety
+/// Pass the live cookie supplied to this port. The event originates from this registered port.
+unsafe extern "C" fn runtime_schedule_event(runtime_cookie: u64, event: AbiNetDriverEvent) -> i32 {
+    // SAFETY: The event callback uses the live table published on port start.
+    let Some(state) = (unsafe { NetRuntimeState::callback(runtime_cookie) }) else {
         return AbiErrorCode::InvalidParam as i32;
     };
     let translated = match event.kind {
@@ -874,18 +926,21 @@ extern "C" fn runtime_schedule_event(runtime_cookie: u64, event: AbiNetDriverEve
         },
         _ => NetDriverEvent::Poll,
     };
-    cookie.with_state(|state| match state.runtime.schedule_event(translated) {
+    match state.runtime.schedule_event(translated) {
         Ok(()) => AbiErrorCode::Success as i32,
         Err(_) => AbiErrorCode::IoError as i32,
-    })
+    }
 }
 
-extern "C" fn runtime_complete_tx_lease(
+/// # Safety
+/// Pass the live cookie supplied to this port. The port must have ended every device read on the indicated lease.
+unsafe extern "C" fn runtime_complete_tx_lease(
     runtime_cookie: u64,
     lease_id: u64,
     outcome: AbiTxDeviceOutcome,
 ) -> i32 {
-    let Some(cookie) = NetRuntimeStateCookie::from_raw(runtime_cookie) else {
+    // SAFETY: A stopping port retains its table through the final TX callback.
+    let Some(state) = (unsafe { NetRuntimeState::callback(runtime_cookie) }) else {
         return AbiErrorCode::InvalidParam as i32;
     };
     let Some(lease_id) = TxLeaseId::new(lease_id) else {
@@ -894,45 +949,53 @@ extern "C" fn runtime_complete_tx_lease(
     let Some(outcome) = outcome.into_outcome() else {
         return AbiErrorCode::InvalidParam as i32;
     };
-    cookie.with_state(
-        |state| match state.runtime.complete_tx_lease(lease_id, outcome) {
-            Ok(()) => AbiErrorCode::Success as i32,
-            Err(_) => AbiErrorCode::DeviceNotFound as i32,
-        },
-    )
+    match state.runtime.complete_tx_lease(lease_id, outcome) {
+        Ok(()) => AbiErrorCode::Success as i32,
+        Err(_) => AbiErrorCode::DeviceNotFound as i32,
+    }
 }
 
-extern "C" fn runtime_update_link(runtime_cookie: u64, up: bool) -> i32 {
-    let Some(cookie) = NetRuntimeStateCookie::from_raw(runtime_cookie) else {
+/// # Safety
+/// Pass the live cookie supplied to this port. The callback must run before port shutdown returns.
+unsafe extern "C" fn runtime_update_link(runtime_cookie: u64, up: bool) -> i32 {
+    // SAFETY: Link updates run while the driver still holds its port binding.
+    let Some(state) = (unsafe { NetRuntimeState::callback(runtime_cookie) }) else {
         return AbiErrorCode::InvalidParam as i32;
     };
-    cookie.with_state(|state| match state.runtime.update_link(up) {
+    match state.runtime.update_link(up) {
         Ok(()) => AbiErrorCode::Success as i32,
         Err(_) => AbiErrorCode::IoError as i32,
-    })
+    }
 }
 
-extern "C" fn runtime_log(runtime_cookie: u64, level: u32, msg_ptr: *const u8, msg_len: usize) {
-    let Some(cookie) = NetRuntimeStateCookie::from_raw(runtime_cookie) else {
+/// # Safety
+/// Pass the live cookie supplied to this port. The message must remain readable for the reported length.
+unsafe extern "C" fn runtime_log(
+    runtime_cookie: u64,
+    level: u32,
+    msg_ptr: *const u8,
+    msg_len: usize,
+) {
+    // SAFETY: Logging is synchronous and cannot outlive the driver callback.
+    let Some(state) = (unsafe { NetRuntimeState::callback(runtime_cookie) }) else {
         return;
     };
     if msg_ptr.is_null() || msg_len == 0 {
         return;
     }
+    // SAFETY: the log callback borrows this initialized message only for this call.
     let slice = unsafe { core::slice::from_raw_parts(msg_ptr, msg_len) };
     if let Ok(message) = core::str::from_utf8(slice) {
-        cookie.with_state(|state| {
-            state.runtime.log(
-                match level {
-                    0 => kernel_api::service::netdev::NetLogLevel::Error,
-                    1 => kernel_api::service::netdev::NetLogLevel::Warn,
-                    3 => kernel_api::service::netdev::NetLogLevel::Debug,
-                    4 => kernel_api::service::netdev::NetLogLevel::Trace,
-                    _ => kernel_api::service::netdev::NetLogLevel::Info,
-                },
-                message,
-            )
-        });
+        state.runtime.log(
+            match level {
+                0 => kernel_api::service::netdev::NetLogLevel::Error,
+                1 => kernel_api::service::netdev::NetLogLevel::Warn,
+                3 => kernel_api::service::netdev::NetLogLevel::Debug,
+                4 => kernel_api::service::netdev::NetLogLevel::Trace,
+                _ => kernel_api::service::netdev::NetLogLevel::Info,
+            },
+            message,
+        )
     }
 }
 
@@ -945,6 +1008,12 @@ struct NetdevPortAdapter {
     dma_mappings: Arc<NetPacketDmaMappings>,
 }
 
+// SAFETY: the registration's only raw pointer is the name copied at
+// registration. Calls use the retained callback owner and opaque port ID.
+unsafe impl Send for NetdevPortAdapter {}
+// SAFETY: the copied name is immutable. Runtime ownership, RX leases and
+// mappings are synchronized and the port gate excludes teardown during calls.
+unsafe impl Sync for NetdevPortAdapter {}
 
 impl NetdevPortAdapter {
     fn new(
@@ -1068,10 +1137,16 @@ impl NetPortControl for NetdevPortAdapter {
             .callbacks
             .enter(crate::domain::registry::ResourceInvocation::Operation)
             .map_err(|_| "network callback owner is not runnable")?;
-        let mut state = Box::try_new(NetRuntimeState {
+        let state = Arc::try_new(NetRuntimeState {
             runtime,
-            table: AbiNetPortRuntime::new(
-                0,
+            table: crate::sync::InitOnce::new(),
+            rx_leases: PoisonLock::new(RxLeaseTable::default()),
+            dma_mappings: Arc::clone(&self.dma_mappings),
+        })
+        .map_err(|_| "network runtime callback storage allocation failed")?;
+        let table_ptr = state.table.call_once(|| {
+            AbiNetPortRuntime::new(
+                Arc::as_ptr(&state).expose_provenance() as u64,
                 runtime_lease_rx_buffer,
                 runtime_release_rx_buffer,
                 runtime_submit_rx_buffer,
@@ -1079,20 +1154,16 @@ impl NetPortControl for NetdevPortAdapter {
                 runtime_schedule_event,
                 runtime_update_link,
                 runtime_log,
-            ),
-            rx_leases: PoisonLock::new(RxLeaseTable::default()),
-            dma_mappings: Arc::clone(&self.dma_mappings),
-        })
-        .map_err(|_| "network runtime callback storage allocation failed")?;
-        state.table.runtime_cookie = NetRuntimeStateCookie::from_state(&mut state).as_raw();
-        let table_ptr = &state.table as *const AbiNetPortRuntime;
+            )
+        }) as *const AbiNetPortRuntime;
         // Publish the callback owner before the first foreign call. Failure
-        // keeps the exact box until stop proves every callback/DMA user ended.
+        // keeps the allocation until stop proves every callback/DMA user ended.
         let mut owned = self.runtime_state.lock().unwrap_or_else(|e| e.into_inner());
         if owned.is_some() {
             return Err("standalone netdev runtime already owned");
         }
         *owned = Some(state);
+        drop(owned);
         // SAFETY: the callback admission/code guard retains the registered
         // opaque instance and every synchronous input/output borrow.
         let status = unsafe { (self.registration.start)(self.registration.opaque, table_ptr) };
@@ -1563,9 +1634,10 @@ mod tests {
     #[cfg(any(feature = "std", target_os = "linux"))]
     #[test]
     fn rx_lease_admission_reserves_all_return_indices_before_claim() {
-        use crate::net::l4::test_support::packet_fixture;
-
-        let buffer = |size| RxBuffer::try_from_empty_packet(packet_fixture(size)).unwrap();
+        let buffer = |size| {
+            RxBuffer::try_from_empty_packet(packet_pool::allocate_packet_backing(size, 0).unwrap())
+                .unwrap()
+        };
         let mut table = RxLeaseTable::default();
         let leases: [_; 16] = core::array::from_fn(|i| table.admit(buffer(64 + i)).unwrap());
         let capacity = table.free.capacity();
@@ -1588,6 +1660,34 @@ mod tests {
         assert_ne!(reused.get(), last);
         assert!(table.claim(reused).is_some());
         assert_eq!(table.free.capacity(), capacity);
+    }
+
+    #[cfg(any(feature = "std", target_os = "linux"))]
+    #[test]
+    fn rx_claim_consumes_only_the_publishing_port_and_generation() {
+        let packet = || {
+            RxBuffer::try_from_empty_packet(packet_pool::allocate_packet_backing(64, 0).unwrap())
+                .unwrap()
+        };
+        let mut first = RxLeaseTable::default();
+        let mut second = RxLeaseTable::default();
+        let buffer = packet();
+        let region = AbiRxWritableRegion {
+            cpu_ptr: buffer.writable_region().cpu_ptr().cast_mut(),
+            writable_len: 64,
+            device_addr: 0x1000,
+        };
+        let original = first.admit(buffer).unwrap();
+        let other = second.admit(packet()).unwrap();
+        let mut lease = AbiRxLease::new(original, region).unwrap();
+        assert!(second.consume(&mut lease).is_none());
+        assert_eq!(lease.lease_id(), Some(original));
+        assert!(first.consume(&mut lease).is_some());
+        assert_eq!(lease.lease_id(), None);
+        let reused = first.admit(packet()).unwrap();
+        assert!(first.claim(original).is_none());
+        assert!(first.claim(reused).is_some());
+        assert!(second.claim(other).is_some());
     }
 
     #[test]
