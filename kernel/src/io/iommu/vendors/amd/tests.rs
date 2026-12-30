@@ -180,67 +180,32 @@ fn make_domain() -> DomainState {
 
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
-fn test_cmdqueue_map_unmap_with_domain() {
+fn domain_changes_are_visible_when_queued_invalidation_completes() {
     let domain = make_domain();
-    let device = DeviceId::new(0, 1, 0, 0);
-
-    let cq = alloc::boxed::Box::leak(alloc::boxed::Box::new(CommandQueue::new()));
-
-    let iova = 0x1000u64;
-    let phys = 0x10000u64;
-    let size = 0x1000u64;
-
-    let comp = cq
-        .submit(IommuCommandKind::MapRegionDevice {
-            device,
-            iova,
-            phys,
-            size,
-            read: true,
-            write: true,
-        })
-        .expect("submit map");
-
-    let processed = cq.process_once(|kind| match kind {
-        IommuCommandKind::MapRegionDevice {
-            device: d,
-            iova: i,
-            phys: p,
-            size: s,
-            read: r,
-            write: w,
-        } => {
-            if *d != device {
-                return Err(());
+    let queue = CommandQueue::new(None).expect("command queue");
+    let iova = PAGE_SIZE_4K as u64;
+    let invalidate = |mapped| {
+        let completion = queue
+            .submit(IommuCommandKind::InvalidateIotlbDomain {
+                domain: domain.id(),
+            })
+            .expect("submit domain invalidation");
+        let processed = queue.process_once(|command| match command {
+            IommuCommandKind::InvalidateIotlbDomain { domain: id } if *id == domain.id() => {
+                assert_eq!(domain.mapping(iova).is_some(), mapped);
+                Ok(0)
             }
-            domain.map(*i, *p, *s, *r, *w).map_err(|_| ())?;
-            Ok(0)
-        }
-        _ => Err(()),
-    });
-    assert_eq!(processed, 1);
-    assert_eq!(comp.wait_blocking(), 0);
-
-    assert!(domain.mapping(iova).is_some());
-
-    let comp2 = cq
-        .submit(IommuCommandKind::UnmapRegionDevice { device, iova, size })
-        .expect("submit unmap");
-
-    let processed2 = cq.process_once(|kind| match kind {
-        IommuCommandKind::UnmapRegionDevice {
-            device: d, iova: i, ..
-        } => {
-            if *d != device {
-                return Err(());
-            }
-            domain.unmap(*i).map(|_| 0).map_err(|_| ())
-        }
-        _ => Err(()),
-    });
-    assert_eq!(processed2, 1);
-    assert_eq!(comp2.wait_blocking(), 0);
-    assert!(domain.mapping(iova).is_none());
+            _ => Err(()),
+        });
+        assert_eq!(processed, 1);
+        assert_eq!(completion.wait_blocking(), 0);
+    };
+    domain
+        .map(iova, 0x10000, PAGE_SIZE_4K as u64, true, true)
+        .unwrap();
+    invalidate(true);
+    domain.unmap(iova).unwrap();
+    invalidate(false);
 }
 
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
@@ -249,7 +214,8 @@ fn test_map_device_nonblocking() {
     let domain = make_domain();
 
     let size = PAGE_SIZE_4K as u64;
-    let allocator = IovaAllocator::new(PAGE_SIZE_4K as u64, (1u64 << 20) - PAGE_SIZE_4K as u64);
+    let allocator =
+        IovaAllocator::new(PAGE_SIZE_4K as u64, (1u64 << 20) - PAGE_SIZE_4K as u64).unwrap();
     let iova = allocator.allocate_contiguous(size, size).unwrap();
 
     domain.map(iova, 0x10000, size, true, true).unwrap();
@@ -263,7 +229,8 @@ fn test_map_device_nonblocking() {
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 fn test_dma_mask_respects_32bit_limit() {
-    let allocator = IovaAllocator::new(PAGE_SIZE_4K as u64, (1u64 << 20) - PAGE_SIZE_4K as u64);
+    let allocator =
+        IovaAllocator::new(PAGE_SIZE_4K as u64, (1u64 << 20) - PAGE_SIZE_4K as u64).unwrap();
 
     let size = PAGE_SIZE_4K as u64;
     let mask = 0xFFFF_FFFFu64;
@@ -282,20 +249,11 @@ fn test_dma_mask_respects_32bit_limit() {
 #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
 #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
 fn test_cmdqueue_pressure() {
-    let cq = alloc::boxed::Box::leak(alloc::boxed::Box::new(CommandQueue::new()));
+    let cq = CommandQueue::new(None).expect("command queue");
     let count = 32usize;
-    let device = DeviceId::new(0, 1, 0, 0);
     let mut completions = Vec::new();
-
     for i in 0..count {
-        let cmd = IommuCommandKind::MapRegionDevice {
-            device,
-            iova: (i as u64 + 1) * 0x1000,
-            phys: (i as u64 + 1) * 0x1000,
-            size: 0x1000,
-            read: true,
-            write: true,
-        };
+        let cmd = IommuCommandKind::InvalidateIotlbDomain { domain: i as u16 };
         completions.push(cq.submit(cmd).expect("submit"));
     }
 
