@@ -17,7 +17,7 @@
 //! - [`obs`] — オブザーバビリティ (カウンタ, トレース, スナップショット)
 //! - `drivers` — ドライバ登録
 //!
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
 pub mod api;
 pub mod event_queue;

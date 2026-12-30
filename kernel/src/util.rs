@@ -93,38 +93,6 @@ pub fn get_slice_mut<'a>(data: &'a mut [u8], offset: usize, len: usize) -> Optio
     Some(&mut data[offset..end])
 }
 
-/// Attempt to obtain a &mut T pointing into the given mutable slice at offset.
-/// Returns None if bounds or alignment don't match.
-pub fn get_mut_ref<'a, T>(data: &'a mut [u8], offset: usize) -> Option<&'a mut T> {
-    let size = mem::size_of::<T>();
-    let end = offset.checked_add(size)?;
-    if end > data.len() {
-        return None;
-    }
-    let ptr = unsafe { data.as_mut_ptr().add(offset) };
-    let align = mem::align_of::<T>();
-    if !(ptr as usize).is_multiple_of(align) {
-        return None;
-    }
-    Some(unsafe { &mut *(ptr as *mut T) })
-}
-
-/// Obtain an immutable reference to a typed value inside a byte slice at offset.
-/// Returns None if bounds or alignment don't match.
-pub fn get_ref<'a, T>(data: &'a [u8], offset: usize) -> Option<&'a T> {
-    let size = mem::size_of::<T>();
-    let end = offset.checked_add(size)?;
-    if end > data.len() {
-        return None;
-    }
-    let ptr = unsafe { data.as_ptr().add(offset) };
-    let align = mem::align_of::<T>();
-    if !(ptr as usize).is_multiple_of(align) {
-        return None;
-    }
-    Some(unsafe { &*(ptr as *const T) })
-}
-
 /// Obtain a byte slice view of a struct value.
 /// Centralized to minimize scattered unsafe usage across the codebase.
 pub fn struct_as_bytes<T>(val: &T) -> &[u8] {
