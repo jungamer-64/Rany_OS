@@ -820,8 +820,7 @@ impl Default for IoSchedulerStats {
 pub struct PollingExecutor {
     /// スケジューラ参照
     scheduler: Arc<IoScheduler>,
-    /// ポーリングハンドラ
-    poll_handlers: PoisonRwLock<BTreeMap<DeviceId, Vec<Arc<dyn PollHandler + Send + Sync>>>>,
+    poll_handlers: PoisonRwLock<PollRegistry>,
     /// 最大ポーリング反復回数
     max_poll_iterations: u32,
     /// アクティブフラグ
@@ -859,7 +858,7 @@ impl PollingExecutor {
     pub fn new(scheduler: Arc<IoScheduler>) -> Self {
         Self {
             scheduler,
-            poll_handlers: PoisonRwLock::new(BTreeMap::new()),
+            poll_handlers: PoisonRwLock::new(PollRegistry::default()),
             max_poll_iterations: 64,
             active: AtomicBool::new(false),
         }
@@ -903,24 +902,6 @@ impl PollingExecutor {
     /// cannot deadlock and a concurrent removal cannot invalidate a callback.
     pub fn poll_once(&self) -> usize {
         self.poll_round(PollOrigin::Standalone)
-    }
-
-    fn try_snapshot_handlers(&self) -> Option<Vec<Arc<dyn PollHandler + Send + Sync>>> {
-        let groups = self
-            .poll_handlers
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        // One device can own several queue pollers. Size and copy under the
-        // same read guard, then drop it before any driver callback.
-        let count = groups
-            .values()
-            .try_fold(0usize, |total, group| total.checked_add(group.len()))?;
-        let mut handlers = Vec::new();
-        handlers.try_reserve_exact(count).ok()?;
-        for handler in groups.values().flatten() {
-            handlers.push(Arc::clone(handler));
-        }
-        Some(handlers)
     }
 
     fn poll_round(&self, origin: PollOrigin) -> usize {
