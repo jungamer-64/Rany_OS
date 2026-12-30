@@ -272,6 +272,20 @@ struct ReceiveSlot {
     buffer: RxBufferInfo,
 }
 
+impl ReceiveSlot {
+    fn validate_completion(&self, entry: &crate::cq::CqeInfo) -> Mlx5Result<()> {
+        // Error responses do not prove the posted region is quiescent.
+        // Keep both the descriptor and its lease until queue destruction.
+        if entry.opcode != crate::defs::CqeOpcode::RespOk
+            || self.counter != entry.wqe_counter
+            || entry.byte_count > self.buffer.size
+        {
+            return Err(Mlx5Error::InvalidResponse);
+        }
+        Ok(())
+    }
+}
+
 /// RQ and optional RMP grants share one RAM owner; both must retire before RAM.
 pub struct ReceiveQueue {
     pub(crate) memory: QueueMemory<4>,
@@ -443,24 +457,16 @@ impl ReceiveQueue {
         Ok(ReceivePost { counter, slot })
     }
 
-    pub(crate) fn complete_rx(
-        &mut self,
-        counter: u16,
-        l3_ok: bool,
-        l4_ok: bool,
-    ) -> Mlx5Result<RxBufferInfo> {
+    pub(crate) fn complete_rx(&mut self, entry: &crate::cq::CqeInfo) -> Mlx5Result<RxBufferInfo> {
         let layout = self.layout.ok_or(Mlx5Error::DeviceNotReady)?;
         let slot = match layout.wq_mode {
-            RxWqMode::Cyclic => (u32::from(counter) % self.depth) as u16,
+            RxWqMode::Cyclic => (u32::from(entry.wqe_counter) % self.depth) as u16,
             RxWqMode::LinkedList => *self.posted.front().ok_or(Mlx5Error::InvalidResponse)?,
         };
-        if self.pending[slot as usize]
+        self.pending[slot as usize]
             .as_ref()
-            .map(|record| record.counter)
-            != Some(counter)
-        {
-            return Err(Mlx5Error::InvalidResponse);
-        }
+            .ok_or(Mlx5Error::InvalidResponse)?
+            .validate_completion(entry)?;
         let position = self
             .posted
             .iter()
@@ -471,8 +477,8 @@ impl ReceiveQueue {
             .expect("counter checked pending slot");
         self.posted.remove(position);
         self.free.push_back(slot);
-        record.buffer.l3_ok = l3_ok;
-        record.buffer.l4_ok = l4_ok;
+        record.buffer.l3_ok = entry.l3_ok;
+        record.buffer.l4_ok = entry.l4_ok;
         Ok(record.buffer)
     }
 
@@ -517,6 +523,41 @@ fn be64(bytes: &[u8], offset: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rx_requires_success_for_this_post_and_a_bounded_prefix() {
+        use crate::defs::CqeOpcode;
+        let slot = ReceiveSlot {
+            counter: 19,
+            buffer: RxBufferInfo {
+                size: 64,
+                ..Default::default()
+            },
+        };
+        let mut entry = crate::cq::CqeInfo {
+            wqe_counter: 19,
+            byte_count: 64,
+            raw_byte_count: 64,
+            opcode: CqeOpcode::RespErr,
+            qpn: 7,
+            l3_ok: false,
+            l4_ok: false,
+            vlan_tag: None,
+            timestamp: 0,
+            error_syndrome: None,
+            vendor_error_syndrome: None,
+            error_wqe_opcode: None,
+        };
+        assert!(slot.validate_completion(&entry).is_err());
+        entry.opcode = CqeOpcode::RespOk;
+        entry.wqe_counter = 18;
+        assert!(slot.validate_completion(&entry).is_err());
+        entry.wqe_counter = 19;
+        entry.byte_count = 65;
+        assert!(slot.validate_completion(&entry).is_err());
+        entry.byte_count = 64;
+        assert!(slot.validate_completion(&entry).is_ok());
+    }
+
     #[test]
     fn send_descriptor_matches_protocol_fields_without_payload_copy() -> Mlx5Result<()> {
         let segment = DmaSegment {

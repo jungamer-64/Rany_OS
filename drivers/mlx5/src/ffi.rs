@@ -493,7 +493,8 @@ fn tx_options_for_metadata(
         return Err(AbiError::InvalidParam);
     }
 
-    let ether_type = u16::from_be_bytes([first_bytes[12], first_bytes[13]]);
+    let ether_type = first_bytes.get(12..14).ok_or(AbiError::NotSupported)?;
+    let ether_type = u16::from_be_bytes([ether_type[0], ether_type[1]]);
     let l3_cs = match ether_type {
         0x0800 => {
             if first_bytes.len() < 20 {
@@ -703,32 +704,34 @@ fn poll_rx_locked(state: &mut Mlx5StandaloneState, scratch: &mut Vec<crate::cq::
                 .process_rx_completion(rq_index, rx_cq_index, &cqe)
             else {
                 state.rx_errors = state.rx_errors.saturating_add(1);
-                continue;
+                state.device.state = crate::device::DeviceState::Error;
+                return;
             };
             let slot = rx_info.slot_index as usize;
             let Some(record) = state.rx_slots[rq_index][slot].take() else {
                 state.rx_errors = state.rx_errors.saturating_add(1);
-                continue;
+                state.device.state = crate::device::DeviceState::Error;
+                return;
             };
             let buffer = match record {
                 RxLeaseRecord::Posted(buffer) => buffer,
                 returning @ RxLeaseRecord::Returning(_) => {
                     state.rx_slots[rq_index][slot] = Some(returning);
                     state.rx_errors = state.rx_errors.saturating_add(1);
-                    continue;
+                    state.device.state = crate::device::DeviceState::Error;
+                    return;
                 }
             };
             let region = buffer.device_region();
             if rx_info.device_addr != region.device_addr
                 || rx_info.size as usize != region.writable_len
-                || cqe.byte_count as usize > region.writable_len
             {
                 // A malformed completion cannot authorize packet reuse. The
                 // slot owner remains until acknowledged queue destruction.
                 state.rx_slots[rq_index][slot] = Some(RxLeaseRecord::Posted(buffer));
-                state.device.state = crate::device::DeviceState::Error;
                 state.rx_errors = state.rx_errors.saturating_add(1);
-                continue;
+                state.device.state = crate::device::DeviceState::Error;
+                return;
             }
             // SAFETY: CQ parsing acquired device writes and validated RQ/CQ,
             // active counter and retained IOVA/length. RespOk wrote this prefix.
@@ -737,9 +740,9 @@ fn poll_rx_locked(state: &mut Mlx5StandaloneState, scratch: &mut Vec<crate::cq::
                 Ok(completed) => completed,
                 Err(failure) => {
                     state.rx_slots[rq_index][slot] = Some(RxLeaseRecord::Posted(failure.lease));
-                    state.device.state = crate::device::DeviceState::Error;
                     state.rx_errors = state.rx_errors.saturating_add(1);
-                    continue;
+                    state.device.state = crate::device::DeviceState::Error;
+                    return;
                 }
             };
             let Some(layout) = AbiNetRxFrameLayout::whole_payload(completed.bytes().len()) else {
@@ -1107,15 +1110,17 @@ extern "C" fn mlx5_netdev_submit_tx_chain(
     meta: AbiNetTxMeta,
 ) -> i32 {
     kernel_api::abi::driver::invoke_cell(kernel_api::abi::driver::AbiError::IoError as i32, || {
-        if submission.is_null() {
+        if submission.is_null() || !submission.is_aligned() {
             return AbiError::InvalidParam as i32;
         }
-        let submission = unsafe { &*submission };
-        // SAFETY: the registered host retains the initialized immutable descriptor
-        // slice for this synchronous submission callback. No borrow is stored.
-        let Some(segments) = (unsafe { submission.segments() }) else {
+        // SAFETY: host admission retains the aligned capsule, descriptors
+        // and frozen bytes through this synchronous call. Only DMA addresses
+        // and the completion identity may survive the callback.
+        let Some(submission) = (unsafe { (*submission).borrow() }) else {
             return AbiError::InvalidParam as i32;
         };
+        let segments = submission.segments();
+        let lease_id = submission.lease_id();
         let mut guard = MLX5_STANDALONE_STATE.lock();
         let Mlx5Slot::Live(state) = &mut *guard else {
             return AbiError::NotInitialized as i32;
@@ -1127,10 +1132,11 @@ extern "C" fn mlx5_netdev_submit_tx_chain(
             return AbiError::NotInitialized as i32;
         }
 
-        let data_len: usize = segments.iter().map(|segment| segment.len().get()).sum();
-        if data_len == 0 {
+        let Some(data_len) = segments.iter().try_fold(0usize, |total, segment| {
+            total.checked_add(segment.len().get())
+        }) else {
             return AbiError::InvalidParam as i32;
-        }
+        };
 
         if state
             .device
@@ -1152,7 +1158,7 @@ extern "C" fn mlx5_netdev_submit_tx_chain(
         };
 
         let options = match tx_options_for_metadata(
-            segments,
+            submission.first_bytes(),
             meta,
             state.device.hca_caps().is_some_and(|caps| caps.csum_cap),
             data_len,
@@ -1186,9 +1192,6 @@ extern "C" fn mlx5_netdev_submit_tx_chain(
             return AbiError::InvalidParam as i32;
         }
 
-        let Some(lease_id) = submission.lease_id() else {
-            return AbiError::InvalidParam as i32;
-        };
         if state.tx_slots[sq_index].iter().any(|slot| {
             slot.as_ref()
                 .is_some_and(|record| record.completion.is_some())
@@ -1677,8 +1680,6 @@ pub fn mlx5_driver_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernel_api::abi::driver::{AbiNetTxSegment, AbiNetTxSegments};
-    use kernel_api::resource::net::PacketByteCount;
 
     #[test]
     fn standalone_packet_tables_match_the_validated_dma_plan() {
@@ -1793,15 +1794,6 @@ mod tests {
         assert_eq!(posted, [0, 0, MLX5_POLL_BATCH + 1]);
     }
 
-    fn checked_segment(bytes: &[u8]) -> AbiNetTxSegment {
-        AbiNetTxSegment::from_checked_parts(
-            bytes.as_ptr(),
-            1,
-            PacketByteCount::new(bytes.len()).expect("test segment is non-empty"),
-        )
-        .expect("test segment is valid")
-    }
-
     #[test]
     fn checksum_publication_requires_offload_support() {
         let mut caps = crate::defs::HcaCaps::default();
@@ -1819,9 +1811,6 @@ mod tests {
         let mut bytes = [0u8; 64];
         bytes[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
         bytes[14] = 0x45;
-        let segment = checked_segment(&bytes);
-        let segments = AbiNetTxSegments::new(core::slice::from_ref(&segment))
-            .expect("test segment list is valid");
         let meta = AbiNetTxMeta {
             checksum_start: 34,
             checksum_offset: 16,
@@ -1829,14 +1818,14 @@ mod tests {
         };
 
         assert!(matches!(
-            tx_options_for_metadata(segments, meta, false, bytes.len()),
+            tx_options_for_metadata(&bytes, meta, false, bytes.len()),
             Err(AbiError::NotSupported)
         ));
-        let plain = tx_options_for_metadata(segments, AbiNetTxMeta::default(), false, bytes.len())
+        let plain = tx_options_for_metadata(&bytes, AbiNetTxMeta::default(), false, bytes.len())
             .expect("software-checksummed packet needs no hardware assist");
         assert!(!plain.l3_cs && !plain.l4_cs);
 
-        let options = tx_options_for_metadata(segments, meta, true, bytes.len())
+        let options = tx_options_for_metadata(&bytes, meta, true, bytes.len())
             .expect("IPv4 checksum metadata should be accepted");
         assert!(options.l3_cs);
         assert!(options.l4_cs);
@@ -1845,9 +1834,6 @@ mod tests {
     #[test]
     fn checksum_metadata_rejects_out_of_range_field() {
         let bytes = [0u8; 64];
-        let segment = checked_segment(&bytes);
-        let segments = AbiNetTxSegments::new(core::slice::from_ref(&segment))
-            .expect("test segment list is valid");
         let meta = AbiNetTxMeta {
             checksum_start: 63,
             checksum_offset: 1,
@@ -1855,7 +1841,7 @@ mod tests {
         };
 
         assert!(matches!(
-            tx_options_for_metadata(segments, meta, true, bytes.len()),
+            tx_options_for_metadata(&bytes, meta, true, bytes.len()),
             Err(AbiError::InvalidParam)
         ));
     }
@@ -1863,9 +1849,6 @@ mod tests {
     #[test]
     fn gso_metadata_is_rejected_until_descriptor_encoding_is_available() {
         let bytes = [0u8; 64];
-        let segment = checked_segment(&bytes);
-        let segments = AbiNetTxSegments::new(core::slice::from_ref(&segment))
-            .expect("test segment list is valid");
         let meta = AbiNetTxMeta {
             gso_type: 1,
             gso_size: 1460,
@@ -1873,7 +1856,7 @@ mod tests {
         };
 
         assert!(matches!(
-            tx_options_for_metadata(segments, meta, true, bytes.len()),
+            tx_options_for_metadata(&bytes, meta, true, bytes.len()),
             Err(AbiError::NotSupported)
         ));
     }

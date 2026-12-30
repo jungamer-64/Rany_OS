@@ -241,13 +241,10 @@ impl Mlx5Device {
     ) -> Mlx5Result<crate::wq::RxBufferInfo> {
         let cqn = self.cqs.get(cq_index).and_then(|cq| cq.number());
         let rq = self.rqs.get_mut(index).ok_or(Mlx5Error::InvalidParameter)?;
-        if cqn != Some(rq.cqn)
-            || rq.number() != Some(entry.qpn)
-            || entry.opcode != crate::defs::CqeOpcode::RespOk
-        {
+        if cqn != Some(rq.cqn) || rq.number() != Some(entry.qpn) {
             return Err(Mlx5Error::InvalidResponse);
         }
-        rq.complete_rx(entry.wqe_counter, entry.l3_ok, entry.l4_ok)
+        rq.complete_rx(entry)
     }
 
     /// # Errors
