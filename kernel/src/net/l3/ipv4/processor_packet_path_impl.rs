@@ -3,8 +3,8 @@
 // ============================================================================
 
 use super::*;
-use crate::net::datapath::mempool::PacketRef;
 use crate::net::payload::GeneratedPacketWriter;
+use kernel_api::resource::net::PacketRef;
 use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketPayload};
 
 impl Ipv4Processor {

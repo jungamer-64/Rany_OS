@@ -189,7 +189,7 @@ fn runtime_lease_rx_buffer(
     cookie: NetPortRuntimeCookie,
     port_id: NetPortId,
 ) -> Result<RxBuffer, RxLeaseError> {
-    use crate::net::datapath::mempool::MempoolError;
+    use crate::resource_registry::packet_pool::MempoolError;
     let context = runtime_context_from_cookie(cookie).map_err(|_| RxLeaseError::PortUnavailable)?;
     let handle = port_handle_for_callback(context, port_id).ok_or(RxLeaseError::PortUnavailable)?;
     if !handle.lifecycle().accepts_events() {
@@ -386,7 +386,7 @@ pub struct NetDeviceHandle {
     binding: NetDeviceBinding,
     runtime: NetPortRuntimeHandle,
     tx: NetPortTx,
-    rx_pool: crate::net::datapath::mempool::PacketPool,
+    rx_pool: crate::resource_registry::packet_pool::PacketPool,
     event_sink: Box<NetEventSink>,
     interrupt_moderation: bool,
     /// Driver calls hold it shared; stop holds it exclusively, so stop runs
@@ -414,11 +414,11 @@ impl NetDeviceHandle {
         };
         let rx_slots = RX_RETENTION_SLOTS + usize::from(driver.posted_rx_slots());
         let Some(rx_geometry) =
-            crate::net::datapath::mempool::PacketPoolGeometry::rx(info.mtu, rx_slots)
+            crate::resource_registry::packet_pool::PacketPoolGeometry::rx(info.mtu, rx_slots)
         else {
             return Err((driver, "device MTU has no RX buffer geometry"));
         };
-        let rx_pool = match crate::net::datapath::mempool::PacketPool::new(
+        let rx_pool = match crate::resource_registry::packet_pool::PacketPool::new(
             binding.port_id.as_u64() as u32,
             rx_geometry,
             &crate::cpu::snapshot(),
@@ -1409,7 +1409,7 @@ pub(crate) fn port_max_tx_segments_in(runtime: NetRuntimeHandle, if_id: NetIfId)
 pub(crate) fn port_rx_pool_stats_in(
     runtime: NetRuntimeHandle,
     if_id: NetIfId,
-) -> Option<crate::net::datapath::mempool::MempoolStats> {
+) -> Option<crate::resource_registry::packet_pool::MempoolStats> {
     with_port_handle_in(runtime, if_id, |handle| handle.rx_pool.stats())
 }
 

@@ -3,9 +3,9 @@
 // ============================================================================
 
 use super::*;
-use crate::net::datapath::mempool::PacketRef;
 use crate::net::l3::delivery::IpDelivery;
 use kernel_api::resource::net::PacketPayload;
+use kernel_api::resource::net::PacketRef;
 
 pub(crate) struct Ipv4IngressPacket {
     packet: PacketRef,

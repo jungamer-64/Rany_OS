@@ -3,7 +3,6 @@
 // ============================================================================
 
 use super::RuntimeCommandHandler;
-use crate::net::datapath::mempool::PacketRef;
 use crate::net::l2::ethernet::{EthernetIngress, MacAddress};
 use crate::net::l3::delivery::IpDelivery;
 use crate::net::l3::icmp::DestUnreachCode;
@@ -18,6 +17,7 @@ use crate::net::runtime::manager::{
 use crate::net::runtime::stack::NetworkStack;
 use crate::net::security::firewall::{IpAddress, admit_ingress_fragment_in, check_ingress_in};
 use kernel_api::resource::net::PacketPayload;
+use kernel_api::resource::net::PacketRef;
 use zerocopy::FromBytes as _;
 
 fn reassembled_on_current_link(link_epoch: u64, operational_epoch: Option<u64>) -> bool {

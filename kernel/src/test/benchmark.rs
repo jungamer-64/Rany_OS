@@ -41,7 +41,7 @@ const UDP_HEADER_LEN: usize = 8;
 
 #[derive(Clone, Copy)]
 struct NetworkPathCounters {
-    pool: crate::net::datapath::mempool::MempoolStats,
+    pool: crate::resource_registry::packet_pool::MempoolStats,
     heap_allocations: u64,
     drops: u64,
 }
@@ -49,7 +49,7 @@ struct NetworkPathCounters {
 impl NetworkPathCounters {
     fn snapshot(
         runtime: NetRuntimeHandle,
-        pool: crate::net::datapath::mempool::MempoolStats,
+        pool: crate::resource_registry::packet_pool::MempoolStats,
     ) -> Self {
         Self {
             pool,
@@ -617,9 +617,9 @@ fn drain_runtime_commands(
 
 fn runtime_pool_stats(
     runtime: NetRuntimeHandle,
-) -> Result<crate::net::datapath::mempool::MempoolStats, &'static str> {
+) -> Result<crate::resource_registry::packet_pool::MempoolStats, &'static str> {
     crate::net::datapath::mempool::net_mempool_in(runtime)
-        .map(crate::net::datapath::mempool::PacketPool::stats)
+        .map(crate::resource_registry::packet_pool::PacketPool::stats)
         .ok_or("benchmark packet pool unavailable")
 }
 
@@ -627,7 +627,7 @@ fn runtime_pool_stats(
 fn port_rx_pool_stats(
     runtime: NetRuntimeHandle,
     if_id: crate::net::runtime::manager::NetIfId,
-) -> Result<crate::net::datapath::mempool::MempoolStats, &'static str> {
+) -> Result<crate::resource_registry::packet_pool::MempoolStats, &'static str> {
     crate::net::runtime::device::port_rx_pool_stats_in(runtime, if_id)
         .ok_or("benchmark port RX pool unavailable")
 }
@@ -1400,7 +1400,7 @@ fn bench_network() {
     packet.data_mut().fill(0x5a);
     let backing = packet.as_ptr();
     let pool_allocations_before = crate::net::datapath::mempool::net_mempool()
-        .map(crate::net::datapath::mempool::PacketPool::stats)
+        .map(crate::resource_registry::packet_pool::PacketPool::stats)
         .map_or(0, |stats| stats.alloc_count);
     let mut packet_handoff = BenchmarkResult::new("packet_payload_owner_handoff_256b");
     let heap_before = crate::profiler::profiler()
@@ -1419,7 +1419,7 @@ fn bench_network() {
         packet_handoff.record(end - start);
     }
     let pool_allocations_after = crate::net::datapath::mempool::net_mempool()
-        .map(crate::net::datapath::mempool::PacketPool::stats)
+        .map(crate::resource_registry::packet_pool::PacketPool::stats)
         .map_or(0, |stats| stats.alloc_count);
     let heap_after = crate::profiler::profiler()
         .memory

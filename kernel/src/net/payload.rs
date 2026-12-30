@@ -711,7 +711,7 @@ fn allocate_packet_layout(
         return Some(packet);
     }
 
-    let mut packet = crate::net::datapath::mempool::allocate_packet_backing(
+    let mut packet = crate::resource_registry::packet_pool::allocate_packet_backing(
         layout.backing_len.get(),
         layout.headroom,
     )

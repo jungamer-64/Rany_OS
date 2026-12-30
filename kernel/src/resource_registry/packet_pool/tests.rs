@@ -1,5 +1,5 @@
 // ============================================================================
-// kernel/src/net/datapath/mempool/tests.rs - データパス / メモリプール / テスト
+// kernel/src/resource_registry/packet_pool/tests.rs - データパス / メモリプール / テスト
 // ============================================================================
 
 use super::*;
@@ -50,4 +50,39 @@ fn header_slots_hold_every_generated_frame_header() {
     // Ethernet, IPv6 and its fragment header are the longest generated header.
     assert!(PacketPoolGeometry::HEADERS.slot_bytes() >= 14 + 40 + 8);
     assert!(PacketPoolGeometry::FRAMES.slot_bytes() > PacketPoolGeometry::HEADERS.slot_bytes());
+}
+
+#[cfg_attr(any(feature = "std", target_os = "linux"), test)]
+#[cfg_attr(not(any(feature = "std", target_os = "linux")), test_case)]
+fn last_window_returns_the_slot_even_after_owner_shutdown() {
+    use kernel_api::resource::net::{PacketByteCount, PacketFront};
+    let geometry = PacketPoolGeometry::rx(1500, 1).unwrap();
+    let pool = PacketPool::new(1, geometry, &crate::cpu::snapshot()).unwrap();
+    assert_eq!(
+        pool.alloc(geometry.slot_bytes() + 1).unwrap_err(),
+        MempoolError::InvalidHeadroom
+    );
+    let mut packet = pool.alloc(0).unwrap();
+    packet.try_resize(8).unwrap();
+    packet.data_mut().copy_from_slice(b"retained");
+    let PacketFront::Prefix { front, remainder } = packet
+        .try_take_front(PacketByteCount::new(3).unwrap())
+        .unwrap()
+    else {
+        panic!("split")
+    };
+    drop(front);
+    assert_eq!(pool.alloc(0).unwrap_err(), MempoolError::OutOfBuffers);
+    let region = remainder.into_dma_region().unwrap();
+    assert_eq!(pool.alloc(0).unwrap_err(), MempoolError::OutOfBuffers);
+    drop(region);
+    let mut last = pool.alloc(0).unwrap();
+    last.try_resize(1).unwrap();
+    last.data_mut()[0] = 42;
+    let owner = Arc::downgrade(&pool.shared);
+    drop(pool);
+    assert_eq!(last.data(), &[42]);
+    assert!(owner.upgrade().is_some());
+    drop(last);
+    assert!(owner.upgrade().is_none());
 }

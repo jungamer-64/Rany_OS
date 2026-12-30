@@ -3,10 +3,10 @@
 // ============================================================================
 
 use super::*;
-use crate::net::datapath::mempool::PacketRef;
 use crate::net::l3::delivery::IpDelivery;
 use crate::net::payload::{GeneratedPacketWriter, OwnedPayloadBounds};
 use kernel_api::resource::net::PacketPayload;
+use kernel_api::resource::net::PacketRef;
 
 pub(crate) struct Ipv6IngressPacket {
     packet: PacketRef,

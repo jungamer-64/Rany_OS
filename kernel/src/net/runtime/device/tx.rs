@@ -979,7 +979,7 @@ pub(super) mod tests {
         _runtime: NetRuntimeHandle,
     ) {
         let tx = NetPortTx::new(8, 1, TxChecksumOffload::Disabled).expect("TX queue");
-        let payload = PacketPayload::try_single(packet_fixture(8, 0x9350)).expect("payload");
+        let payload = PacketPayload::try_single(packet_fixture(8)).expect("payload");
         assert!(
             tx.admit(TxFrame::whole(payload), NetTxMeta::default())
                 .is_ok()
@@ -1012,7 +1012,7 @@ pub(super) mod tests {
     ) {
         let tx = NetPortTx::new(1, 1, TxChecksumOffload::Partial).expect("TX queue");
         let frame = || {
-            let mut packet = packet_fixture(54, 0xb000);
+            let mut packet = packet_fixture(54);
             let bytes = packet.data_mut();
             bytes.fill(0);
             bytes[12..14].copy_from_slice(&[0x08, 0x00]);

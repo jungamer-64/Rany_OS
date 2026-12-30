@@ -180,7 +180,7 @@ pub(super) fn enqueue_received_frame(
     Ok(())
 }
 
-fn compute_and_set_flow_hash(packet: &mut crate::net::datapath::mempool::PacketRef) {
+fn compute_and_set_flow_hash(packet: &mut kernel_api::resource::net::PacketRef) {
     use crate::net::l2::ethernet::{EtherType, EthernetFrame};
     let Some((ethertype, data)) =
         EthernetFrame::parse(packet.data()).and_then(|frame| frame.network_payload())

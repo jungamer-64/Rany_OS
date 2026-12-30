@@ -643,26 +643,23 @@ mod tests {
     use super::*;
     use alloc::boxed::Box;
     use alloc::sync::Arc;
-    use core::mem::MaybeUninit;
 
     struct Bytes(core::cell::UnsafeCell<Box<[u8]>>);
     // SAFETY: the fixture exposes no byte access; packet windows own disjoint
     // initialized ranges and mapping leases only retain allocation lifetime.
     unsafe impl Sync for Bytes {}
 
+    #[repr(C)]
     struct Allocation {
-        header: MaybeUninit<PacketBufferMemory>,
-        bytes: Arc<Bytes>,
+        header: PacketBufferMemory,
         returns: Arc<AtomicUsize>,
     }
 
-    unsafe fn retire_allocation(owner: NonNull<()>) {
-        // SAFETY: fixture construction transferred one Box to the last-window
-        // retirement callback. This call consumes it exactly once.
-        let mut allocation = unsafe { Box::from_raw(owner.cast::<Allocation>().as_ptr()) };
+    unsafe fn retire_allocation(header: NonNull<PacketBufferMemory>) {
+        // SAFETY: packet() transfers a Box with this header first in repr(C)
+        // storage. The last-window callback returns it exactly once.
+        let allocation = unsafe { Box::from_raw(header.cast::<Allocation>().as_ptr()) };
         allocation.returns.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: this last-reference callback consumes the initialized header.
-        unsafe { allocation.header.assume_init_drop() };
     }
 
     fn packet(capacity: usize, headroom: usize) -> (PacketRef, Arc<AtomicUsize>) {
@@ -672,16 +669,9 @@ mod tests {
         )));
         let data =
             NonNull::new(Arc::get_mut(&mut bytes).unwrap().0.get_mut().as_mut_ptr()).unwrap();
-        let mut allocation = Box::new(Allocation {
-            header: MaybeUninit::uninit(),
-            bytes,
-            returns: Arc::clone(&returns),
-        });
-        let owner = NonNull::from(allocation.as_mut()).cast();
-        // SAFETY: this Box retains initialized backing and the stable header.
-        // Its unique ownership moves to the callback after acquisition below;
-        // the callback frees it only after the last packet window returns.
-        allocation.header.write(unsafe {
+        // SAFETY: the fixture retains initialized bytes with no other users;
+        // the simulated physical extent never reaches hardware.
+        let header = unsafe {
             PacketBufferMemory::new(
                 data,
                 DmaByteCount::new(capacity).unwrap(),
@@ -689,16 +679,19 @@ mod tests {
                 PacketBackingLease::new(
                     PhysicalAddress::new(0x1000),
                     DmaByteCount::new(capacity).unwrap(),
-                    Arc::clone(&allocation.bytes) as Arc<dyn Send + Sync>,
+                    bytes,
                 ),
                 retire_allocation,
             )
+        };
+        let allocation = Box::new(Allocation {
+            header,
+            returns: Arc::clone(&returns),
         });
-        let header = NonNull::new(allocation.header.as_mut_ptr()).unwrap();
-        // SAFETY: this is the allocator's first exclusive acquisition of the
-        // retained live header. Failed acquisition leaves the Box owned here.
-        let packet = unsafe { PacketRef::acquire(header, headroom) }.unwrap();
-        let _owner = Box::into_raw(allocation);
+        let memory = NonNull::from(Box::leak(allocation)).cast();
+        // SAFETY: first acquisition transfers this stable repr(C) allocation
+        // to the callback installed on its leading header.
+        let packet = unsafe { PacketRef::acquire(memory, headroom) }.unwrap();
         (packet, returns)
     }
 

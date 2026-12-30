@@ -21,7 +21,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_api::dma::DmaByteCount;
 use kernel_api::resource::memory::PhysicalAddress;
-pub use kernel_api::resource::net::PacketRef;
+use kernel_api::resource::net::PacketRef;
 use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketAcquireError, PacketBufferMemory};
 
 use crate::mm::types::PAGE_SIZE_4K;
@@ -97,10 +97,26 @@ impl PacketPoolGeometry {
 }
 
 /// One slot: the header of its bytes and the way back to its pool.
+#[repr(C)]
 struct PoolSlot {
     memory: PacketBufferMemory,
     pool: core::cell::UnsafeCell<Option<Arc<PoolShared>>>,
     index: u32,
+}
+
+// SAFETY: only the holder of the free-list index installs a pool reference.
+// Its sole consumer is the last-window callback, before publishing the index.
+unsafe impl Sync for PoolSlot {}
+
+unsafe fn recycle_pool_slot(memory: NonNull<PacketBufferMemory>) {
+    // SAFETY: this callback is installed only on the first field of a repr(C)
+    // slot. Acquisition passes the entire slot pointer and retains its vector.
+    let slot = unsafe { memory.cast::<PoolSlot>().as_ref() };
+    let index = slot.index;
+    // SAFETY: final release synchronizes with every window. No new acquisition
+    // can reach this cell until return_slot publishes the index below.
+    let pool = unsafe { (*slot.pool.get()).take() }.expect("acquired pool slot");
+    pool.return_slot(index);
 }
 
 struct PoolShared {
@@ -170,7 +186,7 @@ pub struct PacketPool {
 
 impl fmt::Debug for PacketPool {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let shared = self.shared();
+        let shared = &self.shared;
         formatter
             .debug_struct("PacketPool")
             .field("id", &shared.id)
@@ -230,43 +246,15 @@ impl PacketPool {
         slots
             .try_reserve_exact(geometry.slots)
             .map_err(|_| MempoolError::BufferMetadataAllocationFailed)?;
-        let shared = Box::try_new(PoolShared {
-            id,
-            geometry,
-            slots,
-            free: PoisonLock::new(free),
-            caches: PoisonRwLock::new(caches),
-            references: AtomicUsize::new(1),
-            alloc_count: AtomicU64::new(0),
-            free_count: AtomicU64::new(0),
-            alloc_failed: AtomicU64::new(0),
-        })
-        .map_err(|_| MempoolError::BufferMetadataAllocationFailed)?;
-        let shared = NonNull::from(Box::leak(shared));
-        // SAFETY: the pool is not yet published; this is its only reference.
-        let pool = unsafe { &mut *shared.as_ptr() };
-        let slots_base = pool.slots.as_mut_ptr();
         for index in 0..geometry.slots {
             let chunk = &chunks[index / per_chunk];
             let offset = (index % per_chunk) * geometry.slot_bytes;
             let data = chunk
                 .pointer()
-                .map_err(|_| MempoolError::BufferAllocationFailed);
-            let data = match data {
-                Ok(data) => data,
-                Err(error) => {
-                    // SAFETY: the unpublished pool holds only its own reference.
-                    unsafe { release_pool_reference(shared) };
-                    return Err(error);
-                }
-            };
+                .map_err(|_| MempoolError::BufferAllocationFailed)?;
             // SAFETY: `offset + slot_bytes` lies within the chunk.
             let data = unsafe { data.add(offset) };
             let physical = PhysicalAddress::new(chunk.physical().as_u64() + offset as u64);
-            // The slot's final address: capacity was reserved exactly, so the
-            // vector never moves while it is filled.
-            // SAFETY: `index` is below the reserved capacity.
-            let owner = unsafe { NonNull::new_unchecked(slots_base.add(index)) }.cast();
             // SAFETY: the chunk is initialized RAM retained by every slot
             // header carved from it and by each mapping of it. The owner is
             // this slot, which outlives every window acquired from it.
@@ -276,17 +264,27 @@ impl PacketPool {
                     capacity,
                     physical,
                     chunk.backing(),
-                    owner,
                     recycle_pool_slot,
                 )
             };
             let index = index as u32;
-            pool.slots.push(PoolSlot {
+            slots.push(PoolSlot {
                 memory,
-                pool: shared,
+                pool: core::cell::UnsafeCell::new(None),
                 index,
             });
         }
+        let shared = Arc::try_new(PoolShared {
+            id,
+            geometry,
+            slots,
+            free: PoisonLock::new(free),
+            caches: PoisonRwLock::new(caches),
+            alloc_count: AtomicU64::new(0),
+            free_count: AtomicU64::new(0),
+            alloc_failed: AtomicU64::new(0),
+        })
+        .map_err(|_| MempoolError::BufferMetadataAllocationFailed)?;
         Ok(Self { shared })
     }
 
@@ -298,13 +296,8 @@ impl PacketPool {
         Ok(slots)
     }
 
-    fn shared(&self) -> &PoolShared {
-        // SAFETY: this handle owns a pool reference.
-        unsafe { self.shared.as_ref() }
-    }
-
     pub(crate) fn geometry(&self) -> PacketPoolGeometry {
-        self.shared().geometry
+        self.shared.geometry
     }
 
     /// Add CPU caches for possible CPUs discovered since the pool was created.
@@ -316,7 +309,7 @@ impl PacketPool {
         cpu_snapshot: &crate::cpu::CpuSnapshot,
     ) -> Result<(), MempoolError> {
         let mut caches = self
-            .shared()
+            .shared
             .caches
             .write()
             .map_err(|_| MempoolError::LockPoisoned(MempoolLock::LocalCache))?;
@@ -341,7 +334,7 @@ impl PacketPool {
     /// # Errors
     /// Fails when the headroom exceeds the slot or every slot is acquired.
     pub fn alloc(&self, headroom: usize) -> Result<PacketRef, MempoolError> {
-        let shared = self.shared();
+        let shared = &self.shared;
         if headroom > shared.geometry.slot_bytes {
             return Err(shared.record_failure(MempoolError::InvalidHeadroom));
         }
@@ -349,25 +342,27 @@ impl PacketPool {
             .take_slot()
             .map_err(|error| shared.record_failure(error))?;
         let slot = &shared.slots[index as usize];
-        shared.references.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a free-list index grants exclusive acquisition of this
-        // slot, whose header the pool keeps alive until its retirement.
-        match unsafe { PacketRef::acquire(NonNull::from(&slot.memory), headroom) } {
+        // SAFETY: removing this index from the free list gives exclusive
+        // acquisition. The header is first in the slot and the owner handle
+        // keeps it alive until the packet takes its own reference below.
+        match unsafe { PacketRef::acquire(NonNull::from(slot).cast(), headroom) } {
             Ok(packet) => {
+                // SAFETY: the packet has not escaped and cannot retire until
+                // this function returns it. Publication transfers the next
+                // access to the last-window callback.
+                unsafe { *slot.pool.get() = Some(Arc::clone(shared)) };
                 shared.alloc_count.fetch_add(1, Ordering::Relaxed);
                 Ok(packet)
             }
             Err(cause) => {
                 shared.return_slot(index);
-                // SAFETY: the reference taken above was not published.
-                shared.references.fetch_sub(1, Ordering::Relaxed);
                 Err(shared.record_failure(MempoolError::BackingUnavailable(cause)))
             }
         }
     }
 
     pub fn stats(&self) -> MempoolStats {
-        let shared = self.shared();
+        let shared = &self.shared;
         MempoolStats {
             total_buffers: shared.slots.len(),
             alloc_count: shared.alloc_count.load(Ordering::Relaxed),

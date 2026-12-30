@@ -20,13 +20,13 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use zerocopy::FromBytes as _;
 
-use crate::net::datapath::mempool::PacketRef;
 use crate::net::l4::types::{EndpointAddr, EndpointError, SocketId};
 use crate::net::l4::udp::UdpPorts;
 use crate::net::runtime::device::TxBody;
 use crate::net::runtime::manager::NetIfId;
 use crate::net::types::InterfaceScope;
 use kernel_api::resource::net::PacketPayload;
+use kernel_api::resource::net::PacketRef;
 use kernel_api::service::netdev::RxSubmitError;
 
 #[derive(Debug)]

@@ -335,62 +335,39 @@ fn unregister_test_port(runtime: NetRuntimeHandle, if_id: NetIfId) -> bool {
     unregister_port_in(runtime, if_id).expect("fake driver quiesces during stop")
 }
 
-struct PacketFixtureBytes(core::cell::UnsafeCell<Box<[u8]>>);
-// SAFETY: this storage provides no access independently of packet windows.
-// Descriptor and mapping leases only retain its allocation lifetime.
-unsafe impl Sync for PacketFixtureBytes {}
-struct PacketFixture {
-    header: core::mem::MaybeUninit<kernel_api::resource::net::PacketBufferMemory>,
-    releases: Arc<AtomicUsize>,
-}
-unsafe fn retire_packet_fixture(owner: core::ptr::NonNull<()>) {
-    // SAFETY: construction transfers this sole Box to the last counted
-    // window/descriptor; the retained counter remains valid on any CPU.
-    let mut fixture = unsafe { Box::from_raw(owner.cast::<PacketFixture>().as_ptr()) };
-    fixture.releases.fetch_add(1, Ordering::SeqCst);
-    // SAFETY: the fixture initialized this header before sole acquisition.
-    unsafe { fixture.header.assume_init_drop() };
-}
-pub(super) fn packet_fixture(len: usize, physical: u64) -> PacketRef {
-    counted_packet_fixture(len, physical, &Arc::new(AtomicUsize::new(0)))
-}
-fn counted_packet_fixture(len: usize, physical: u64, releases: &Arc<AtomicUsize>) -> PacketRef {
-    let capacity = len.max(64);
-    assert!(physical.checked_add(capacity as u64 - 1).is_some());
-    let mut storage = Arc::new(PacketFixtureBytes(core::cell::UnsafeCell::new(
-        alloc::vec![0u8; capacity].into_boxed_slice(),
-    )));
-    let data =
-        core::ptr::NonNull::new(Arc::get_mut(&mut storage).unwrap().0.get_mut().as_mut_ptr())
-            .unwrap();
-    let mut fixture = Box::new(PacketFixture {
-        header: core::mem::MaybeUninit::uninit(),
-        releases: Arc::clone(releases),
-    });
-    let owner = core::ptr::NonNull::from(fixture.as_mut()).cast();
-    // SAFETY: this fixture models a physical RAM range without submitting
-    // hardware access. Initialized retained storage has a stable header and
-    // no independent CPU access; mapping retention owns a separate Arc.
-    fixture.header.write(unsafe {
-        kernel_api::resource::net::PacketBufferMemory::new(
-            data,
-            kernel_api::dma::DmaByteCount::new(capacity).unwrap(),
-            kernel_api::resource::memory::PhysicalAddress::new(physical),
-            kernel_api::resource::net::PacketBackingLease::new(
-                kernel_api::resource::memory::PhysicalAddress::new(physical),
-                kernel_api::dma::DmaByteCount::new(capacity).unwrap(),
-                storage,
-            ),
-            owner,
-            retire_packet_fixture,
-        )
-    });
-    let header = core::ptr::NonNull::new(fixture.header.as_mut_ptr()).unwrap();
-    // SAFETY: the fixture owns the live header at its first sole acquisition.
-    let mut packet = unsafe { PacketRef::acquire(header, 0) }.unwrap();
-    let _retirement_owner = Box::into_raw(fixture);
+pub(super) fn packet_fixture(len: usize) -> PacketRef {
+    let mut packet = crate::resource_registry::packet_pool::allocate_packet_backing(len.max(64), 0)
+        .expect("packet backing");
     packet.try_resize(len).unwrap();
     packet
+}
+
+// Each dynamic packet owns a distinct allocation. Holding only its RAM lease
+// observes retirement without extending the lifetime of the packet header.
+#[derive(Default)]
+struct Backings(core::cell::RefCell<Vec<kernel_api::resource::net::PacketBackingLease>>);
+
+impl Backings {
+    fn packet(&self, len: usize) -> PacketRef {
+        let packet = packet_fixture(len);
+        let region = packet
+            .dma_region(0, PacketByteCount::new(len).unwrap())
+            .unwrap();
+        self.0.borrow_mut().push(region.backing_lease());
+        packet
+    }
+
+    fn address(&self, index: usize) -> u64 {
+        self.0.borrow()[index].physical_address().as_u64()
+    }
+
+    fn retired(&self) -> usize {
+        self.0
+            .borrow()
+            .iter()
+            .filter(|ram| ram.is_sole_retention())
+            .count()
+    }
 }
 
 async fn schedule_event_from_interrupt_context_enqueues_successfully(runtime: NetRuntimeHandle) {
@@ -647,8 +624,7 @@ fn primary_link_callback_promotes_secondary(runtime: NetRuntimeHandle) {
     assert_eq!(manager::primary_interface_in(runtime), Some(if_b));
     assert!(!manager::is_interface_operational_in(runtime, if_a));
     assert!(manager::is_interface_operational_in(runtime, if_b));
-    let payload =
-        PacketPayload::try_single(packet_fixture(1, 0x4000)).expect("test payload is non-empty");
+    let payload = PacketPayload::try_single(packet_fixture(1)).expect("test payload is non-empty");
     let rejected = transmit_frame_in(runtime, if_a, TxFrame::whole(payload), NetTxMeta::default())
         .err()
         .expect("a down interface admits no frame");
@@ -703,7 +679,7 @@ fn stopped_interface_rejects_rx_at_the_device_boundary(runtime: NetRuntimeHandle
     let frame_len = PacketByteCount::new(14).expect("non-empty frame");
     let layout = kernel_api::service::netdev::NetRxFrameLayout::whole_payload(frame_len)
         .expect("valid frame layout");
-    let packet = packet_fixture(frame_len.get(), 0x3000);
+    let packet = packet_fixture(frame_len.get());
     assert_eq!(
         state.submit_rx(packet, NetRxMeta::new(0, layout, 0)),
         Err(RxSubmitError::InterfaceDown.as_str())
@@ -741,7 +717,7 @@ fn igmp_ingress_and_membership_share_bootstrap(runtime: NetRuntimeHandle) {
     // Hash 1 selects a different worker on SMP. Only IGMP overrides it.
     let ordinary = crate::cpu::snapshot().online().select(1);
     for (protocol, expected) in [(2, bootstrap), (17, ordinary)] {
-        let mut packet = packet_fixture(60, 0x7400);
+        let mut packet = packet_fixture(60);
         packet.meta_mut().flow_hash = 1;
         let bytes = packet.data_mut();
         bytes[12..14].copy_from_slice(&[8, 0]);
@@ -781,9 +757,9 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
         .expect("online CPU");
     let resources = command_resources_for_cpu_in(runtime, cpu).expect("RX command queue");
     let queue = &resources.command_queue;
-    let releases = Arc::new(AtomicUsize::new(0));
-    let completed = |address| {
-        let mut packet = counted_packet_fixture(DEVICE_PREFIX + FRAME_LEN, address, &releases);
+    let releases = Backings::default();
+    let completed = || {
+        let mut packet = releases.packet(DEVICE_PREFIX + FRAME_LEN);
         let bytes = packet.data_mut();
         bytes[..DEVICE_PREFIX].fill(0xa5);
         let frame = &mut bytes[DEVICE_PREFIX..];
@@ -844,7 +820,7 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
     // activity. Poll again to park on the empty queue after that notification.
     assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
     let before = wakes.0.load(Ordering::Relaxed);
-    assert_eq!(callback.submit_rx(completed(0xd000)), Ok(()));
+    assert_eq!(callback.submit_rx(completed()), Ok(()));
     assert!(
         wakes.0.load(Ordering::Relaxed) == before + 1,
         "task RX must wake the parked consumer directly"
@@ -855,16 +831,19 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
     let RuntimeCommand::Ingress(IngressCommand::Packet { packet, .. }) = &command else {
         unreachable!("take_frame returned an Ethernet command");
     };
-    assert_eq!(packet.phys_addr().as_u64(), 0xd000 + DEVICE_PREFIX as u64);
+    assert_eq!(
+        packet.phys_addr().as_u64(),
+        releases.address(0) + DEVICE_PREFIX as u64
+    );
     assert_eq!(packet.len(), FRAME_LEN);
     assert_eq!(&packet.data()[12..14], &[0x08, 0x06]);
     assert!(packet.meta().ip_csum_verified() && packet.meta().l4_csum_verified());
     assert_eq!(dispatch(command), Some(1));
-    assert_eq!(releases.load(Ordering::Relaxed), 1);
+    assert_eq!(releases.retired(), 1);
 
     assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
     let before = wakes.0.load(Ordering::Relaxed);
-    let received = completed(0xe000);
+    let received = completed();
     x86_64::instructions::interrupts::without_interrupts(|| {
         {
             let current = crate::cpu::CurrentCpu::acquire().expect("interrupt injection CPU");
@@ -884,7 +863,7 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
     let queued = take_frame();
     manager::set_interface_down_in(runtime, if_id).expect("disable RX interface");
     assert!(dispatch(queued).is_none_or(|received| received == 1));
-    assert_eq!(releases.load(Ordering::Relaxed), 2);
+    assert_eq!(releases.retired(), 2);
     manager::set_interface_up_in(runtime, if_id).expect("enable RX interface");
 
     let timeout_command = || RuntimeCommand::Control(ControlCommand::ProcessLocalTimeouts);
@@ -897,11 +876,11 @@ fn rx_completion_preserves_backing_and_rechecks_queued_frames(runtime: NetRuntim
     let drops = &crate::net::obs::observability_in(runtime).counters().drops;
     let before = drops.load(Ordering::Relaxed);
     assert_eq!(
-        callback.submit_rx(completed(0xf000)),
+        callback.submit_rx(completed()),
         Err(RxSubmitError::QueueFull)
     );
     assert_eq!(drops.load(Ordering::Relaxed), before + 1);
-    assert_eq!(releases.load(Ordering::Relaxed), 3);
+    assert_eq!(releases.retired(), 3);
     for _ in 0..NETWORK_EVENT_QUEUE_CAPACITY {
         assert!(queue.recv().is_some());
     }
@@ -927,13 +906,10 @@ fn accept_next(tx: &NetPortTx) -> TxLeaseId {
 
 fn admitted_frame_regions_follow_header_then_body(_runtime: NetRuntimeHandle) {
     let tx = port_tx(8);
-    let releases = Arc::new(AtomicUsize::new(0));
-    let header = counted_packet_fixture(14, 0x1000, &releases);
-    let body = PacketPayload::try_pair(
-        counted_packet_fixture(8, 0x2000, &releases),
-        counted_packet_fixture(16, 0x3000, &releases),
-    )
-    .expect("non-empty body segments");
+    let releases = Backings::default();
+    let header = releases.packet(14);
+    let body = PacketPayload::try_pair(releases.packet(8), releases.packet(16))
+        .expect("non-empty body segments");
     tx.admit(
         TxFrame::with_header(header, TxBody::Owned(body)),
         NetTxMeta::default(),
@@ -948,26 +924,34 @@ fn admitted_frame_regions_follow_header_then_body(_runtime: NetRuntimeHandle) {
                 .iter()
                 .map(|region| (region.physical_address().as_u64(), region.len().get()))
                 .collect();
-            assert_eq!(layout, alloc::vec![(0x1000, 14), (0x2000, 8), (0x3000, 16)]);
+            assert_eq!(
+                layout,
+                alloc::vec![
+                    (releases.address(0), 14),
+                    (releases.address(1), 8),
+                    (releases.address(2), 16)
+                ]
+            );
             TxSubmissionOutcome::Accepted
         }),
         1
     );
     let lease_id = lease_id.expect("submitted lease");
-    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.retired(), 0);
     tx.complete(lease_id, TxDeviceOutcome::Transmitted)
         .expect("accepted lease completes");
-    assert_eq!(releases.load(Ordering::SeqCst), 3);
+    assert_eq!(releases.retired(), 3);
     assert_eq!(tx.stats().transmitted, 1);
 }
 
 fn small_leading_body_segment_moves_into_header_to_fit_fanout(_runtime: NetRuntimeHandle) {
     let tx = port_tx(2);
-    let header = packet_fixture(14, 0x1000);
-    let mut small = packet_fixture(4, 0x2000);
+    let header = packet_fixture(14);
+    let mut small = packet_fixture(4);
     small.data_mut().copy_from_slice(b"tcph");
-    let body = PacketPayload::try_pair(small, packet_fixture(16, 0x3000))
-        .expect("non-empty body segments");
+    let tail = packet_fixture(16);
+    let expected_addresses = [header.phys_addr(), tail.phys_addr()];
+    let body = PacketPayload::try_pair(small, tail).expect("non-empty body segments");
     tx.admit(
         TxFrame::with_header(header, TxBody::Owned(body)),
         NetTxMeta::default(),
@@ -977,12 +961,12 @@ fn small_leading_body_segment_moves_into_header_to_fit_fanout(_runtime: NetRunti
     assert_eq!(
         tx.submit_batch(0, |_, regions, _| {
             assert_eq!(regions.len(), 2);
-            assert_eq!(regions[0].physical_address().as_u64(), 0x1000);
+            assert_eq!(regions[0].physical_address(), expected_addresses[0]);
             assert_eq!(regions[0].len().get(), 18);
             // SAFETY: the fixture region is initialized and no device accesses it.
             let moved = unsafe { core::slice::from_raw_parts(regions[0].cpu_ptr().add(14), 4) };
             assert_eq!(moved, b"tcph");
-            assert_eq!(regions[1].physical_address().as_u64(), 0x3000);
+            assert_eq!(regions[1].physical_address(), expected_addresses[1]);
             TxSubmissionOutcome::Rejected
         }),
         1
@@ -992,11 +976,10 @@ fn small_leading_body_segment_moves_into_header_to_fit_fanout(_runtime: NetRunti
 fn stopped_port_returns_all_original_frame_segments(_runtime: NetRuntimeHandle) {
     let tx = port_tx(2);
     tx.close_and_release_queued();
-    let header = packet_fixture(14, 0x1000);
-    let mut small = packet_fixture(4, 0x2000);
+    let header = packet_fixture(14);
+    let mut small = packet_fixture(4);
     small.data_mut().copy_from_slice(b"tcph");
-    let body = PacketPayload::try_pair(small, packet_fixture(16, 0x3000))
-        .expect("non-empty body segments");
+    let body = PacketPayload::try_pair(small, packet_fixture(16)).expect("non-empty body segments");
     let rejected = tx
         .admit(
             TxFrame::with_header(header, TxBody::Owned(body)),
@@ -1013,10 +996,9 @@ fn stopped_port_returns_all_original_frame_segments(_runtime: NetRuntimeHandle) 
 
 fn frame_beyond_fanout_is_returned_unchanged(_runtime: NetRuntimeHandle) {
     let tx = port_tx(1);
-    let releases = Arc::new(AtomicUsize::new(0));
-    let header = counted_packet_fixture(14, 0x1000, &releases);
-    let body = PacketPayload::try_single(counted_packet_fixture(32, 0x2000, &releases))
-        .expect("non-empty body");
+    let releases = Backings::default();
+    let header = releases.packet(14);
+    let body = PacketPayload::try_single(releases.packet(32)).expect("non-empty body");
     let rejected = tx
         .admit(
             TxFrame::with_header(header, TxBody::Owned(body)),
@@ -1033,22 +1015,22 @@ fn frame_beyond_fanout_is_returned_unchanged(_runtime: NetRuntimeHandle) {
         0
     );
     drop((header, body));
-    assert_eq!(releases.load(Ordering::SeqCst), 2);
+    assert_eq!(releases.retired(), 2);
 }
 
 fn accepted_lease_retains_backing_until_exactly_one_completion(_runtime: NetRuntimeHandle) {
     let tx = port_tx(8);
-    let releases = Arc::new(AtomicUsize::new(0));
-    let payload = PacketPayload::try_single(counted_packet_fixture(8, 0x9100, &releases))
-        .expect("counted payload is non-empty");
+    let releases = Backings::default();
+    let payload =
+        PacketPayload::try_single(releases.packet(8)).expect("counted payload is non-empty");
     tx.admit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
         .expect("admitted frame");
     let lease_id = accept_next(&tx);
-    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.retired(), 0);
     tx.complete(lease_id, TxDeviceOutcome::OutcomeUnknown)
         .expect("first completion");
-    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(releases.retired(), 1);
     assert_eq!(
         tx.complete(lease_id, TxDeviceOutcome::Transmitted),
         Err(TxCompletionError::UnknownLease)
@@ -1058,9 +1040,9 @@ fn accepted_lease_retains_backing_until_exactly_one_completion(_runtime: NetRunt
 
 fn synchronous_completion_releases_backing_after_the_descriptor_visit(_runtime: NetRuntimeHandle) {
     let tx = port_tx(8);
-    let releases = Arc::new(AtomicUsize::new(0));
-    let payload = PacketPayload::try_single(counted_packet_fixture(8, 0x9200, &releases))
-        .expect("counted payload is non-empty");
+    let releases = Backings::default();
+    let payload =
+        PacketPayload::try_single(releases.packet(8)).expect("counted payload is non-empty");
     tx.admit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
         .expect("admitted frame");
@@ -1074,13 +1056,13 @@ fn synchronous_completion_releases_backing_after_the_descriptor_visit(_runtime: 
                 tx.complete(id, TxDeviceOutcome::Transmitted),
                 Err(TxCompletionError::AlreadyCompleted)
             );
-            assert_eq!(releases.load(Ordering::SeqCst), 0);
+            assert_eq!(releases.retired(), 0);
             TxSubmissionOutcome::Accepted
         }),
         1
     );
     let lease_id = lease_id.expect("submitted lease");
-    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(releases.retired(), 1);
     assert_eq!(
         tx.complete(lease_id, TxDeviceOutcome::Transmitted),
         Err(TxCompletionError::UnknownLease)
@@ -1089,9 +1071,9 @@ fn synchronous_completion_releases_backing_after_the_descriptor_visit(_runtime: 
 
 fn driver_rejection_releases_backing_without_a_completion(_runtime: NetRuntimeHandle) {
     let tx = port_tx(8);
-    let releases = Arc::new(AtomicUsize::new(0));
-    let payload = PacketPayload::try_single(counted_packet_fixture(8, 0x9300, &releases))
-        .expect("counted payload is non-empty");
+    let releases = Backings::default();
+    let payload =
+        PacketPayload::try_single(releases.packet(8)).expect("counted payload is non-empty");
     tx.admit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
         .expect("admitted frame");
@@ -1102,7 +1084,7 @@ fn driver_rejection_releases_backing_without_a_completion(_runtime: NetRuntimeHa
         }),
         1
     );
-    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(releases.retired(), 1);
     assert_eq!(tx.stats().driver_rejected, 1);
     assert_eq!(tx.stats().transmitted, 0);
 }
@@ -1110,10 +1092,9 @@ fn driver_rejection_releases_backing_without_a_completion(_runtime: NetRuntimeHa
 fn tx_batch_preserves_queue_order_and_individual_outcomes(_runtime: NetRuntimeHandle) {
     const FRAMES: usize = TX_SUBMISSION_BATCH + 2;
     let tx = port_tx(8);
-    let releases = Arc::new(AtomicUsize::new(0));
-    let address = |index: usize| 0xa000 + 64 * index as u64;
-    for index in 0..FRAMES {
-        let packet = counted_packet_fixture(8, address(index), &releases);
+    let releases = Backings::default();
+    for _ in 0..FRAMES {
+        let packet = releases.packet(8);
         let payload = PacketPayload::try_single(packet).expect("non-empty frame");
         assert!(
             tx.admit(TxFrame::whole(payload), NetTxMeta::default())
@@ -1126,7 +1107,10 @@ fn tx_batch_preserves_queue_order_and_individual_outcomes(_runtime: NetRuntimeHa
     let mut submit =
         |id, regions: &[kernel_api::resource::net::PacketDmaRegion], meta: NetTxMeta| {
             assert_eq!(meta.queue_index, Some(0));
-            assert_eq!(regions[0].physical_address().as_u64(), address(index));
+            assert_eq!(
+                regions[0].physical_address().as_u64(),
+                releases.address(index)
+            );
             let outcome = match index {
                 0 => {
                     delayed = Some(id);
@@ -1143,16 +1127,16 @@ fn tx_batch_preserves_queue_order_and_individual_outcomes(_runtime: NetRuntimeHa
             outcome
         };
     assert_eq!(tx.submit_batch(0, &mut submit), TX_SUBMISSION_BATCH);
-    assert_eq!(releases.load(Ordering::SeqCst), TX_SUBMISSION_BATCH - 1);
+    assert_eq!(releases.retired(), TX_SUBMISSION_BATCH - 1);
     assert_eq!(tx.submit_batch(0, submit), 2);
     assert_eq!(index, FRAMES);
-    assert_eq!(releases.load(Ordering::SeqCst), FRAMES - 1);
+    assert_eq!(releases.retired(), FRAMES - 1);
     tx.complete(
         delayed.expect("accepted lease"),
         TxDeviceOutcome::Transmitted,
     )
     .expect("delayed completion");
-    assert_eq!(releases.load(Ordering::SeqCst), FRAMES);
+    assert_eq!(releases.retired(), FRAMES);
     assert_eq!(tx.stats().driver_rejected, 1);
     assert_eq!(tx.stats().transmitted, (FRAMES - 1) as u64);
 }
@@ -1168,9 +1152,9 @@ fn stop_during_tx_batch_releases_only_unsubmitted_leases(runtime: NetRuntimeHand
             if_id: NetIfId(306),
         },
     );
-    let releases = Arc::new(AtomicUsize::new(0));
-    for index in 0..FRAMES {
-        let packet = counted_packet_fixture(8, 0xb000 + index as u64 * 64, &releases);
+    let releases = Backings::default();
+    for _ in 0..FRAMES {
+        let packet = releases.packet(8);
         let frame = TxFrame::whole(PacketPayload::try_single(packet).expect("non-empty frame"));
         assert!(handle.transmit(frame, NetTxMeta::default()).is_ok());
     }
@@ -1199,7 +1183,7 @@ fn stop_during_tx_batch_releases_only_unsubmitted_leases(runtime: NetRuntimeHand
         );
     }
     assert!(!handle.tx.has_queued(0));
-    assert_eq!(releases.load(Ordering::SeqCst), FRAMES - 1);
+    assert_eq!(releases.retired(), FRAMES - 1);
     let stats = handle.tx_stats();
     assert_eq!(stats.released_unsubmitted, (FRAMES - 1) as u64);
     assert_eq!(stats.driver_rejected, 0);
@@ -1208,7 +1192,7 @@ fn stop_during_tx_batch_releases_only_unsubmitted_leases(runtime: NetRuntimeHand
         .expect("shutdown began during submission")
         .finish()
         .expect("device quiesces");
-    assert_eq!(releases.load(Ordering::SeqCst), FRAMES);
+    assert_eq!(releases.retired(), FRAMES);
     assert_eq!(handle.tx_stats().released_by_stop, 1);
 }
 
@@ -1232,9 +1216,8 @@ fn tx_wakes_parked_worker_when_the_queue_becomes_nonempty(runtime: NetRuntimeHan
             kind: DeviceQueueKind::Tx(0),
         };
         assert!(Pin::new(&mut wait).poll(&mut context).is_pending());
-        for address in [0xc000, 0xc100] {
-            let payload =
-                PacketPayload::try_single(packet_fixture(8, address)).expect("non-empty frame");
+        for _ in 0..2 {
+            let payload = PacketPayload::try_single(packet_fixture(8)).expect("non-empty frame");
             assert!(
                 handle
                     .transmit(TxFrame::whole(payload), NetTxMeta::default())
@@ -1264,15 +1247,14 @@ fn tx_wakes_parked_worker_when_the_queue_becomes_nonempty(runtime: NetRuntimeHan
 fn completion_of_another_ports_lease_is_rejected(_runtime: NetRuntimeHandle) {
     let port_a = port_tx(8);
     let port_b = port_tx(8);
-    let releases = Arc::new(AtomicUsize::new(0));
-    let payload = PacketPayload::try_single(counted_packet_fixture(8, 0x9380, &releases))
-        .expect("counted payload is non-empty");
+    let releases = Backings::default();
+    let payload =
+        PacketPayload::try_single(releases.packet(8)).expect("counted payload is non-empty");
     port_a
         .admit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
         .expect("admitted frame");
-    let second = PacketPayload::try_single(counted_packet_fixture(8, 0x9400, &releases))
-        .expect("second payload");
+    let second = PacketPayload::try_single(releases.packet(8)).expect("second payload");
     port_b
         .admit(TxFrame::whole(second), NetTxMeta::default())
         .ok()
@@ -1283,22 +1265,22 @@ fn completion_of_another_ports_lease_is_rejected(_runtime: NetRuntimeHandle) {
         port_b.complete(lease_id, TxDeviceOutcome::Transmitted),
         Err(TxCompletionError::UnknownLease)
     );
-    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.retired(), 0);
     port_a
         .complete(lease_id, TxDeviceOutcome::Transmitted)
         .expect("owning port completes its lease");
-    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(releases.retired(), 1);
     port_b
         .complete(other_id, TxDeviceOutcome::Transmitted)
         .expect("second port retained its own lease");
-    assert_eq!(releases.load(Ordering::SeqCst), 2);
+    assert_eq!(releases.retired(), 2);
 }
 
 fn concurrent_tx_batches_keep_their_own_completion_prefix(_runtime: NetRuntimeHandle) {
     let tx = NetPortTx::new(8, 2, tx::TxChecksumOffload::Disabled).expect("two TX queues");
-    let releases = Arc::new(AtomicUsize::new(0));
+    let releases = Backings::default();
     for index in 0..=TX_SUBMISSION_BATCH {
-        let packet = counted_packet_fixture(8, 0xa000 + 64 * index as u64, &releases);
+        let packet = releases.packet(8);
         let payload = PacketPayload::try_single(packet).expect("non-empty frame");
         let flow = u32::from(index == TX_SUBMISSION_BATCH);
         assert!(
@@ -1326,28 +1308,28 @@ fn concurrent_tx_batches_keep_their_own_completion_prefix(_runtime: NetRuntimeHa
         }),
         TX_SUBMISSION_BATCH
     );
-    assert_eq!(releases.load(Ordering::SeqCst), TX_SUBMISSION_BATCH + 1);
+    assert_eq!(releases.retired(), TX_SUBMISSION_BATCH + 1);
 }
 
 fn retained_body_outlives_its_owner_until_completion(_runtime: NetRuntimeHandle) {
     let tx = port_tx(8);
-    let releases = Arc::new(AtomicUsize::new(0));
-    let retained = PacketPayload::try_single(counted_packet_fixture(24, 0x9400, &releases))
+    let releases = Backings::default();
+    let retained = PacketPayload::try_single(releases.packet(24))
         .expect("counted payload is non-empty")
         .into_retained();
     let copy = retained.try_retain().expect("retained copy");
     tx.admit(
-        TxFrame::with_header(packet_fixture(14, 0x9480), TxBody::Retained(copy)),
+        TxFrame::with_header(packet_fixture(14), TxBody::Retained(copy)),
         NetTxMeta::default(),
     )
     .ok()
     .expect("admitted frame");
     let lease_id = accept_next(&tx);
     drop(retained);
-    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.retired(), 0);
     tx.complete(lease_id, TxDeviceOutcome::Transmitted)
         .expect("completion");
-    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(releases.retired(), 1);
 }
 
 fn successful_stop_releases_queued_and_device_owned_leases_after_quiesce(
@@ -1362,38 +1344,36 @@ fn successful_stop_releases_queued_and_device_owned_leases_after_quiesce(
             if_id: NetIfId(304),
         },
     );
-    let owned_releases = Arc::new(AtomicUsize::new(0));
+    let owned_releases = Backings::default();
     let owned_payload =
-        PacketPayload::try_single(counted_packet_fixture(8, 0x9500, &owned_releases))
-            .expect("owned payload is non-empty");
+        PacketPayload::try_single(owned_releases.packet(8)).expect("owned payload is non-empty");
     handle
         .transmit(TxFrame::whole(owned_payload), NetTxMeta::default())
         .ok()
         .expect("first frame admitted");
     let _device_owned = accept_next(&handle.tx);
 
-    let queued_releases = Arc::new(AtomicUsize::new(0));
+    let queued_releases = Backings::default();
     let queued_payload =
-        PacketPayload::try_single(counted_packet_fixture(8, 0x9600, &queued_releases))
-            .expect("queued payload is non-empty");
+        PacketPayload::try_single(queued_releases.packet(8)).expect("queued payload is non-empty");
     handle
         .transmit(TxFrame::whole(queued_payload), NetTxMeta::default())
         .ok()
         .expect("second frame admitted");
 
-    assert_eq!(queued_releases.load(Ordering::SeqCst), 0);
-    assert_eq!(owned_releases.load(Ordering::SeqCst), 0);
+    assert_eq!(queued_releases.retired(), 0);
+    assert_eq!(owned_releases.retired(), 0);
     handle
         .begin_shutdown(PortLifecycle::Running)
         .unwrap()
         .finish()
         .expect("fake driver quiesces");
     assert_eq!(state.stop_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(queued_releases.load(Ordering::SeqCst), 1);
-    assert_eq!(owned_releases.load(Ordering::SeqCst), 1);
+    assert_eq!(queued_releases.retired(), 1);
+    assert_eq!(owned_releases.retired(), 1);
     let rejected = handle
         .transmit(
-            TxFrame::whole(PacketPayload::try_single(packet_fixture(8, 0x9680)).expect("payload")),
+            TxFrame::whole(PacketPayload::try_single(packet_fixture(8)).expect("payload")),
             NetTxMeta::default(),
         )
         .err()
@@ -1412,9 +1392,9 @@ fn failed_stop_keeps_device_owned_lease_until_completion(runtime: NetRuntimeHand
             if_id: NetIfId(305),
         },
     );
-    let releases = Arc::new(AtomicUsize::new(0));
-    let payload = PacketPayload::try_single(counted_packet_fixture(8, 0x9700, &releases))
-        .expect("counted payload is non-empty");
+    let releases = Backings::default();
+    let payload =
+        PacketPayload::try_single(releases.packet(8)).expect("counted payload is non-empty");
     handle
         .transmit(TxFrame::whole(payload), NetTxMeta::default())
         .ok()
@@ -1428,12 +1408,12 @@ fn failed_stop_keeps_device_owned_lease_until_completion(runtime: NetRuntimeHand
             .finish(),
         Err(kernel_api::error::KapiError::Busy)
     );
-    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.retired(), 0);
     handle
         .tx
         .complete(lease_id, TxDeviceOutcome::OutcomeUnknown)
         .expect("late completion of a retained lease");
-    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(releases.retired(), 1);
     handle
         .begin_shutdown(PortLifecycle::StopFailed)
         .unwrap()

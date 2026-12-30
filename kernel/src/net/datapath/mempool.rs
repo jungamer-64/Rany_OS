@@ -1,9 +1,10 @@
 // ============================================================================
-// kernel/src/net/datapath/mempool/pool_impl.rs - Runtime packet pools
+// kernel/src/net/datapath/mempool.rs - Runtime packet pools
 // ============================================================================
 
-use super::*;
 use crate::net::runtime::NetRuntimeHandle;
+use crate::resource_registry::packet_pool::{MempoolError, PacketPool, PacketPoolGeometry};
+use kernel_api::resource::net::{DEFAULT_PACKET_HEADROOM, PacketRef};
 
 /// Packet pools owned by one network runtime. Port RX buffers come from each
 /// port's own pool instead; these pools serve generated and application data.
