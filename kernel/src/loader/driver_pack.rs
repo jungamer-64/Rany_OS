@@ -287,18 +287,28 @@ fn parse_signature_section(
     Ok(Some(sig))
 }
 
-/// An unsigned pack returns `Ok(false)`, allowing its caller to apply unsigned
-/// loading policy separately from signature verification.
+/// Verifies a driver pack signature before the embedded ELF may be loaded.
+///
+/// A missing signature is rejected unless the active development policy admits
+/// unsigned artifacts. Callers must treat anything other than `Ok(true)` as a
+/// load failure.
 ///
 /// # Errors
-/// Returns `InvalidSignature` for an unsupported signature envelope or rejection
-/// by the configured signature policy, including signer trust and content checks.
+/// Returns `InvalidSignature` when the pack is unsigned under production policy,
+/// the signature envelope is unsupported, or the configured signature policy
+/// rejects the signer or content.
 pub fn verify_driver_pack(pack: &DriverPack<'_>) -> Result<bool, LoadError> {
     let signature = match pack.signature {
         Some(sig) => sig,
         None => {
-            log::info!("[DRIVER_PACK] Warning: unsigned driver pack (dev mode)");
-            return Ok(false);
+            if signature::unsigned_artifacts_admitted_by_policy() {
+                log::info!(
+                    "[DRIVER_PACK] Warning: unsigned driver pack admitted by development policy"
+                );
+                return Ok(true);
+            }
+            log::warn!("[DRIVER_PACK] Rejected unsigned driver pack");
+            return Err(LoadError::InvalidSignature);
         }
     };
 
@@ -449,6 +459,7 @@ use kernel_api::abi::driver::DRIVER_ABI_VERSION;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loader::signature;
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
@@ -540,6 +551,21 @@ mod tests {
         };
 
         assert!(manifest.pci_selector().is_err());
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn unsigned_driver_pack_follows_development_admission_policy() {
+        let pack_bytes = build_unsigned_driver_pack("unsigned", b"\x7fELF", 0);
+        let pack = parse_driver_pack(pack_bytes.as_slice()).expect("parse unsigned pack");
+        if signature::unsigned_artifacts_admitted_by_policy() {
+            assert_eq!(verify_driver_pack(&pack), Ok(true));
+        } else {
+            assert!(matches!(
+                verify_driver_pack(&pack),
+                Err(LoadError::InvalidSignature)
+            ));
+        }
     }
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]

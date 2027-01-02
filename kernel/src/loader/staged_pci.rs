@@ -231,6 +231,23 @@ fn stage_driver_artifact_inner(
         }
     };
 
+    match driver_pack::verify_driver_pack(&parsed) {
+        Ok(true) => {}
+        Ok(false) => {
+            return StageArtifactResult::Rejected(alloc::format!(
+                "unsigned driver pack {}",
+                artifact_name
+            ));
+        }
+        Err(err) => {
+            return StageArtifactResult::Rejected(alloc::format!(
+                "failed to verify driver pack {}: {}",
+                artifact_name,
+                err
+            ));
+        }
+    }
+
     let mut entries = STAGED_PCI_PACKS.lock().unwrap_or_else(|e| e.into_inner());
     if duplicate_selector(&entries, selector) {
         return StageArtifactResult::Rejected(alloc::format!(
@@ -360,7 +377,22 @@ mod tests {
     use crate::loader::driver_pack::{
         DriverPackPciSelector, build_unsigned_driver_pack_with_manifest,
     };
+    use crate::loader::signature;
     use kernel_api::service::platform::{Bar, BdfAddress, ClassCode, DeviceId, VendorId};
+
+    fn unsigned_packs_admitted() -> bool {
+        signature::unsigned_artifacts_admitted_by_policy()
+    }
+
+    fn assert_unsigned_pci_pack_stage_result(result: StageArtifactResult) -> bool {
+        if unsigned_packs_admitted() {
+            assert_eq!(result, StageArtifactResult::Staged);
+            true
+        } else {
+            assert!(matches!(result, StageArtifactResult::Rejected(_)));
+            false
+        }
+    }
 
     fn fake_device(
         vendor_id: u16,
@@ -422,6 +454,30 @@ mod tests {
 
     #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
     #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn stage_rejects_unsigned_pci_pack_under_production_policy() {
+        reset_for_tests();
+
+        let pack = build_unsigned_driver_pack_with_manifest(
+            "unsigned-pci",
+            &[1, 2, 3, 4],
+            kernel_api::abi::driver::DRIVER_ABI_VERSION as u32,
+            kernel_api::abi::driver::KERNEL_API_ABI_VERSION,
+            Some(DriverPackPciSelector::ExactDevice {
+                vendor_id: 0x8086,
+                device_id: 0x1234,
+            }),
+        );
+
+        let result = stage_boot_artifact("unsigned-pci.cell", &pack, true);
+        if unsigned_packs_admitted() {
+            assert_eq!(result, StageArtifactResult::Staged);
+        } else {
+            assert!(matches!(result, StageArtifactResult::Rejected(_)));
+        }
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
     fn stage_rejects_duplicate_selectors() {
         reset_for_tests();
 
@@ -436,10 +492,9 @@ mod tests {
             }),
         );
 
-        assert_eq!(
-            stage_boot_artifact("dup-a.cell", &pack, true),
-            StageArtifactResult::Staged
-        );
+        if !assert_unsigned_pci_pack_stage_result(stage_boot_artifact("dup-a.cell", &pack, true)) {
+            return;
+        }
         assert!(matches!(
             stage_boot_artifact("dup-b.cell", &pack, true),
             StageArtifactResult::Rejected(_)
@@ -474,14 +529,18 @@ mod tests {
             }),
         );
 
-        assert_eq!(
-            stage_boot_artifact("class.cell", &class_pack, true),
-            StageArtifactResult::Staged
-        );
-        assert_eq!(
-            stage_boot_artifact("exact.cell", &exact_pack, true),
-            StageArtifactResult::Staged
-        );
+        if !assert_unsigned_pci_pack_stage_result(stage_boot_artifact(
+            "class.cell",
+            &class_pack,
+            true,
+        )) {
+            return;
+        }
+        assert!(assert_unsigned_pci_pack_stage_result(stage_boot_artifact(
+            "exact.cell",
+            &exact_pack,
+            true,
+        )));
 
         let device = fake_device(0x8086, 0x2668, 0x04, 0x03, 0x00);
         let matched = best_match_for(&device).expect("match");
@@ -518,14 +577,18 @@ mod tests {
             }),
         );
 
-        assert_eq!(
-            stage_boot_artifact("plain-class.cell", &plain_class_pack, true),
-            StageArtifactResult::Staged
-        );
-        assert_eq!(
-            stage_boot_artifact("vendor-class.cell", &vendor_class_pack, true),
-            StageArtifactResult::Staged
-        );
+        if !assert_unsigned_pci_pack_stage_result(stage_boot_artifact(
+            "plain-class.cell",
+            &plain_class_pack,
+            true,
+        )) {
+            return;
+        }
+        assert!(assert_unsigned_pci_pack_stage_result(stage_boot_artifact(
+            "vendor-class.cell",
+            &vendor_class_pack,
+            true,
+        )));
 
         let device = fake_device(0x8086, 0x2668, 0x04, 0x03, 0x00);
         let matched = best_match_for(&device).expect("match");
@@ -550,10 +613,13 @@ mod tests {
             }),
         );
 
-        assert_eq!(
-            stage_boot_artifact("shared-class.cell", &pack, true),
-            StageArtifactResult::Staged
-        );
+        if !assert_unsigned_pci_pack_stage_result(stage_boot_artifact(
+            "shared-class.cell",
+            &pack,
+            true,
+        )) {
+            return;
+        }
 
         let expected = pack.clone();
         drop(pack);
