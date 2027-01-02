@@ -498,6 +498,9 @@ fn load_driver_pack_cell(
 ) -> Result<CellId, LoadError> {
     let pack = driver_pack::parse_driver_pack(pack_data)?;
     let signature_verified = driver_pack::verify_driver_pack(&pack)?;
+    if !signature_verified {
+        return Err(LoadError::InvalidSignature);
+    }
     validate_driver_pack_manifest(&pack.manifest)?;
 
     let manifest_name = pack.manifest.name_str();
@@ -630,6 +633,9 @@ fn load_cell_with_flags<'a>(
     signature_verified: bool,
     required_caps: u64,
 ) -> Result<CellId, LoadError> {
+    if !signature_verified {
+        return Err(LoadError::InvalidSignature);
+    }
     if !allow_unsafe && contains_unsafe {
         return Err(LoadError::UnsafeNotAllowed);
     }
@@ -1174,9 +1180,13 @@ mod tests {
         let before = registry_snapshot();
 
         match load_driver_pack_cell("test_driver", (&pack).into(), true) {
-            Err(LoadError::AbiIncompatible(message)) => {
+            Err(LoadError::AbiIncompatible(message))
+                if signature::unsigned_artifacts_admitted_by_policy() =>
+            {
                 assert!(str_eq(message.as_str(), "Kernel API ABI version too old"));
             }
+            Err(LoadError::InvalidSignature)
+                if !signature::unsigned_artifacts_admitted_by_policy() => {}
             other => panic!("expected Kernel API ABI version rejection, got {:?}", other),
         }
 
@@ -1194,9 +1204,13 @@ mod tests {
         let before = registry_snapshot();
 
         match load_driver_artifact_cell("test_driver", &pack, true) {
-            Err(LoadError::AbiIncompatible(message)) => {
+            Err(LoadError::AbiIncompatible(message))
+                if signature::unsigned_artifacts_admitted_by_policy() =>
+            {
                 assert!(str_eq(message.as_str(), "Kernel API ABI version too old"));
             }
+            Err(LoadError::InvalidSignature)
+                if !signature::unsigned_artifacts_admitted_by_policy() => {}
             other => panic!("expected Kernel API ABI version rejection, got {:?}", other),
         }
 
@@ -1245,9 +1259,20 @@ mod tests {
     fn load_cell_with_flags_rejects_missing_loop_proof_section() {
         let elf = build_test_elf(None);
         let before = registry_snapshot();
-        let err = load_cell_with_flags("test-cell", &elf, true, false, false, 0)
+        let err = load_cell_with_flags("test-cell", &elf, true, false, true, 0)
             .expect_err("cell load path must reject missing loop proof");
         assert!(matches!(err, LoadError::LoopProofMissing));
+        assert_eq!(registry_snapshot(), before);
+    }
+
+    #[cfg_attr(all(test, any(feature = "std", target_os = "linux")), test)]
+    #[cfg_attr(all(test, not(any(feature = "std", target_os = "linux"))), test_case)]
+    fn load_cell_with_flags_rejects_unverified_signature() {
+        let elf = build_test_elf(None);
+        let before = registry_snapshot();
+        let err = load_cell_with_flags("test-cell", &elf, true, false, false, 0)
+            .expect_err("cell load path must reject an unverified signature");
+        assert!(matches!(err, LoadError::InvalidSignature));
         assert_eq!(registry_snapshot(), before);
     }
 

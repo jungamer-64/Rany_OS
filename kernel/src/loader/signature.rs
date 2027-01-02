@@ -639,6 +639,24 @@ pub(super) fn verify_signature(
     }
 }
 
+/// Whether the active verifier policy admits unsigned or development artifacts.
+///
+/// Production policy rejects them. Development builds and `qemu-test-export`
+/// keep the same unsigned-cell exception used by [`verify_signature`].
+pub(super) fn unsigned_artifacts_admitted_by_policy() -> bool {
+    let unsigned = CellSignature {
+        version: SIGNATURE_VERSION,
+        contains_unsafe: false,
+        uses_framework_only: true,
+        compiler_version: String::from("dev"),
+        build_timestamp: 0,
+        hash: [0; 32],
+        signature: Vec::new(),
+        public_key: [0; 32],
+    };
+    verify_signature(&unsigned, || [0; 32])
+}
+
 /// セルの署名を検証
 ///
 /// # Errors
